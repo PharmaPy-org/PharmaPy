@@ -33,6 +33,10 @@ The two IR signals of the dissolved solute are in the package, `PharmaPy.PATSign
 
 - `band_height`, the height of a spectral band above a straight line through two
   anchor points. Band and anchors are inputs; they belong to the compound and solvent.
+  `band_candidates` proposes them from spectra of known states (solvent or slurry,
+  dissolved charge, and a stretch where nothing changes), ranked by the step of the
+  band height over its noise. Both notebooks below show its list beside the band
+  chosen by eye; the first entry is that band in both.
 - `SpectralScore`, the dissolved-solute score of whole spectra, for a solute without a
   band clear of the solvent. It is fitted on a reference run: spectra are moved to a
   reference temperature with a linear temperature effect per spectral point, and their
