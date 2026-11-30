@@ -9,6 +9,7 @@ Documentation
    phases.rst
    records.rst
    slurry_measurements.rst
+   size_distributions.rst
    pat_readers.rst
    pat_signals.rst
    pat_calibration.rst

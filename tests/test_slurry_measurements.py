@@ -47,6 +47,26 @@ def test_specific_moment_layout_gives_the_same_state(state):
         np.testing.assert_allclose(getattr(other, name), getattr(state, name), rtol=1e-12, err_msg=name)
 
 
+def test_number_density_layout_gives_total_si_moments():
+    # Uniform grid at 100, 300 and 500 um, cells 200 um wide. Per m3 the densities
+    # hold (1e6, 2e5, 0) and (4e5, 8e5, 2e5) crystals; in 2e-3 and 1e-3 m3 of slurry
+    # that is (2000, 400, 0) and (400, 800, 200) crystals.
+    density = np.array([[5e3, 1e3, 0.0], [2e3, 4e3, 1e3]])  # [#/(um m**3)]
+    volume = np.array([2e-3, 1e-3])  # [m**3]
+
+    grid_state = measurements.state_from_number_density(
+        TIME, density, [100.0, 300.0, 500.0], CONCENTRATION * LIQUID_VOLUME[:, np.newaxis], volume, solute_index=2,
+        solvent_index=0, moment_count=5)
+
+    np.testing.assert_allclose(grid_state.moments, [[2400.0, 0.32, 5.6e-5, 1.28e-8, 3.44e-12],
+                                                    [1400.0, 0.38, 1.26e-4, 4.7e-8, 1.902e-11]], rtol=1e-12)
+    np.testing.assert_allclose(grid_state.solute_mass, [0.08, 0.038])
+    np.testing.assert_allclose(grid_state.solvent_mass, [1.8, 1.729])
+    np.testing.assert_array_equal(grid_state.slurry_volume, volume)
+    # Volume mean [m]: 3.44e-12 / 1.28e-8 and 1.902e-11 / 4.7e-8.
+    np.testing.assert_allclose(measurements.mean_size(grid_state, upper=4, lower=3), [2.6875e-4, 4.046808510638298e-4])
+
+
 def test_predictions_follow_from_the_state(state):
     np.testing.assert_allclose(measurements.dissolved_ratio(state), [0.08 / 1.8, 0.038 / 1.729])
     np.testing.assert_allclose(measurements.solid_mass(state, SOLUTE_DENSITY, SHAPE_FACTOR), [0.018, 0.12])
@@ -74,6 +94,14 @@ def test_inputs_that_do_not_fit_are_refused(state):
         measurements.state_from_total_moments([10.0], states, 2, 0, SHAPE_FACTOR)
     with pytest.raises(PharmaPyValueError, match="do not match 2 times"):
         measurements.state_from_specific_moments(TIME, MOMENTS_UM, CONCENTRATION, [1e-3], 2, 0)
+    masses = CONCENTRATION * LIQUID_VOLUME[:, np.newaxis]
+    with pytest.raises(PharmaPyValueError, match=r"shape \(2, 4\) does not have one column for each of 3 cells"):
+        measurements.state_from_number_density(TIME, MOMENTS_UM, [100.0, 300.0, 500.0], masses, SLURRY_VOLUME, 2, 0)
+    with pytest.raises(PharmaPyValueError, match="At least four moments"):
+        measurements.state_from_number_density(TIME, np.ones((2, 3)), [100.0, 300.0, 500.0], masses, SLURRY_VOLUME, 2, 0,
+                                               moment_count=3)
+    with pytest.raises(PharmaPyValueError, match="at least two strictly increasing nodes"):
+        measurements.state_from_number_density(TIME, np.ones((2, 3)), [100.0, 500.0, 300.0], masses, SLURRY_VOLUME, 2, 0)
     with pytest.raises(PharmaPyValueError, match="order 4 is not among them"):
         measurements.count_signal(state, 4, 1.0)
     with pytest.raises(PharmaPyValueError, match="not consecutive"):

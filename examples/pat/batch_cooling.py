@@ -25,7 +25,7 @@ from typing import Callable
 
 import numpy as np
 
-from PharmaPy import SlurryMeasurements
+from PharmaPy import SizeDistributions, SlurryMeasurements
 
 from . import dataset, solubility
 
@@ -183,8 +183,10 @@ def _seed_moments(inputs: CoolingCase) -> np.ndarray:
         Total moments, order k in [m**k], shape ``(MOMENT_COUNT,)``: the number of
         crystals that holds the seed mass, times the seed size to the power k.
     """
-    number = inputs.seed_mass / (inputs.solute_density * inputs.shape_factor * inputs.seed_size ** 3)  # [-]
-    return number * inputs.seed_size ** np.arange(MOMENT_COUNT)
+    moments = SizeDistributions.moments_from_volume(
+        [inputs.seed_size * MICROMETERS_PER_METER], [1.0], inputs.seed_mass / inputs.solute_density,
+        inputs.shape_factor, MOMENT_COUNT)  # [um**k]
+    return moments / MICROMETERS_PER_METER ** np.arange(MOMENT_COUNT)
 
 
 def _species(inputs: CoolingCase) -> tuple[int, int, list, list]:

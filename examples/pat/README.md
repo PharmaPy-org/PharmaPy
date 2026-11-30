@@ -53,8 +53,11 @@ caffeine and the score of azithromycin, and tests how far each can be trusted. I
 needs no raw files.
 
 The model side of these signals is in the package: `PharmaPy.SlurryMeasurements`
-predicts the dissolved solute per solvent, the solute in the solid and a
-particle-count signal from a crystallizer result.
+predicts the dissolved solute per solvent, the solute in the solid, mean sizes and a
+particle-count signal from a crystallizer result, and `PharmaPy.SizeDistributions`
+turns a measured or lognormal size distribution of a seed into the moments or the
+number density a population balance starts from, and a result on a size grid into
+the volume shares a sizing instrument would report.
 
 A new dataset needs a layout description per text-file kind and a dataset
 description; `caffeine/` and `azithromycin/` are the examples. Someone, or an assistant, writes the
