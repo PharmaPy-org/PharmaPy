@@ -1,17 +1,22 @@
-"""Signals of the dissolved solute from spectra of a process-analytical-technology probe.
+"""Signals from the probes of process-analytical technology.
 
-`band_height` reduces a spectrum to the height of one band above a straight
+From IR spectra, two signals of the dissolved solute. `band_height` reduces a spectrum to the height of one band above a straight
 baseline, for a solute with a band the solvent leaves free; `band_candidates`
 proposes such bands from spectra of known states. `SpectralScore` uses
 the whole spectrum, for a solute without such a band: it is fitted on a run with
 stretches of known state and then applied to the spectra of any run. Neither
 signal is a concentration; a calibration against known compositions gives one.
+
+From chord-length counts of FBRM, the statistics the instrument software
+reports: `chord_band_counts` and `weighted_mean_chord`.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 import numpy as np
+
+from PharmaPy.PATReaders import rebin_matrix
 
 COMPONENT_COUNT = 4  # direction, reference, offset, tilt
 
@@ -654,3 +659,126 @@ class SpectralScore:
         moved = self.at_reference(wavenumber, spectra, temperature)
         reference = moved[_selection(dissolved, moved.shape[0], "dissolved")].mean(axis=0)  # [-]
         return score_terms(self.wavenumber[self.usable], moved, reference, self.direction)
+
+
+def log_channel_edges(lower: float = 1.0, upper: float = 1000.0, count: int = 100) -> np.ndarray:
+    """Return logarithmically spaced chord-length channel edges.
+
+    Parameters
+    ----------
+    lower, upper : float, optional
+        First and last edge [um]. Defaults 1 and 1000 um, the grid of the iC FBRM
+        export.
+    count : int, optional
+        Number of channels [-]. Default 100.
+
+    Returns
+    -------
+    numpy.ndarray
+        Edges [um], shape ``(count + 1,)``.
+
+    Raises
+    ------
+    ValueError
+        If the limits are not positive and increasing or ``count`` is below 1.
+    """
+    if not 0.0 < lower < upper or count < 1:
+        raise ValueError("log_channel_edges needs 0 < lower < upper and count >= 1.")
+    return lower * (upper / lower) ** (np.arange(count + 1) / count)
+
+
+def geometric_midpoints(edges: np.ndarray) -> np.ndarray:
+    """Return the geometric mean of each pair of neighboring channel edges.
+
+    Parameters
+    ----------
+    edges : numpy.ndarray
+        Positive channel edges [um], shape ``(n_channels + 1,)``.
+
+    Returns
+    -------
+    numpy.ndarray
+        Channel midpoints [um], shape ``(n_channels,)``; the midpoints the iC FBRM
+        export prints for its logarithmic grid.
+
+    Raises
+    ------
+    ValueError
+        If the edges are not one-dimensional and positive, or fewer than two.
+    """
+    edges = np.asarray(edges, dtype=float)
+    if edges.ndim != 1 or edges.size < 2 or np.any(edges <= 0.0):
+        raise ValueError("Channel edges must be two or more positive values in one dimension; got shape %s." % (edges.shape,))
+    return np.sqrt(edges[:-1] * edges[1:])
+
+
+def chord_band_counts(counts: np.ndarray, channel_edges: np.ndarray, band_edges: np.ndarray) -> np.ndarray:
+    """Sum unweighted chord counts into chord-length bands.
+
+    Parameters
+    ----------
+    counts : numpy.ndarray
+        Counts per channel [counts], shape ``(n_samples, n_channels)``.
+    channel_edges : numpy.ndarray
+        Edges of those channels [um], shape ``(n_channels + 1,)``, increasing.
+    band_edges : numpy.ndarray
+        Edges of the bands [um], shape ``(n_bands + 1,)``, increasing.
+
+    Returns
+    -------
+    numpy.ndarray
+        Counts per band [counts], shape ``(n_samples, n_bands)``. A channel that
+        straddles a band edge is split by overlapping length; counts outside the
+        bands are dropped.
+
+    Raises
+    ------
+    ValueError
+        If either set of edges is not strictly increasing, or the counts do not
+        have one column per channel.
+    """
+    counts = np.asarray(counts, dtype=float)
+    matrix = rebin_matrix(channel_edges, band_edges)  # [-]
+    if counts.ndim != 2 or counts.shape[1] != matrix.shape[0]:
+        raise ValueError("Counts of shape %s do not have one column for each of %d channels." % (counts.shape, matrix.shape[0]))
+    return counts @ matrix
+
+
+def weighted_mean_chord(counts: np.ndarray, midpoints: np.ndarray, weight_power: float = 2.0) -> np.ndarray:
+    """Return the length-weighted mean chord of each sample.
+
+    Parameters
+    ----------
+    counts : numpy.ndarray
+        Counts per channel [counts], shape ``(n_samples, n_channels)``.
+    midpoints : numpy.ndarray
+        Channel midpoints [um], shape ``(n_channels,)``.
+    weight_power : float, optional
+        Power ``p`` of the chord length used as weight [-]. Default 2, the
+        "square weight" of iC FBRM; 0 gives the unweighted mean.
+
+    Returns
+    -------
+    numpy.ndarray
+        ``sum(n L**(p + 1)) / sum(n L**p)`` [um], shape ``(n_samples,)``. NaN for a
+        sample without counts.
+
+    Raises
+    ------
+    ValueError
+        If the counts do not have one column per midpoint.
+
+    Notes
+    -----
+    A chord length is not a crystal size: the mean follows the size of crystals
+    of one shape, but its value depends on the shape and on the optics.
+    """
+    counts, midpoints = np.asarray(counts, dtype=float), np.asarray(midpoints, dtype=float)
+    if counts.ndim != 2 or midpoints.shape != (counts.shape[1],):
+        raise ValueError("Counts of shape %s do not have one column for each of %d midpoints." % (counts.shape, midpoints.size))
+    weights = counts * midpoints ** weight_power  # [counts um**p]
+    total = weights.sum(axis=1)
+    mean = np.full(total.shape, np.nan)  # [um]
+    filled = total > 0
+    mean[filled] = (weights[filled] * midpoints).sum(axis=1) / total[filled]
+    return mean

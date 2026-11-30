@@ -22,7 +22,7 @@ import numpy as np
 
 from PharmaPy import PATReaders, PATSignals
 
-from . import dataset, fbrm_statistics, table_layout
+from . import dataset, table_layout
 from .run_table import block_mean
 
 MEAN_CHORD = "mean_chord_square_weighted"
@@ -136,15 +136,15 @@ def fbrm_table(samples: PATReaders.FBRMSamples, origin: datetime.datetime, descr
     if band_edges[0] < channel_edges[0] or band_edges[-1] > channel_edges[-1]:
         raise ValueError("The bands, %g to %g um, reach beyond the channels of the samples, %g to %g um."
                          % (band_edges[0], band_edges[-1], channel_edges[0], channel_edges[-1]))
-    log_edges = fbrm_statistics.log_channel_edges(band_edges[0], band_edges[-1])  # [um]
-    bands = fbrm_statistics.band_counts(samples.counts, channel_edges, band_edges)
-    log_counts = fbrm_statistics.band_counts(samples.counts, channel_edges, log_edges)
+    log_edges = PATSignals.log_channel_edges(band_edges[0], band_edges[-1])  # [um]
+    bands = PATSignals.chord_band_counts(samples.counts, channel_edges, band_edges)
+    log_counts = PATSignals.chord_band_counts(samples.counts, channel_edges, log_edges)
     columns = {"time": (samples.time - np.datetime64(origin, "us")) / np.timedelta64(1, "s")}
     units = {"time": "s"}
     for index in range(band_edges.size - 1):
         name = "counts_%g_to_%gum" % (band_edges[index], band_edges[index + 1])
         columns[name], units[name] = bands[:, index], "counts"
-    columns[MEAN_CHORD] = fbrm_statistics.weighted_mean_chord(log_counts, fbrm_statistics.geometric_midpoints(log_edges))
+    columns[MEAN_CHORD] = PATSignals.weighted_mean_chord(log_counts, PATSignals.geometric_midpoints(log_edges))
     units[MEAN_CHORD] = "um"
     return columns, units
 

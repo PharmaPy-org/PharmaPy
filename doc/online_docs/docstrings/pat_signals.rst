@@ -48,6 +48,20 @@ the temperatures they cover, and ``score_per_kelvin`` sizes the part of a score
 that rests on extrapolating beyond them. Neither signal is a concentration; a
 calibration against known compositions gives one.
 
+From the chord-length counts of ``PATReaders.read_ic_fbrm``, the module gives
+the statistics the instrument software reports: counts per chord-length band
+and the weighted mean chord on the 100-channel logarithmic grid::
+
+    fbrm = PATReaders.read_ic_fbrm("run.icFbrm")
+    bands = PATSignals.chord_band_counts(fbrm.counts, fbrm.channel_edges, [1.0, 10.0, 100.0, 1000.0])  # [um]
+    grid = PATSignals.log_channel_edges()                                    # [um] 1 to 1000 um
+    mean = PATSignals.weighted_mean_chord(
+        PATSignals.chord_band_counts(fbrm.counts, fbrm.channel_edges, grid),
+        PATSignals.geometric_midpoints(grid))                                # [um] square weighted
+
+A chord length is not a crystal size, so these follow events in the slurry
+and do not measure a size distribution.
+
 ``examples/pat/spectrum_to_signal.ipynb`` explains both signals figure by
 figure, and ``examples/pat/oaba/ir_signals.ipynb`` goes from the files of one
 run to both signals.
