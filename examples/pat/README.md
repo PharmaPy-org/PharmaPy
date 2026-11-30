@@ -63,6 +63,14 @@ turns a measured or lognormal size distribution of a seed into the moments or th
 number density a population balance starts from, and a result on a size grid into
 the volume shares a sizing instrument would report.
 
+`hexamine/` is a published case with the seed, the concentration over time and the
+product size distribution all reported (Leeming et al. 2023, open access, CC BY 4.0).
+`hexamine/kinetics_from_measured_size.ipynb` fits growth and nucleation to it on the
+refactored crystallizer with `ParameterEstimation`, and shows step by step what a
+measured crystal size adds to a concentration curve. Its data were read from the
+figures of the paper and are in the folder with the scripts that read them; see
+`hexamine/README.md`.
+
 A new dataset needs a layout description per text-file kind and a dataset
 description; `caffeine/` and `azithromycin/` are the examples. Someone, or an assistant, writes the
 layout once by looking at the file; from then on reading is deterministic.
