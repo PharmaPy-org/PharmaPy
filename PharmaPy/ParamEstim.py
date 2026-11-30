@@ -34,11 +34,15 @@ from PharmaPy import Gaussians as gs
 
 from PharmaPy.LevMarq import levenberg_marquardt
 from PharmaPy.Commons import plot_sens, reorder_sens
-from PharmaPy.StatsModule import (IdentifiabilityReport, StatisticsClass,
-                                  _JACOBIAN_SOURCES, _linearized_covariance,
+from PharmaPy.StatsModule import (IdentifiabilityReport, ParameterProfile,
+                                  StatisticsClass, _JACOBIAN_SOURCES,
+                                  _isolated_estimator, _linearized_covariance,
                                   _parameter_scale, _per_parameter_fractions,
                                   _read_only, _read_only_bool,
-                                  _require_defined_covariance, _scaled_norm)
+                                  _require_defined_covariance,
+                                  _restore_model_state,
+                                  _restore_model_state_after_error,
+                                  _scaled_norm)
 
 try:
     from cyipopt import minimize_ipopt
@@ -103,6 +107,14 @@ _IPOPT_STOPPING_OPTIONS = (
     'acceptable_iter', 'acceptable_dual_inf_tol',
     'acceptable_constr_viol_tol', 'acceptable_compl_inf_tol',
     'acceptable_obj_change_tol', 'diverging_iterates_tol', 'mu_target')
+#: Solver options that hold one value per optimized parameter, by the fit
+#: method ``profile_parameter`` supports: the scaling ``x_scale`` of
+#: ``scipy.optimize.least_squares`` (SciPy documentation) and the scaling
+#: ``d_diag`` of ``levenberg_marquardt`` (PharmaPy/LevMarq.py). The entry of
+#: a parameter that the scan fixes is removed from them. ``bounds`` is
+#: shortened separately because it comes in several layouts.
+_PER_PARAMETER_OPTIONS = {'LM': ('d_diag',), 'scipy': ('x_scale',),
+                          'least_squares': ('x_scale',)}
 
 linestyles = cycle(['-', '--', '-.', ':'])
 
@@ -5972,6 +5984,225 @@ class ParameterEstimation:
             include_mse=include_mse, active_bounds=active_bounds,
             weight_matrix_is_identity=weight_identity,
             convergence=convergence)
+
+    def _profile_options(self, position: int) -> dict:
+        """Return the solver options of the fit without one parameter.
+
+        Parameters
+        ----------
+        position : int
+            Position of the parameter among the optimized ones
+            (``name_params`` order).
+
+        Returns
+        -------
+        dict
+            Copy of ``optim_options`` in which the entries that hold one
+            value per optimized parameter have lost that parameter's value:
+            the options of ``_PER_PARAMETER_OPTIONS`` when given as arrays,
+            and ``bounds`` as SciPy's ``(lower, upper)`` pair of arrays, in
+            the parameter units.
+        """
+        options = dict(self.optim_options or {})
+        for key in _PER_PARAMETER_OPTIONS[self.opt_method]:
+            entry = options.get(key)
+            if entry is not None and np.ndim(entry) == 1:
+                options[key] = np.delete(np.asarray(entry), position)
+
+        if options.get('bounds') is not None:
+            bounds = self._coerce_scipy_bounds(options['bounds'],
+                                               self.num_params)
+            sides = ((bounds.lb, bounds.ub) if isinstance(bounds, Bounds)
+                     else bounds)
+            # [parameter units], one entry per remaining parameter
+            options['bounds'] = tuple(
+                np.delete(np.broadcast_to(np.asarray(side, dtype=float),
+                                          (self.num_params,)), position)
+                for side in sides)
+
+        return options
+
+    def profile_parameter(self, parameter: str,
+                          values: npt.ArrayLike) -> ParameterProfile:
+        """Fix one parameter at a series of values and refit the others.
+
+        The result shows how much worse the best fit becomes as the
+        parameter moves away from its estimate, without the linearization
+        behind ``get_covariance`` and ``get_identifiability``. It turns a
+        parameter the data limit on one side only, for example a rate that
+        stops mattering once it is small, into a limit
+        (``ParameterProfile.interval``) and shows whether a conclusion
+        depends on a value that was held fixed.
+
+        Parameters
+        ----------
+        parameter : str
+            Name of one optimized parameter (an entry of ``name_params``).
+        values : array_like
+            Distinct finite values to fix it at, shape ``(m,)`` with
+            ``m >= 1``, in its unit. Any order; they may lie outside the
+            bounds that parameter had in the fit.
+
+        Returns
+        -------
+        ParameterProfile
+            Objective ``1/2 * r @ r``, refitted parameters and convergence
+            of each refit, in the order of ``values``, with the accepted
+            fit for reference.
+
+        Raises
+        ------
+        RuntimeError
+            If no fit has been run.
+        TypeError
+            If ``values`` does not hold real numbers.
+        ValueError
+            If ``parameter`` is not the name of exactly one optimized
+            parameter; ``values`` is empty, not one-dimensional, not finite
+            or repeats a value; the fit was not made with ``'LM'``,
+            ``'scipy'`` or ``'least_squares'``; the estimator fits spectra
+            (``MultipleCurveResolution`` or nested observations); or the
+            fit has fixed parameters and sensitivities that are not finite
+            differences (see Notes).
+        Exception
+            Whatever ``optimize_fn`` raises for a refit.
+
+        Warns
+        -----
+        RuntimeWarning
+            From ``optimize_fn``, if a refit stops without converging or
+            its covariance is undefined; ``ParameterProfile.converged``
+            records the former. Also if a refit raises and the model then
+            fails at the accepted parameters.
+
+        Notes
+        -----
+        Every refit runs on an isolated copy with the method and options of
+        the fit (``opt_method``, ``optim_options``), as the bootstrap
+        refits do, so the estimator keeps its fit. The fixed parameter's
+        entry is removed from ``bounds`` and from the per-parameter solver
+        scalings (``x_scale`` for SciPy, ``d_diag`` for LM). A stateful
+        model callback is returned to the accepted parameters afterwards.
+
+        The values are visited outwards from the estimate, upwards then
+        downwards, and each refit starts from the result of the value
+        before it, so the refits follow one branch of the minimum. When no
+        other parameter is optimized the objective is only evaluated.
+
+        IPOPT fits store no bounds and the options of a custom optimizer
+        cannot be shortened, so those fits are refused. Sensitivities
+        returned by the model or by ``jac_fun`` may hold one column per
+        entry of ``param_seed`` or one per optimized parameter;
+        ``get_gradient`` tells them apart by their column count, which is
+        ambiguous once one more parameter is fixed, so the scan refuses
+        them when the fit already has fixed parameters.
+        """
+        if (getattr(self, 'params_convg', None) is None
+                or getattr(self, 'info_opt', None) is None):
+            raise RuntimeError(
+                "profile_parameter needs a fitted estimator; run "
+                "optimize_fn first")
+        if self.fit_spectra or any(isinstance(observed, dict)
+                                   for observed in self.y_data):
+            raise ValueError(
+                "profile_parameter does not support MultipleCurveResolution "
+                "or nested 'spectra'/'non_spectra' observations")
+        if self.opt_method not in _PER_PARAMETER_OPTIONS:
+            raise ValueError(
+                "profile_parameter supports fits made with "
+                f"{sorted(_PER_PARAMETER_OPTIONS)!r}; this one used "
+                f"{self.opt_method!r}")
+
+        names = list(self.name_params)
+        if names.count(parameter) != 1:
+            raise ValueError(
+                "parameter must be the name of exactly one optimized "
+                f"parameter of {names!r}; got {parameter!r}")
+
+        scan = np.asarray(values)  # [unit of the parameter]
+        if scan.dtype.kind not in 'iuf':
+            raise TypeError(
+                f"values must hold real numbers; got dtype {scan.dtype}")
+        scan = scan.astype(float)
+        if (scan.ndim != 1 or scan.size == 0 or not np.isfinite(scan).all()
+                or np.unique(scan).size != scan.size):
+            raise ValueError(
+                "values must be a non-empty one-dimensional sequence of "
+                f"distinct finite numbers; got {np.asarray(values).tolist()}")
+
+        if (self._jacobian_source() != 'finite_difference'
+                and self.num_params != self.num_params_total):
+            raise ValueError(
+                "profile_parameter cannot fix one more parameter of a fit "
+                "that has fixed parameters and sensitivities from the model "
+                "or jac_fun: their column layout would be ambiguous. Use "
+                "finite differences, or optimize every entry of param_seed")
+
+        position = names.index(parameter)
+        # Index of the parameter in the full vector (param_seed).
+        full_position = int(np.flatnonzero(self.map_variable)[position])
+        others = np.delete(np.arange(len(names)), position)
+        accepted = np.array(self.params_convg, dtype=float)  # [param units]
+        flags = np.array(self.map_variable, dtype=bool)
+        flags[full_position] = False
+        options = self._profile_options(position)
+
+        ascending = np.argsort(scan)
+        upwards = [ind for ind in ascending if scan[ind] >= accepted[position]]
+        downwards = [ind for ind in ascending[::-1]
+                     if scan[ind] < accepted[position]]
+
+        objective = np.empty(scan.size)  # [weighted residual unit**2]
+        parameters = np.empty((scan.size, len(names)))  # [param units]
+        converged = np.empty(scan.size, dtype=bool)
+        messages = [''] * scan.size
+        try:
+            for side in (upwards, downwards):
+                row = accepted
+                for ind in side:
+                    row = row.copy()  # starts from the value before it
+                    row[position] = scan[ind]
+                    isolated = _isolated_estimator(self)
+                    seed = np.array(self.param_seed, dtype=float)
+                    seed[self.map_variable] = row
+                    isolated.param_seed = seed  # [param units]
+                    isolated.map_variable = flags
+                    isolated.map_fixed = ~flags
+                    isolated.num_params = len(others)
+                    isolated.name_params = [names[ind_other]
+                                            for ind_other in others]
+                    isolated.name_params_plot = [
+                        self.name_params_plot[ind_other]
+                        for ind_other in others]
+                    if len(others) == 0:
+                        residuals = isolated.get_objective(
+                            np.empty(0), out_array=True)
+                        converged[ind] = True
+                        messages[ind] = 'No other parameter to refit'
+                    else:
+                        fitted, _, info = isolated.optimize_fn(
+                            method=self.opt_method, optim_options=options,
+                            verbose=False, store_iter=False)
+                        row[others] = fitted
+                        residuals = info['fun']
+                        converged[ind] = bool(info['success'])
+                        messages[ind] = str(info['message'])
+                    objective[ind] = 0.5 * np.dot(residuals, residuals)
+                    parameters[ind] = row
+        except Exception:
+            _restore_model_state_after_error(self, 'a profile refit')
+            raise
+
+        _restore_model_state(self)
+
+        accepted_residuals = self.info_opt['fun']
+        return ParameterProfile(
+            parameter=parameter, parameter_names=tuple(names), values=scan,
+            objective=objective, parameters=parameters, converged=converged,
+            messages=tuple(messages), estimates=accepted,
+            fit_objective=float(
+                0.5 * np.dot(accepted_residuals, accepted_residuals)),
+            num_data=int(self.num_data_total))
 
     def _observed_residual_entries(self, num_entries: int) -> np.ndarray:
         """Return which entries of the weighted residual vector are observed.

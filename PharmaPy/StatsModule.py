@@ -3274,3 +3274,275 @@ def _scaled_sensitivity(jac: np.ndarray, names: tuple,
             'weakest': direction(num_params - 1),
             'unresolved_parameters': unresolved_parameters,
             'zero_information': zero_information}
+
+
+#: Parameters held fixed along one profile [-]: the degrees of freedom of
+#: the chi-square and the numerator degrees of freedom of the F
+#: distribution that set the thresholds of ``ParameterProfile.interval``.
+_PROFILED_PARAMETERS = 1
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class ParameterProfile:
+    """Objective of a fit along one parameter, the others refitted.
+
+    Built by ``ParameterEstimation.profile_parameter``. One optimized
+    parameter is fixed at each of ``values`` and the remaining optimized
+    parameters are fitted again, so ``objective`` shows how much worse the
+    best possible fit becomes as that parameter moves away from its
+    estimate (a profile likelihood for Gaussian measurement errors). Unlike
+    the standard errors of ``IdentifiabilityReport``, it does not linearize
+    the model, so it also describes a parameter the data limit on one side
+    only. The profile is immutable and can be pickled and deep copied.
+
+    Attributes
+    ----------
+    parameter : str
+        Name of the fixed parameter.
+    parameter_names : tuple of str
+        Optimized parameter names of the fit (``name_params`` order), the
+        column order of ``parameters`` and the order of ``estimates``.
+    values : numpy.ndarray
+        Values the parameter was fixed at, shape ``(m,)``, in its unit, in
+        the order they were given.
+    objective : numpy.ndarray
+        ``1/2 * r @ r`` of the weighted residuals ``r`` after each refit,
+        shape ``(m,)``, in the squared unit of the weighted residuals:
+        [-] with declared measurement uncertainties or covariance weights.
+    parameters : numpy.ndarray
+        Optimized parameters after each refit, shape ``(m, n)``, each
+        column in the unit of its parameter; the column of ``parameter``
+        repeats ``values``.
+    converged : numpy.ndarray
+        Boolean, shape ``(m,)``: whether the optimizer reported success for
+        each refit. A refit that did not converge overstates the objective.
+    messages : tuple of str
+        Termination message of each refit.
+    estimates : numpy.ndarray
+        Accepted parameters of the fit, shape ``(n,)``, each in its unit.
+    fit_objective : float
+        ``1/2 * r @ r`` at the accepted parameters, in the unit of
+        ``objective``.
+    num_data : int
+        Observed entries of the fit [-] (``num_data_total``).
+    """
+
+    parameter: str
+    parameter_names: tuple
+    values: np.ndarray
+    objective: np.ndarray
+    parameters: np.ndarray
+    converged: np.ndarray
+    messages: tuple
+    estimates: np.ndarray
+    fit_objective: float
+    num_data: int
+
+    #: Float array fields, frozen as read-only copies by __post_init__.
+    _ARRAY_FIELDS = ('values', 'objective', 'parameters', 'estimates')
+
+    def __post_init__(self) -> None:
+        """Freeze the array fields.
+
+        Returns
+        -------
+        None
+
+        Notes
+        -----
+        Arrays are replaced by read-only copies, also after unpickling
+        (see ``__reduce__``).
+        """
+        for name in self._ARRAY_FIELDS:
+            object.__setattr__(self, name, _read_only(getattr(self, name)))
+        object.__setattr__(self, 'converged',
+                           _read_only_bool(self.converged))
+        object.__setattr__(self, 'parameter_names',
+                           tuple(self.parameter_names))
+        object.__setattr__(self, 'messages', tuple(self.messages))
+
+    def __reduce__(self) -> tuple:
+        """Support pickling and deep copying.
+
+        Returns
+        -------
+        tuple
+            ``(ParameterProfile, field values)``; the constructor freezes
+            the arrays again.
+        """
+        return (type(self), tuple(getattr(self, field.name)
+                                  for field in dataclasses.fields(self)))
+
+    @property
+    def estimate(self) -> float:
+        """Accepted value of the fixed parameter.
+
+        Returns
+        -------
+        float
+            Entry of ``estimates`` for ``parameter``, in its unit.
+        """
+        return float(
+            self.estimates[self.parameter_names.index(self.parameter)])
+
+    @property
+    def minimum_objective(self) -> float:
+        """Lowest objective found by the fit or by a refit.
+
+        Returns
+        -------
+        float
+            The smaller of ``fit_objective`` and ``objective.min()``, in
+            their unit. A refit below ``fit_objective`` means that the fit
+            had not reached the minimum.
+        """
+        return float(min(self.fit_objective, self.objective.min()))
+
+    @property
+    def rise(self) -> np.ndarray:
+        """Objective of each refit above the lowest objective found.
+
+        Returns
+        -------
+        numpy.ndarray
+            ``objective - minimum_objective``, shape ``(m,)``, in the unit
+            of ``objective``; never negative.
+        """
+        return self.objective - self.minimum_objective
+
+    def interval(self, alpha: float = 0.95,
+                 include_mse: bool = True) -> tuple:
+        """Return the range of the parameter the data do not rule out.
+
+        Parameters
+        ----------
+        alpha : float, optional
+            Confidence level [-] in ``(0, 1)``. The default is 0.95.
+        include_mse : bool, optional
+            If True (the default), the scale of the measurement errors is
+            estimated from the residuals, as in
+            ``ParameterEstimation.get_covariance``: a value is kept while
+            ``rise <= minimum_objective * F / dof`` with ``F`` the ``alpha``
+            quantile of the F distribution with 1 and ``dof = num_data - n``
+            degrees of freedom (profile t statistic, Bates and Watts,
+            Nonlinear Regression Analysis and Its Applications, Wiley,
+            1988, chapter 6). If False, the declared uncertainties or
+            covariance weights are absolute: a value is kept while
+            ``2 * rise`` is at most the ``alpha`` quantile of the
+            chi-square distribution with one degree of freedom (Raue et
+            al., Bioinformatics 25, 1923, 2009), which needs dimensionless
+            weighted residuals.
+
+        Returns
+        -------
+        lower, upper : float
+            Limits in the unit of the parameter. Each is where ``rise``
+            first crosses the threshold on that side of the lowest
+            objective, interpolated between the two fixed values around
+            the crossing. ``-inf`` or ``inf`` means that no value fixed on
+            that side is ruled out: the data set no limit within the
+            scanned range.
+
+        Raises
+        ------
+        TypeError
+            If ``alpha`` is not a real number.
+        ValueError
+            If ``alpha`` is not strictly between 0 and 1; if an objective
+            is not finite; or if, with ``include_mse``, the observed entries
+            do not exceed the optimized parameters or ``minimum_objective``
+            is zero, so the error scale cannot be estimated.
+
+        Warns
+        -----
+        RuntimeWarning
+            If a refit did not converge: its objective is then too high,
+            and a limit read from it too tight.
+
+        Notes
+        -----
+        The limits hold for independent Gaussian measurement errors with
+        the weighting of the fit. The accepted fit is used as one more
+        point of the profile. The interpolation is linear in the square
+        root of ``rise`` (the profile t statistic of Bates and Watts),
+        which is exact when the model is linear in its parameters;
+        otherwise a limit is as fine as the spacing of ``values``.
+        """
+        level = _open_unit_fraction(alpha, 'alpha')  # [-]
+        if not np.isfinite(self.objective).all():
+            raise ValueError(
+                f"The objective is not finite at {self.parameter} = "
+                f"{self.values[~np.isfinite(self.objective)].tolist()}; no "
+                "limit can be read from this profile")
+        minimum = self.minimum_objective  # [objective unit]
+        if include_mse:
+            dof = self.num_data - len(self.parameter_names)  # [-]
+            if dof <= 0 or not minimum > 0:
+                raise ValueError(
+                    "The error scale cannot be estimated from the residuals "
+                    f"({self.num_data} observed entries, "
+                    f"{len(self.parameter_names)} optimized parameters, "
+                    f"lowest objective {minimum}); pass include_mse=False "
+                    "when the declared uncertainties are absolute")
+            # [objective unit]
+            threshold = minimum * stats.f.ppf(
+                level, _PROFILED_PARAMETERS, dof) / dof
+        else:
+            # [-], half the chi-square quantile because objective = r @ r / 2
+            threshold = stats.chi2.ppf(level, _PROFILED_PARAMETERS) / 2
+
+        if not self.converged.all():
+            loose = self.values[~self.converged].tolist()
+            warnings.warn(
+                f"The refits at {self.parameter} = {loose} did not converge; "
+                "their objective is too high, so a limit read from them is "
+                "too tight", RuntimeWarning, stacklevel=2)
+
+        # The accepted fit is a point of the profile; at a repeated value
+        # the lower objective is the profile.
+        points = np.append(self.values, self.estimate)  # [parameter unit]
+        rises = np.append(self.objective, self.fit_objective) - minimum
+        order = np.lexsort((rises, points))
+        points, rises = points[order], rises[order]
+        first = np.r_[True, np.diff(points) > 0]
+        points, rises = points[first], rises[first]
+        lowest = int(np.argmin(rises))
+
+        limits = []
+        for step, bound in ((-1, -np.inf), (1, np.inf)):
+            inner = lowest
+            while 0 <= inner + step < len(points):
+                outer = inner + step
+                if rises[outer] > threshold:
+                    fraction = ((np.sqrt(threshold) - np.sqrt(rises[inner]))
+                                / (np.sqrt(rises[outer])
+                                   - np.sqrt(rises[inner])))  # [-]
+                    bound = points[inner] + fraction * (
+                        points[outer] - points[inner])
+                    break
+                inner = outer
+            limits.append(float(bound))
+
+        return limits[0], limits[1]
+
+    def to_frame(self) -> pd.DataFrame:
+        """Return the profile as a table.
+
+        Returns
+        -------
+        pandas.DataFrame
+            One row per fixed value, in the order of ``values``, with
+            columns ``objective`` and ``rise`` (unit of ``objective``),
+            ``converged`` (bool) and one column per optimized parameter
+            (its unit), the fixed one included. ``DataFrame.attrs`` holds
+            ``'parameter'``, ``'estimate'`` and ``'fit_objective'``.
+        """
+        frame = pd.DataFrame({'objective': self.objective,
+                              'rise': self.rise,
+                              'converged': self.converged})
+        for column, name in enumerate(self.parameter_names):
+            frame[name] = self.parameters[:, column]
+        frame.attrs['parameter'] = self.parameter
+        frame.attrs['estimate'] = self.estimate
+        frame.attrs['fit_objective'] = float(self.fit_objective)
+        return frame
