@@ -10,7 +10,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from examples.pat import calibrate_band, fit_solubility, solubility, table_layout
+from examples.pat import calibrate_band, fit_solubility, table_layout
+from PharmaPy import Solubility
 
 pytestmark = pytest.mark.unit
 
@@ -19,40 +20,40 @@ INTERCEPT, SLOPE = 10.0, -4000.0  # [-], [K]: ln(ratio) is -3.3333 at 300 K and 
 
 
 def test_curve_and_saturation_temperature_are_inverse_to_each_other():
-    ratios = solubility.saturated_ratio(np.array([300.0, 320.0]), INTERCEPT, SLOPE)
+    ratios = Solubility.saturated_ratio(np.array([300.0, 320.0]), INTERCEPT, SLOPE)
 
     np.testing.assert_allclose(ratios, [0.0356740, 0.0820850], rtol=1e-6)
-    np.testing.assert_allclose(solubility.saturation_temperature(ratios, INTERCEPT, SLOPE), [300.0, 320.0])
-    assert solubility.dissolution_enthalpy(SLOPE) == pytest.approx(33257.85, abs=0.01)  # 8.314462618 * 4000
+    np.testing.assert_allclose(Solubility.saturation_temperature(ratios, INTERCEPT, SLOPE), [300.0, 320.0])
+    assert Solubility.dissolution_enthalpy(SLOPE) == pytest.approx(33257.85, abs=0.01)  # 8.314462618 * 4000
 
 
 def test_fit_recovers_the_constants_and_reports_the_scatter_about_the_curve():
     temperatures = np.array([290.0, 300.0, 325.0])  # [K]
-    exact = solubility.saturated_ratio(temperatures, INTERCEPT, SLOPE)
+    exact = Solubility.saturated_ratio(temperatures, INTERCEPT, SLOPE)
 
-    intercept, slope, scatter = solubility.fit_vant_hoff(temperatures, exact)
+    intercept, slope, scatter = Solubility.fit_vant_hoff(temperatures, exact)
     assert (intercept, slope) == pytest.approx((INTERCEPT, SLOPE))
     assert scatter == pytest.approx(0.0, abs=1e-12)
 
     # Two points 10 % above and below the curve at each of two temperatures: the
     # fit keeps the curve and every residual of ln(ratio) is 0.1.
     doubled = np.repeat([290.0, 325.0], 2)
-    spread = solubility.saturated_ratio(doubled, INTERCEPT, SLOPE) * np.exp([0.1, -0.1, 0.1, -0.1])
-    intercept, slope, scatter = solubility.fit_vant_hoff(doubled, spread)
+    spread = Solubility.saturated_ratio(doubled, INTERCEPT, SLOPE) * np.exp([0.1, -0.1, 0.1, -0.1])
+    intercept, slope, scatter = Solubility.fit_vant_hoff(doubled, spread)
     assert (intercept, slope, scatter) == pytest.approx((INTERCEPT, SLOPE, 0.1))
 
 
 def test_solubility_refuses_inputs_it_cannot_use():
     with pytest.raises(ValueError, match="two distinct temperatures"):
-        solubility.fit_vant_hoff([300.0, 300.0], [0.03, 0.04])
+        Solubility.fit_vant_hoff([300.0, 300.0], [0.03, 0.04])
     with pytest.raises(ValueError, match="must be positive"):
-        solubility.fit_vant_hoff([300.0, 310.0], [0.03, 0.0])
+        Solubility.fit_vant_hoff([300.0, 310.0], [0.03, 0.0])
     with pytest.raises(ValueError, match="equal one-dimensional shapes"):
-        solubility.fit_vant_hoff([300.0, 310.0], [0.03])
+        Solubility.fit_vant_hoff([300.0, 310.0], [0.03])
     with pytest.raises(ValueError, match="must be positive"):
-        solubility.saturation_temperature(0.0, INTERCEPT, SLOPE)
+        Solubility.saturation_temperature(0.0, INTERCEPT, SLOPE)
     with pytest.raises(ValueError, match="does not reach a ratio of 30000"):  # above exp(10) = 22026
-        solubility.saturation_temperature(30000.0, INTERCEPT, SLOPE)
+        Solubility.saturation_temperature(30000.0, INTERCEPT, SLOPE)
 
 
 # A dataset of another compound that follows the curve above. The band reads
@@ -74,7 +75,7 @@ def other_dataset(tmp_path):
     log_temperature = np.interp(log_time, [0.0, 1000.0, 2000.0, 2200.0, 3000.0, 3200.0, 4000.0, 4200.0, 4800.0],
                                 [290.0, 290.0, 325.0, 340.0, 340.0, 330.0, 330.0, 290.0, 290.0])  # [K]
     solid_present = (log_time <= 2000.0) | (log_time >= 4200.0)
-    ratios = np.concatenate((solubility.saturated_ratio(SATURATED_TEMPERATURES, INTERCEPT, SLOPE), [0.1] * 6, [0.03] * 3))
+    ratios = np.concatenate((Solubility.saturated_ratio(SATURATED_TEMPERATURES, INTERCEPT, SLOPE), [0.1] * 6, [0.03] * 3))
     times = np.concatenate((SATURATED_TIMES, CLEAR_TIMES, END_TIMES))
     (tmp_path / "reduced").mkdir()
     for kind, columns in (("uv", {"peak": "-"}), ("thermo", {"liquid_temperature": "K"}),
@@ -130,7 +131,7 @@ def test_workflow_recovers_the_curve_of_a_dataset_of_another_compound(other_data
     # scatter shows.
     shifted = result["treatments"]["common_baseline"]
     run_b = shifted["runs"]["run_b"]
-    assert float(solubility.saturated_ratio(290.0, run_b["intercept"], run_b["slope_K"])) == pytest.approx(0.0238, rel=0.01)
+    assert float(Solubility.saturated_ratio(290.0, run_b["intercept"], run_b["slope_K"])) == pytest.approx(0.0238, rel=0.01)
     assert shifted["pooled"]["scatter"] > 100 * result["treatments"]["common_slope"]["pooled"]["scatter"]
 
 
@@ -156,7 +157,7 @@ def test_caffeine_pooled_curve_under_each_treatment(caffeine, treatment, scatter
 
     assert curve["count"] == 177
     assert curve["scatter"] == pytest.approx(scatter, abs=0.002)
-    grams_per_100_g = 100.0 * solubility.saturated_ratio(np.array([293.15, 313.15]), curve["intercept"], curve["slope_K"])
+    grams_per_100_g = 100.0 * Solubility.saturated_ratio(np.array([293.15, 313.15]), curve["intercept"], curve["slope_K"])
     assert grams_per_100_g == pytest.approx([at_20C, at_40C], abs=0.01)
     assert curve["charge_saturation_temperature_K"] - 273.15 == pytest.approx(saturation_C, abs=0.1)
     assert curve["minimum_temperature_K"] - 273.15 == pytest.approx(19.6, abs=0.1)
@@ -165,7 +166,7 @@ def test_caffeine_pooled_curve_under_each_treatment(caffeine, treatment, scatter
 
 def test_caffeine_runs_agree_better_when_they_share_the_slope(caffeine):
     def at_20C(treatment):
-        return [100.0 * float(solubility.saturated_ratio(293.15, curve["intercept"], curve["slope_K"]))
+        return [100.0 * float(Solubility.saturated_ratio(293.15, curve["intercept"], curve["slope_K"]))
                 for curve in caffeine["treatments"][treatment]["runs"].values()]  # [g per 100 g water]
 
     assert at_20C("common_baseline") == pytest.approx([1.95, 1.61, 1.63], abs=0.01)

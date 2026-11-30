@@ -25,9 +25,9 @@ from typing import Callable
 
 import numpy as np
 
-from PharmaPy import SizeDistributions, SlurryMeasurements
+from PharmaPy import SizeDistributions, SlurryMeasurements, Solubility
 
-from . import dataset, solubility
+from . import dataset
 
 MODELS = ("legacy", "refactored")
 MOMENT_COUNT = 4  # orders 0 to 3: the least that gives the crystal volume
@@ -125,7 +125,7 @@ def load_case(case: Path, run_id: str, treatment: str) -> tuple[CoolingCase, dic
 
     def saturated_ratio(temp):
         """Return the solute per solvent at saturation [kg/kg] at a temperature [K]."""
-        return solubility.saturated_ratio(temp, curve["intercept"], curve["slope_K"])
+        return Solubility.saturated_ratio(temp, curve["intercept"], curve["slope_K"])
 
     inputs = CoolingCase(
         database=str(case / description["properties"]["file"]),

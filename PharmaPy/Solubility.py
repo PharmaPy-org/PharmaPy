@@ -5,7 +5,8 @@
 ``ratio`` is the dissolved solute per solvent at saturation [kg/kg] and ``T`` the
 temperature [K]. For an ideal solution ``slope`` is minus the dissolution enthalpy
 over the gas constant; here it is an empirical two-constant curve, valid only over
-the temperatures it was fitted on.
+the temperatures it was fitted on. ``PharmaPy.Kinetics.CrystKinetics`` takes the
+curve as ``solub_fn`` with ``solubility_basis="mass_per_mass_solvent"``.
 """
 from __future__ import annotations
 
