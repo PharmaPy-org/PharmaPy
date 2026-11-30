@@ -495,6 +495,36 @@ parameters, where they are exact. Fits made with IPOPT or a custom
 optimizer, spectral fits, and fits that combine fixed parameters with
 sensitivities from the model or :code:`jac_fun` are refused.
 
+Bands on predictions
+--------------------
+
+:code:`StatsModule.prediction_band(predict, parameter_sets, alpha=0.95)`
+carries a set of parameter vectors through any prediction of the model, a
+curve at times of interest, a product size or a yield, fitted or not, and
+returns the range that holds the central fraction :code:`alpha` of the
+results at each point (:code:`lower`, :code:`median`, :code:`upper` and all
+:code:`predictions`). What the band means follows from the vectors:
+
+* Draws from the linearized covariance,
+  :code:`StatisticsClass.draw_parameters(num_samples, covar_params=None)`,
+  or the refits of :code:`StatisticsClass.bootstrap_params` give a
+  confidence band of the model prediction. It holds point by point, and it
+  includes neither the measurement error of a new observation nor any error
+  of the model itself.
+* Vectors that are not a random sample, such as the rows of a
+  :code:`ParameterProfile` inside its limits, give an envelope with
+  :code:`alpha=1`.
+
+.. code-block:: python
+
+    statistics = StatisticsClass(estimator)
+    draws = statistics.draw_parameters(200)
+    band = prediction_band(lambda theta: product_size(theta), draws)
+
+    inside = profile.rise <= 1.92
+    envelope = prediction_band(lambda theta: product_size(theta),
+                               profile.parameters[inside], alpha=1)
+
 Verifying derivatives
 ---------------------
 

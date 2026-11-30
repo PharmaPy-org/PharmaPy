@@ -10,7 +10,7 @@ import copy
 import dataclasses
 import numbers
 from types import MappingProxyType
-from typing import Mapping, NamedTuple, Optional, Sequence, Union
+from typing import Callable, Mapping, NamedTuple, Optional, Sequence, Union
 
 import numpy as np
 import numpy.typing as npt
@@ -1243,6 +1243,60 @@ class StatisticsClass:
 
         return axes
 
+    def draw_parameters(self, num_samples, covar_params=None):
+        """Draw parameter vectors from the linearized uncertainty of the fit.
+
+        Parameters
+        ----------
+        num_samples : int
+            Number of draws [-]; at least 1.
+        covar_params : numpy.ndarray, optional
+            Covariance of the optimized parameters, shape
+            ``(num_params, num_params)``, entry ``(i, j)`` in the product of
+            the units of parameters ``i`` and ``j``; symmetric positive
+            definite. The default is the estimator's ``covar_params``.
+
+        Returns
+        -------
+        numpy.ndarray
+            Draws from ``N(params_convg, covar_params)``, shape
+            ``(num_samples, num_params)``, in optimized-parameter
+            (``name_params``) order and units. ``prediction_band`` carries
+            them through any model prediction.
+
+        Raises
+        ------
+        ValueError
+            If ``num_samples`` is not a positive integer, the estimator's
+            own covariance is undefined (all NaN), or the covariance is not
+            a finite, positive-definite ``(num_params, num_params)`` matrix
+            (a given one must also be symmetric, see
+            ``_covariance_factor``).
+
+        Notes
+        -----
+        The draws are those of ``bootstrap_confid``, whose Notes give the
+        construction; ``numpy.random.seed`` reproduces them. No model is
+        evaluated. The covariance is a linearization around
+        ``params_convg``: draws of a parameter the data do not identify are
+        not meaningful.
+        """
+        num_samples = _validated_count(num_samples, 'num_samples')
+        # Lower Cholesky factor [param units]. The estimator's own
+        # covariance is only symmetrized; a user matrix is also checked.
+        if covar_params is None:
+            _require_defined_covariance(self.inst.covar_params,
+                                        'StatisticsClass.draw_parameters')
+            chol_lower = _covariance_factor(self.inst.covar_params,
+                                            self.num_par,
+                                            check_symmetry=False)
+        else:
+            chol_lower = _covariance_factor(covar_params, self.num_par)
+
+        # [-], independent standard normal draws
+        std_normal = np.random.standard_normal((num_samples, self.num_par))
+        return self.params + std_normal @ chol_lower.T  # [param units]
+
     def bootstrap_confid(self, num_samples, plot=True, covar_params=None):
         """Propagate parameter uncertainty into model predictions.
 
@@ -1329,20 +1383,11 @@ class StatisticsClass:
         approximation.
         """
         num_samples = _validated_count(num_samples, 'num_samples')
-        # Lower Cholesky factor [param units]. The estimator's own
-        # covariance is only symmetrized; a user matrix is also checked.
         if covar_params is None:
             _require_defined_covariance(self.inst.covar_params,
                                         'StatisticsClass.bootstrap_confid')
-            chol_lower = _covariance_factor(self.inst.covar_params,
-                                            self.num_par,
-                                            check_symmetry=False)
-        else:
-            chol_lower = _covariance_factor(covar_params, self.num_par)
-
-        # [-], independent standard normal draws
-        std_normal = np.random.standard_normal((num_samples, self.num_par))
-        samples = self.params + std_normal @ chol_lower.T  # [param units]
+        # [param units], draws from N(params_convg, covar_params)
+        samples = self.draw_parameters(num_samples, covar_params)
 
         estimator = _isolated_estimator(self.inst)
         try:
@@ -3546,3 +3591,126 @@ class ParameterProfile:
         frame.attrs['estimate'] = self.estimate
         frame.attrs['fit_objective'] = float(self.fit_objective)
         return frame
+
+
+class PredictionBand(NamedTuple):
+    """Band of a model prediction over a set of parameter vectors.
+
+    Built by ``prediction_band``.
+
+    Attributes
+    ----------
+    lower : numpy.ndarray
+        Quantile ``(1 - alpha) / 2`` of the predictions at each point, in
+        the shape and units of one prediction.
+    median : numpy.ndarray
+        Median of the predictions at each point, same shape and units.
+    upper : numpy.ndarray
+        Quantile ``(1 + alpha) / 2`` at each point, same shape and units.
+    predictions : numpy.ndarray
+        Prediction of every parameter vector, shape ``(m, ...)``, in the
+        order the vectors were given.
+    alpha : float
+        Fraction of the predictions between ``lower`` and ``upper`` [-].
+    """
+
+    lower: np.ndarray
+    median: np.ndarray
+    upper: np.ndarray
+    predictions: np.ndarray
+    alpha: float
+
+
+def prediction_band(predict: Callable, parameter_sets: npt.ArrayLike,
+                    alpha: float = 0.95) -> PredictionBand:
+    """Carry a set of parameter vectors through a model prediction.
+
+    The prediction is evaluated at every parameter vector and reduced, point
+    by point, to the range that holds the central fraction ``alpha`` of the
+    results. It can be any output of the model, fitted or not: a curve at
+    times of interest, a product size, a yield.
+
+    Parameters
+    ----------
+    predict : callable
+        ``predict(parameters)`` returning the prediction for one parameter
+        vector, shape ``(n,)`` in the parameter units, as an array of any
+        shape that is the same for every vector.
+    parameter_sets : array_like
+        Parameter vectors, shape ``(m, n)`` with ``m >= 1``, one per row,
+        each column in the unit of its parameter.
+    alpha : float, optional
+        Fraction of the predictions inside the band [-], in ``(0, 1]``.
+        The default is 0.95; 1 gives the smallest and largest prediction.
+
+    Returns
+    -------
+    PredictionBand
+        ``lower``, ``median`` and ``upper`` in the shape and units of one
+        prediction, and all ``predictions``.
+
+    Raises
+    ------
+    TypeError
+        If ``alpha`` is not a real number or ``parameter_sets`` does not
+        hold real numbers.
+    ValueError
+        If ``alpha`` is not in ``(0, 1]``; ``parameter_sets`` is not
+        two-dimensional or is empty; a prediction is not finite; or two
+        predictions differ in shape.
+    Exception
+        Whatever ``predict`` raises.
+
+    Notes
+    -----
+    What the band means follows from where the vectors come from. For
+    draws from the uncertainty of a fit (``StatisticsClass.draw_parameters``
+    or the refits of ``StatisticsClass.bootstrap_params``) it is a
+    confidence band of the model prediction at level ``alpha``. It holds
+    point by point, not for a whole curve at once, and it does not include
+    the measurement error of a new observation or any error of the model
+    itself. Vectors that are not a random sample, such as the rows of a
+    ``ParameterProfile`` inside its limits, have no quantiles to speak of:
+    use ``alpha=1`` for their envelope.
+
+    Quantiles are interpolated linearly between the sorted predictions
+    (``numpy.quantile``). With ``m`` vectors the outermost quantile that is
+    not the extreme prediction itself is ``1 / (m - 1)``, so a narrow tail
+    needs many vectors.
+    """
+    if isinstance(alpha, bool) or not isinstance(alpha, numbers.Real):
+        raise TypeError(
+            f"alpha must be a real number in (0, 1]; got "
+            f"{type(alpha).__name__}")
+    level = float(alpha)  # [-]
+    if not 0.0 < level <= 1.0:
+        raise ValueError(f"alpha must be in (0, 1]; got {alpha!r}")
+
+    sets = np.asarray(parameter_sets)  # [parameter units]
+    if sets.dtype.kind not in 'iuf':
+        raise TypeError(
+            f"parameter_sets must hold real numbers; got dtype {sets.dtype}")
+    if sets.ndim != 2 or sets.size == 0:
+        raise ValueError(
+            "parameter_sets must hold one parameter vector per row, shape "
+            f"(m, n) with m, n >= 1; got shape {sets.shape}")
+    sets = sets.astype(float)
+
+    predictions = []  # [prediction units], one array per vector
+    for index, parameters in enumerate(sets):
+        prediction = np.asarray(predict(parameters.copy()), dtype=float)
+        if predictions and prediction.shape != predictions[0].shape:
+            raise ValueError(
+                f"The prediction of parameter set {index} has shape "
+                f"{prediction.shape}; the first one has "
+                f"{predictions[0].shape}")
+        if not np.isfinite(prediction).all():
+            raise ValueError(
+                f"The prediction of parameter set {index} "
+                f"({parameters.tolist()}) is not finite")
+        predictions.append(prediction)
+
+    stacked = np.stack(predictions)
+    lower, median, upper = np.quantile(
+        stacked, [(1.0 - level) / 2.0, 0.5, (1.0 + level) / 2.0], axis=0)
+    return PredictionBand(lower, median, upper, stacked, level)
