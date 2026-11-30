@@ -24,6 +24,7 @@ import json
 import os
 from pathlib import Path, PureWindowsPath
 import pickle
+from shutil import copytree, ignore_patterns
 import stat
 import subprocess
 import sys
@@ -1858,13 +1859,14 @@ def test_model_revision_detects_the_installed_version_by_default():
 FOREIGN_VERSION = '9.9.9'  # version label of the synthetic distribution
 
 
-def run_with_foreign_distribution(tmp_path, editable_directory):
+def run_with_foreign_distribution(tmp_path: Path, editable_directory: Path,
+                                  source_tree: Path):
     """Report the detected version beside a foreign editable distribution.
 
     A child process puts a synthetic ``pharmapy_sim-9.9.9.dist-info``
     first on ``sys.path``, so ``importlib.metadata`` finds it before any
-    installed copy, while ``PharmaPy`` is imported from this tree. The test
-    process itself is not changed.
+    installed copy, while ``PharmaPy`` is imported from the selected source
+    tree. The test process itself is not changed.
 
     Parameters
     ----------
@@ -1873,6 +1875,8 @@ def run_with_foreign_distribution(tmp_path, editable_directory):
     editable_directory : pathlib.Path
         Directory named by the distribution's PEP 610 editable
         ``direct_url.json``.
+    source_tree : pathlib.Path
+        Project directory containing the package to import in the subprocess.
 
     Returns
     -------
@@ -1893,7 +1897,7 @@ def run_with_foreign_distribution(tmp_path, editable_directory):
     script = textwrap.dedent(f"""
         import sys
         sys.path.insert(0, {str(site)!r})
-        sys.path.insert(1, {str(ROOT)!r})
+        sys.path.insert(1, {str(source_tree)!r})
         from importlib import metadata
         import PharmaPy
         from PharmaPy.Records import ModelRevision
@@ -1913,18 +1917,39 @@ def run_with_foreign_distribution(tmp_path, editable_directory):
     return tuple(result.stdout.splitlines())
 
 
+@pytest.fixture(scope='module')
+def spaced_source_tree(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Copy the package once into a source directory containing spaces.
+
+    Parameters
+    ----------
+    tmp_path_factory : pytest.TempPathFactory
+        Factory for a temporary module-scoped directory.
+
+    Returns
+    -------
+    pathlib.Path
+        Source directory for importing the real package in subprocesses.
+    """
+    source_tree = tmp_path_factory.mktemp('calibration') / 'checkout with spaces'
+    copytree(ROOT / 'PharmaPy', source_tree / 'PharmaPy',
+             ignore=ignore_patterns('__pycache__'))
+    return source_tree
+
+
 @pytest.mark.parametrize('editable, expected', [
     ('parent', 'None'),  # an outer project containing this tree
     ('unrelated', 'None'),
     ('tree', FOREIGN_VERSION),  # exactly this project directory
 ])
 def test_installed_version_requires_the_distribution_of_this_tree(
-        tmp_path, editable, expected):
-    directory = {'parent': ROOT.parent, 'unrelated': tmp_path,
-                 'tree': ROOT}[editable]
-    version, recorded, package = run_with_foreign_distribution(tmp_path,
-                                                               directory)
-    assert Path(package).resolve() == (ROOT / 'PharmaPy').resolve()
+        tmp_path, editable, expected, spaced_source_tree):
+    """Check exact editable-install identity even when the path contains spaces."""
+    directory = {'parent': spaced_source_tree.parent, 'unrelated': tmp_path,
+                 'tree': spaced_source_tree}[editable]
+    version, recorded, package = run_with_foreign_distribution(
+        tmp_path, directory, spaced_source_tree)
+    assert Path(package).resolve() == (spaced_source_tree / 'PharmaPy').resolve()
     assert version == FOREIGN_VERSION
     assert recorded == expected
 
