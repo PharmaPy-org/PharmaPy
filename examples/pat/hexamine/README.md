@@ -6,8 +6,10 @@ crystallization kinetics. `kinetics_from_measured_size.ipynb` goes through it st
 by step on the refactored `BatchCrystallizer` and `ParameterEstimation`, first with
 the method of moments and then on a size grid. The seed descriptions and the
 predicted measurements come from `PharmaPy.SizeDistributions` and
-`PharmaPy.SlurryMeasurements`. It needs the Assimulo solver stack and takes about
-ten minutes to run.
+`PharmaPy.SlurryMeasurements`. The limit on nucleation comes from
+`ParameterEstimation.profile_parameter`, and the bands on the predictions from
+`StatsModule.prediction_band`. It needs the Assimulo solver stack and takes about
+25 minutes to run.
 
 ## Source
 
