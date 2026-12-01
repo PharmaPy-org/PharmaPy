@@ -13,6 +13,14 @@ The selection stands for now. It may be replaced or joined by data from other
 compounds if those prove more useful; the readers and the measurement
 equations are written to carry over.
 
+**Update, 2026-11-30.** The workstream owners have since selected hexamine
+crystallized from ethanol (Leeming et al., 2023; `examples/pat/hexamine/`) as
+the case for #358 to #360, because its seed, its concentration over time and its
+product size distribution are all reported. The azithromycin runs of the lab
+(`examples/pat/azithromycin/`) are the companion case for the measurement side.
+The caffeine runs stay in the repository as a described dataset. Everything below
+is the record of the first selection and was not rewritten.
+
 ## 1. Ownership
 
 | Role | Owner |
