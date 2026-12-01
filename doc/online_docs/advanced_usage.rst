@@ -758,7 +758,13 @@ and summation in binary64. The phase stores the completed concentrations on
 the authoritative concentration basis. Later updates and reactor results derive
 their inventory from the concentrations, and :code:`getInventoryDensity()`
 reports that inventory density. The optional :code:`bulk_density` record
-retains the initial value and its source for traceability. The additive-volume
+retains the initial value and its source for traceability; its provisional
+public import path is :code:`PharmaPy.Phases.BulkLiquidDensity`. Because
+:code:`BulkLiquidDensity` stores free-text provenance rather than structured
+temperature, pressure, or composition bounds, :code:`LiquidPhase` does not
+validate ``temp`` or ``pres`` against ``source``; verifying state
+compatibility is the caller's responsibility. Structured reference-state
+fields and range checks are deferred to issue #353. The additive-volume
 property calculation :code:`getDensity()` keeps its existing meaning.
 
 This synthetic example prescribes 1050 kg/m³ for a two-litre charge. For a

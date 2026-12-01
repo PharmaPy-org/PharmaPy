@@ -1,4 +1,4 @@
-"""Internal property inputs for liquid construction."""
+"""Provisional bulk liquid property inputs re-exported from ``PharmaPy.Phases``."""
 
 from dataclasses import dataclass
 from math import fsum, inf, isfinite, ulp
@@ -25,10 +25,15 @@ class BulkLiquidDensity:
 
     Notes
     -----
+    The provisional public import path is ``PharmaPy.Phases.BulkLiquidDensity``.
     The density applies at the composition, temperature and pressure at
-    which it was obtained. The caller supplies compatible solute
-    concentrations and initial phase conditions. This value is used once
-    to complete a single-solvent inventory and carries no model for state
+    which it was obtained. This record carries provenance text rather than
+    structured temperature, pressure, or composition-range metadata, so
+    ``LiquidPhase`` does not check ``temp`` or ``pres`` against ``source``;
+    verifying state compatibility is the caller's responsibility. Structured
+    reference-state fields and applicability checks are deferred to the
+    broader property interface in issue #353. This value is used once to
+    complete a single-solvent inventory and carries no model for state
     changes.
     """
 
