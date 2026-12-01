@@ -19,18 +19,24 @@ Direct enumeration gives the D-optimal choice within the supplied plans
 for one additional run.
 
 The score maximizes the pooled log determinant in the fitted parameter
-units. With a full-rank baseline, the reported gain is the log of the
-determinant ratio, and :math:`\exp(-\mathrm{gain}/2)` is the predicted
-joint uncertainty volume relative to the baseline. A plan can also
-restore numerical rank to a deficient baseline. In that case the pool
-uses the numerically resolved directions from the baseline and the
-candidate's whitened sensitivities. The candidate is evaluated on the
-unresolved directions independently of the strength of the retained
-directions. Numerical null modes of the candidate are excluded from the
-gain calculation. A determinant ratio is undefined
-when the baseline is singular. Unrankable and failed plans carry an
-explicit status and diagnostic. A report with no ranked entry has no
-recommendation.
+units. With a full-rank, identifiable baseline, the reported gain is the log
+of the determinant ratio, and :math:`\exp(-\mathrm{gain}/2)` is the predicted
+joint uncertainty volume relative to the baseline. Baseline rank respects the
+calibration report's ``resolution_floor``, ``unresolved_parameters``, and
+``zero_information``: directions at or below the sensitivity resolution floor
+are treated as unresolved rather than full-rank baseline information. A plan
+can restore numerical rank to a deficient or partially unresolved baseline. In
+that case the pool uses the resolved baseline directions (discarding
+untrustworthy baseline directions) and the candidate's whitened sensitivities,
+certifying rank repair in an observation-coordinate-invariant way from the
+principal angles between the candidate row space and the baseline subspaces
+(bounded by the report's resolution floor and Gram-matrix roundoff) and the
+Sylvester rank bound. The candidate is evaluated on the unresolved directions independently of the strength of the retained directions. Numerical
+null modes of the candidate are excluded from the gain calculation. A
+determinant ratio is undefined when the baseline is singular or not
+identifiable.
+Unrankable and failed plans carry an explicit status and diagnostic. A report
+with no ranked entry has no recommendation.
 
 Use ``get_identifiability(include_mse=False)`` when the calibration
 noise is absolute. Use ``include_mse=True`` when the calibration

@@ -686,3 +686,741 @@ def test_missing_fisher_information_and_nonconvergence_are_distinct():
     large_estimate = np.sqrt(np.finfo(float).max)  # [p_i]
     with pytest.raises(ValueError, match='normalized Fisher information must be finite'):
         pydex_prior(orthogonal_fit(sensitivity=2.0, estimate=large_estimate))
+
+
+def test_resolution_floor_marks_weak_direction_unresolved_and_blocks_repeat_repair():
+    """Align baseline rank and subspace-angle rejection with fit.resolution_floor."""
+    names = ('a', 'b')
+    units = dict.fromkeys(names, '[-]')
+    # Weak perturbation (1e-5) gives singular value ~3.5e-6: well above
+    # roundoff (~1e-7) yet far below resolution_floor (~1.4e-3 at rtol=1e-3).
+    perturbation = 1e-5  # [1 / p_b]
+    jacobian = np.array([
+        [1.0, 1.0, 0.0, 0.0],
+        [1.0, 1.0 + perturbation, 0.0, 0.0],
+    ])  # [1 / p_i], shape (2, 4)
+    fit = IdentifiabilityReport.from_fit(
+        jacobian, np.zeros(4), [1.0, 1.0], names, 4,
+        noise_model='declared_uncertainty', measurement_units={'y': '[-]'},
+        jacobian_source='jac_fun', jacobian_rtol=1e-3,
+        include_mse=False, convergence={'success': True})
+    assert not fit.identifiable
+    assert len(fit.unresolved_directions) == 1
+
+    def along(vec):
+        """Build a one-observation sensitivity callback for a fixed vector.
+
+        Parameters
+        ----------
+        vec : sequence of float
+            Sensitivity values [1 / p_i] ordered as ``names``.
+
+        Returns
+        -------
+        callable
+            Callback accepting a parameter mapping and returning a mapping from
+            parameter name to a 1-element list [1 / p_i].
+        """
+        def evaluate(_point):
+            """Return one-observation sensitivities keyed by parameter name.
+
+            Parameters
+            ----------
+            _point : mapping of str to float
+                Accepted parameter estimates [p_i], unused by this linear case.
+
+            Returns
+            -------
+            dict of str to list of float
+                Length-1 sensitivity vector [1 / p_i] per parameter.
+            """
+            return {name: [val] for name, val in zip(names, vec)}
+        return evaluate
+
+    # near_repeat perturbs (1, 1) by 1e-4, still inside the ~1e-3 angle bound.
+    candidates = [
+        CandidateExperiment('repeat', along((1.0, 1.0)), [[1.0]]),
+        CandidateExperiment('near_repeat', along((1.0, 1.0 + 1e-4)), [[1.0]]),
+        CandidateExperiment('orthogonal', along((1.0, -1.0)), [[1.0]]),
+    ]  # Unit variance [-]
+    design = rank_experiments(fit, candidates, parameter_units=units)
+    assert design.baseline_rank == 1
+    ortho, near, repeat = design.candidates
+    assert [c.name for c in design.candidates] == ['orthogonal', 'near_repeat', 'repeat']
+    assert ortho.status == 'ranked' and ortho.combined_rank == 2
+    assert ortho.log_information_gain is None
+    assert near.status == 'rank_deficient' and near.combined_rank == 1
+    assert near.score is None and near.log_information_gain is None
+    assert repeat.status == 'rank_deficient' and repeat.combined_rank == 1
+    assert repeat.score is None and repeat.log_information_gain is None
+
+    # Same contract on the finite-difference sensitivity path.
+    fd_fit = IdentifiabilityReport.from_fit(
+        jacobian, np.zeros(4), [1.0, 1.0], names, 4,
+        noise_model='declared_uncertainty', measurement_units={'y': '[-]'},
+        jacobian_source='finite_difference', jacobian_rtol=1e-3,
+        output_rtol=1e-6, output_error_scale=1.0,
+        finite_difference_steps=[1e-3, 1e-3],
+        include_mse=False, convergence={'success': True})
+    assert not fd_fit.identifiable
+    fd_design = rank_experiments(fd_fit, candidates, parameter_units=units)
+    assert fd_design.baseline_rank == 1
+    assert [c.status for c in fd_design.candidates] == [
+        'ranked', 'rank_deficient', 'rank_deficient']
+    assert fd_design.candidates[0].log_information_gain is None
+
+
+def test_unresolved_parameter_is_treated_as_exact_null_direction():
+    """Discard a swamped parameter row as an exact null coordinate across orders."""
+    names = ('rise', 'k')
+    # First row (norm 10) has FD rounding bound 2*1e-2/(1e-2*10) = 0.2 < 1;
+    # second row is nonzero (diagonal > 0) yet swamped: 2*1e-2/(1e-2*sqrt(2)*1e-3) > 1.
+    strong_row = np.array([10.0, 0.0, 0.0, 0.0])  # [1 / p_rise]
+    swamped_row = np.array([1e-3, 1e-3, 0.0, 0.0])  # [1 / p_k]
+    base_jac = np.vstack([strong_row, swamped_row])  # [1 / p_i]
+    h_k = 3.0  # [1 / p_k], prospective sensitivity on the swamped coordinate
+    expected_score = np.log((strong_row @ strong_row) * h_k**2)  # log det
+
+    for order in ((0, 1), (1, 0)):
+        ordered = tuple(names[idx] for idx in order)
+        fit = IdentifiabilityReport.from_fit(
+            base_jac[list(order)], np.zeros(4), [1.0, 1.0], ordered, 4,
+            noise_model='declared_uncertainty', measurement_units={'y': '[-]'},
+            jacobian_source='finite_difference', jacobian_rtol=1e-4,
+            output_rtol=1e-2, output_error_scale=1.0,
+            finite_difference_steps=[1e-2, 1e-2],
+            include_mse=False, convergence={'success': True})
+        assert fit.unresolved_parameters == ('k',)
+        assert fit.fisher_information[order.index(1), order.index(1)] > 0
+
+        def repeat_rise(_point):
+            """Return sensitivities along the already resolved parameter.
+
+            Parameters
+            ----------
+            _point : mapping of str to float
+                Accepted parameter estimates [p_i], unused by this linear case.
+
+            Returns
+            -------
+            dict of str to list of float
+                Length-1 sensitivity vectors [1 / p_i] for ``rise`` and ``k``.
+            """
+            return {'rise': [1.0], 'k': [0.0]}
+
+        def observe_k(_point):
+            """Return sensitivities probing only the swamped parameter ``k``.
+
+            Parameters
+            ----------
+            _point : mapping of str to float
+                Accepted parameter estimates [p_i], unused by this linear case.
+
+            Returns
+            -------
+            dict of str to list of float
+                Length-1 sensitivity vectors [1 / p_i] for ``rise`` and ``k``.
+            """
+            return {'rise': [0.0], 'k': [h_k]}
+
+        candidates = [
+            CandidateExperiment('repeat_rise', repeat_rise, [[1.0]]),
+            CandidateExperiment('observe_k', observe_k, [[1.0]]),
+        ]  # Unit variance [-]
+        design = rank_experiments(fit, candidates, parameter_units=UNITS)
+        assert design.baseline_rank == 1
+        repaired, redundant = design.candidates
+        assert repaired.name == 'observe_k' and repaired.status == 'ranked'
+        assert repaired.combined_rank == 2
+        assert repaired.log_information_gain is None
+        assert repaired.score == pytest.approx(expected_score, rel=RTOL)
+        assert redundant.name == 'repeat_rise' and redundant.status == 'rank_deficient'
+        assert redundant.combined_rank == 1 and redundant.score is None
+
+
+def test_stronger_subspace_roundoff_repeat_requires_angular_bound():
+    """Ensure Gram-eigenvector rotation rejects repeats well above dot roundoff."""
+    names = ('a', 'b', 'c')
+    # At weak=1e-3, Gram eigenvector rotation produces repeat projection ~1.6e-13,
+    # five orders of magnitude above dot-product roundoff (~1.1e-18), while
+    # staying well above the eps-scale resolution floor so baseline_rank == 2.
+    weak = 1e-3  # [1 / p_i]
+    repeat_row = [0.0, weak, 2 * weak]  # [1 / p_i]
+    rows = np.array([[1.0, 1.0, 1.0], repeat_row,
+                     [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])  # [1 / p_i]
+    fit = IdentifiabilityReport.from_fit(
+        rows.T, np.zeros(len(rows)), np.ones(len(names)), names, len(rows),
+        noise_model='declared_uncertainty', measurement_units={'y': '[-]'},
+        jacobian_source='jac_fun', jacobian_rtol=np.finfo(float).eps,
+        include_mse=False, convergence={'success': True})
+
+    def repeated(point):
+        """Return the weak baseline row as a prospective observation.
+
+        Parameters
+        ----------
+        point : mapping of str to float
+            Accepted parameter estimates [p_i] supplying parameter order.
+
+        Returns
+        -------
+        dict of str to list of float
+            Length-1 sensitivity vectors [1 / p_i] repeating ``repeat_row``.
+        """
+        return {name: [entry] for name, entry in zip(point, repeat_row)}
+
+    def orthogonal(point):
+        """Return sensitivities along the exact baseline null direction.
+
+        Parameters
+        ----------
+        point : mapping of str to float
+            Accepted parameter estimates [p_i] supplying parameter order.
+
+        Returns
+        -------
+        dict of str to list of float
+            Length-1 sensitivity vectors [1 / p_i] along ``(1, -2, 1)``.
+        """
+        return {name: [entry] for name, entry in zip(point, (1.0, -2.0, 1.0))}
+
+    # Precondition: verify that Gram-eigenvector rotation produces a nonzero
+    # repeat projection strictly above candidate SVD roundoff so the test
+    # cannot pass vacuously if the subspace-angle bound is removed.
+    fisher = fit.fisher_information  # [1 / (p_i * p_j)]
+    scale = np.sqrt(np.diag(fisher))  # [1 / p_i]
+    scaled_gram = fisher / scale[:, None] / scale  # [-]
+    _, vecs = np.linalg.eigh((scaled_gram + scaled_gram.T) / 2)  # [-], [-]
+    null_vec = vecs[:, 0]  # [-], smallest-eigenvalue eigenvector
+    repeat_scaled = np.asarray(repeat_row, dtype=float) / scale  # [-]
+    repeat_unit = repeat_scaled / np.linalg.norm(repeat_scaled)  # [-]
+    candidate_rtol = np.finfo(float).eps * len(names)  # [-]
+    assert abs(float(repeat_unit @ null_vec)) > 10 * candidate_rtol
+
+    candidates = [
+        CandidateExperiment('redundant', repeated, [[1.0]]),
+        CandidateExperiment('orthogonal', orthogonal, [[1.0]]),
+    ]  # Unit variance [-]
+    design = rank_experiments(fit, candidates, parameter_units=dict.fromkeys(names, '[-]'))
+    assert design.baseline_rank == 2
+    repair, repeat = design.candidates
+    assert repair.name == 'orthogonal' and repair.status == 'ranked'
+    assert repair.combined_rank == 3 and repair.log_information_gain is None
+    assert repeat.name == 'redundant' and repeat.status == 'rank_deficient'
+    assert repeat.combined_rank == 2 and repeat.score is None
+
+
+def test_pure_null_candidate_repairs_rank_below_saturation_and_blocks_at_saturation():
+    """Certify a pure computed-null repair when s < 1 and withhold repair at s = 1."""
+    names = ('a', 'b')
+    units = dict.fromkeys(names, '[-]')
+    # Identical rows give Jacobi-scaled singular values [sqrt(2), 0].
+    jacobian = np.array([
+        [1.0, 1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0, 0.0],
+    ])  # [1 / p_i]
+
+    def along(vec):
+        """Build a one-observation sensitivity callback for a fixed vector.
+
+        Parameters
+        ----------
+        vec : sequence of float
+            Sensitivity values [1 / p_i] ordered as ``names``.
+
+        Returns
+        -------
+        callable
+            Callback accepting a parameter mapping and returning a mapping from
+            parameter name to a 1-element list [1 / p_i].
+        """
+        def evaluate(_point):
+            """Return one-observation sensitivities keyed by parameter name.
+
+            Parameters
+            ----------
+            _point : mapping of str to float
+                Accepted parameter estimates [p_i], unused by this linear case.
+
+            Returns
+            -------
+            dict of str to list of float
+                Length-1 sensitivity vector [1 / p_i] per parameter.
+            """
+            return {name: [val] for name, val in zip(names, vec)}
+        return evaluate
+
+    candidates = [
+        CandidateExperiment('repeat', along((1.0, 1.0)), [[1.0]]),
+        CandidateExperiment('orthogonal', along((1.0, -1.0)), [[1.0]]),
+    ]  # Unit variance [-]
+
+    # At jacobian_rtol=0.42, delta=sqrt(2)*0.42, so Wedin s = 0.42/(1-0.42) = 0.724 < 1.
+    # A naive l1 bound (s * sqrt(2) > 1) would reject the pure null candidate,
+    # whereas the two-term bound (1 - c = 0.310 < 1) certifies it while blocking repeats.
+    fit_below = IdentifiabilityReport.from_fit(
+        jacobian, np.zeros(4), [1.0, 1.0], names, 4,
+        noise_model='declared_uncertainty', measurement_units={'y': '[-]'},
+        jacobian_source='jac_fun', jacobian_rtol=0.42,
+        include_mse=False, convergence={'success': True})
+    design_below = rank_experiments(fit_below, candidates, parameter_units=units)
+    assert design_below.baseline_rank == 1
+    ortho_below, repeat_below = design_below.candidates
+    assert ortho_below.name == 'orthogonal' and ortho_below.status == 'ranked'
+    assert ortho_below.combined_rank == 2 and ortho_below.log_information_gain is None
+    assert repeat_below.name == 'repeat' and repeat_below.status == 'rank_deficient'
+
+    # At jacobian_rtol=0.55, a - b - delta < delta so Wedin s saturates at 1.0:
+    # baseline orientation is completely uncertain and single-direction repair is not certified.
+    fit_saturated = IdentifiabilityReport.from_fit(
+        jacobian, np.zeros(4), [1.0, 1.0], names, 4,
+        noise_model='declared_uncertainty', measurement_units={'y': '[-]'},
+        jacobian_source='jac_fun', jacobian_rtol=0.55,
+        include_mse=False, convergence={'success': True})
+    design_sat = rank_experiments(fit_saturated, candidates, parameter_units=units)
+    assert design_sat.baseline_rank == 1
+    assert all(result.status == 'rank_deficient' for result in design_sat.candidates)
+    assert all(result.score is None for result in design_sat.candidates)
+
+
+def test_finite_fisher_nonidentifiable_fit_withholds_gain():
+    """Withhold log_information_gain when fit.identifiable is False despite full scaled rank."""
+    # Sensitivity 1e-160 gives finite Fisher 1e-320 whose inverse overflows,
+    # leaving unresolved_directions empty while fit.identifiable is False.
+    tiny = 1e-160  # [1 / p]
+    jacobian = np.array([[tiny, 0.0]])  # [1 / p], shape (1, 2), dof = 1
+    fit = IdentifiabilityReport.from_fit(
+        jacobian, np.zeros(2), [1.0], ('k',), 2,
+        noise_model='declared_uncertainty', measurement_units={'y': '[-]'},
+        jacobian_source='jac_fun', jacobian_rtol=np.finfo(float).eps,
+        include_mse=False, convergence={'success': True})
+    assert np.isfinite(fit.fisher_information).all()
+    assert fit.unresolved_directions == ()
+    assert not fit.identifiable
+
+    def candidate_sens(_point):
+        """Return a unit one-observation sensitivity for ``k``.
+
+        Parameters
+        ----------
+        _point : mapping of str to float
+            Accepted parameter estimate [p], unused by this linear case.
+
+        Returns
+        -------
+        dict of str to list of float
+            Length-1 sensitivity vector [1 / p] for ``k``.
+        """
+        return {'k': [1.0]}
+
+    candidate = CandidateExperiment('next', candidate_sens, [[1.0]])  # variance [-]
+    design = rank_experiments(fit, [candidate], parameter_units={'k': '1/s'})
+    result, = design.candidates
+    assert design.baseline_rank == 1
+    assert result.status == 'ranked'
+    assert result.log_information_gain is None
+    assert np.isfinite(result.score)
+
+
+def test_all_set_aside_parameters_and_resolution_floor_boundaries():
+    """Handle all-unresolved fits, floor equality, and nonfinite resolution floors."""
+    names = ('rise', 'k')
+    # Both rows nonzero yet swamped by FD rounding error -> empty informed block.
+    swamped = np.array([[1e-3, 0.0, 0.0, 0.0], [0.0, 1e-3, 0.0, 0.0]])  # [1 / p_i]
+    fit_all_swamped = IdentifiabilityReport.from_fit(
+        swamped, np.zeros(4), [1.0, 1.0], names, 4,
+        noise_model='declared_uncertainty', measurement_units={'y': '[-]'},
+        jacobian_source='finite_difference', jacobian_rtol=1e-4,
+        output_rtol=1e-2, output_error_scale=1.0,
+        finite_difference_steps=[1e-2, 1e-2],
+        include_mse=False, convergence={'success': True})
+    assert fit_all_swamped.unresolved_parameters == names
+
+    def full_rank_plan(_point):
+        """Return independent sensitivity rows of norms 1 and 2.
+
+        Parameters
+        ----------
+        _point : mapping of str to float
+            Accepted parameter estimates [p_i], unused by this linear case.
+
+        Returns
+        -------
+        dict of str to list of float
+            Length-2 sensitivity vectors [1 / p_i] for ``rise`` and ``k``.
+        """
+        return {'rise': [1.0, 0.0], 'k': [0.0, 2.0]}
+
+    candidate = CandidateExperiment('full', full_rank_plan, np.eye(2))  # variance [-]
+    design = rank_experiments(fit_all_swamped, [candidate], parameter_units=UNITS)
+    result, = design.candidates
+    assert design.baseline_rank == 0
+    assert result.status == 'ranked' and result.combined_rank == 2
+    assert result.log_information_gain is None
+    assert result.score == pytest.approx(np.log(4.0), rel=RTOL)
+
+    # Exact equality sigma == resolution_floor must NOT be retained (strict >).
+    equal_fit = replace(orthogonal_fit(), resolution_floor=1.0)
+    design_eq = rank_experiments(equal_fit, [candidate], parameter_units=UNITS)
+    assert design_eq.baseline_rank == 0
+    assert design_eq.candidates[0].log_information_gain is None
+
+    # Nonfinite resolution_floor must fail explicitly.
+    bad_floor_fit = replace(orthogonal_fit(), resolution_floor=np.nan)
+    with pytest.raises(ValueError, match='resolution_floor must be finite'):
+        rank_experiments(bad_floor_fit, [candidate], parameter_units=UNITS)
+
+
+def test_full_rank_candidate_is_certified_under_large_and_saturated_subspace_angles():
+    """Preserve independently full-rank candidates and observation rotation invariance."""
+    names = ('a', 'b')
+    units = dict.fromkeys(names, '[-]')
+    # Identical rows yield baseline Fisher [[2, 2], [2, 2]] (rank 1).
+    # Adding a full-rank candidate with C^T C = I_2 produces pooled Fisher
+    # [[3, 2], [2, 3]] with exact determinant 5 and score log(5) regardless of
+    # subspace_rtol or orthogonal rotations Q @ C of the observation coordinates.
+    jacobian = np.array([
+        [1.0, 1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0, 0.0],
+    ])  # [1 / p_i]
+    expected_score = float(np.log(5.0))  # log det in fitted units
+    theta_asym = np.deg2rad(37.0)  # [rad], asymmetric observation rotation
+    rotations = [
+        ('identity', np.eye(2)),
+        ('hadamard', np.array([[1.0, 1.0], [1.0, -1.0]]) / np.sqrt(2.0)),
+        ('rotated_37deg', np.array([
+            [np.cos(theta_asym), -np.sin(theta_asym)],
+            [np.sin(theta_asym), np.cos(theta_asym)],
+        ])),
+    ]  # [-]
+
+    def matrix_callback(mat):
+        """Build a sensitivity callback returning columns of ``mat``.
+
+        Parameters
+        ----------
+        mat : numpy.ndarray
+            Prospective sensitivity matrix [1 / p_i] of shape ``(m, 2)``.
+
+        Returns
+        -------
+        callable
+            Callback accepting a parameter mapping and returning sensitivity
+            arrays [1 / p_i] keyed by ``names``.
+        """
+        def evaluate(_point):
+            """Return sensitivity arrays [1 / p_i] keyed by parameter name.
+
+            Parameters
+            ----------
+            _point : mapping of str to float
+                Accepted parameter estimates [p_i], unused by this linear case.
+
+            Returns
+            -------
+            dict of str to numpy.ndarray
+                Length-``m`` sensitivity vectors [1 / p_i] per parameter.
+            """
+            return {name: mat[:, idx] for idx, name in enumerate(names)}
+        return evaluate
+
+    for rtol in (0.42, 0.55):
+        fit = IdentifiabilityReport.from_fit(
+            jacobian, np.zeros(4), [1.0, 1.0], names, 4,
+            noise_model='declared_uncertainty', measurement_units={'y': '[-]'},
+            jacobian_source='jac_fun', jacobian_rtol=rtol,
+            include_mse=False, convergence={'success': True})
+        candidates = [
+            CandidateExperiment(label, matrix_callback(rot), np.eye(2))
+            for label, rot in rotations
+        ]  # Unit variance [-]
+        design = rank_experiments(fit, candidates, parameter_units=units)
+        assert design.baseline_rank == 1
+        for result in design.candidates:
+            assert result.status == 'ranked', (rtol, result.name)
+            assert result.candidate_rank == 2
+            assert result.combined_rank == 2
+            assert result.log_information_gain is None
+            assert result.score == pytest.approx(expected_score, rel=RTOL)
+
+
+def test_rank_repair_is_invariant_to_orthogonal_observation_rotations():
+    """Verify 3D principal-angle threshold and rotated partial/full repair invariance."""
+    names = ('a', 'b', 'c')
+    units = dict.fromkeys(names, '[-]')
+    # Identical rows yield F_base = 2 * ones((3, 3)), singular values
+    # [sqrt(3), 0, 0], retained V_hat = [1, 1, 1]/sqrt(3), and 2D correlated
+    # null space N_hat. Candidate A = [[1, -1, 0], [1, 0, 1]] has
+    # ker(A) = span([1, 1, -1]/sqrt(3)), whose projection onto V_hat is 1/3.
+    # Thus W_A^T N_hat has singular values [1, 1/3]: A certifies full rank 3
+    # strictly below subspace_rtol = 1/3 and drops to combined rank 2 above 1/3,
+    # identically under orthogonal observation rotation Q @ A.
+    baseline_jac = np.array([
+        [1.0, 1.0, 0.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0, 0.0, 0.0],
+    ])  # [1 / p_i]
+    candidate_mat = np.array([
+        [1.0, -1.0, 0.0],
+        [1.0, 0.0, 1.0],
+    ])  # [1 / p_i], shape (2, 3), rank 2
+    rot_angle = np.deg2rad(29.0)  # [rad], arbitrary orthogonal observation rotation
+    rot = np.array([
+        [np.cos(rot_angle), -np.sin(rot_angle)],
+        [np.sin(rot_angle), np.cos(rot_angle)],
+    ])  # [-]
+    # Pooled Fisher F = 2*ones((3,3)) + A^T A = [[4, 1, 3], [1, 3, 2], [3, 2, 3]],
+    # determinant = 4*(9 - 4) - 1*(3 - 6) + 3*(2 - 9) = 2.
+    expected_score = float(np.log(2.0))  # log det in fitted units
+
+    def build_cb(mat):
+        """Build a sensitivity callback returning columns of ``mat``.
+
+        Parameters
+        ----------
+        mat : numpy.ndarray
+            Prospective sensitivity matrix [1 / p_i] of shape ``(m, 3)``.
+
+        Returns
+        -------
+        callable
+            Callback returning sensitivity arrays [1 / p_i] keyed by ``names``.
+        """
+        def evaluate(_point):
+            """Return sensitivity arrays [1 / p_i] keyed by parameter name.
+
+            Parameters
+            ----------
+            _point : mapping of str to float
+                Accepted parameter estimates [p_i], unused by this linear case.
+
+            Returns
+            -------
+            dict of str to numpy.ndarray
+                Length-``m`` sensitivity vectors [1 / p_i] per parameter.
+            """
+            return {name: mat[:, idx] for idx, name in enumerate(names)}
+        return evaluate
+
+    candidates = [
+        CandidateExperiment('unrotated', build_cb(candidate_mat), np.eye(2)),
+        CandidateExperiment('rotated', build_cb(rot @ candidate_mat), np.eye(2)),
+    ]  # Unit variance [-]
+
+    # For singular values [sqrt(3), 0, 0], resolution_floor = sqrt(3)*rtol so
+    # Wedin s = rtol / (1 - rtol): rtol=0.1 -> s = 1/9 < 1/3 (full rank 3);
+    # rtol=0.35 -> s = 7/13 > 1/3 (rank deficient, combined rank 2).
+    fit_tight = IdentifiabilityReport.from_fit(
+        baseline_jac, np.zeros(5), [1.0, 1.0, 1.0], names, 5,
+        noise_model='declared_uncertainty', measurement_units={'y': '[-]'},
+        jacobian_source='jac_fun', jacobian_rtol=0.1,
+        include_mse=False, convergence={'success': True})
+    design_tight = rank_experiments(fit_tight, candidates, parameter_units=units)
+    assert design_tight.baseline_rank == 1
+    for res in design_tight.candidates:
+        assert res.status == 'ranked' and res.combined_rank == 3
+        assert res.score == pytest.approx(expected_score, rel=RTOL)
+
+    fit_wide = IdentifiabilityReport.from_fit(
+        baseline_jac, np.zeros(5), [1.0, 1.0, 1.0], names, 5,
+        noise_model='declared_uncertainty', measurement_units={'y': '[-]'},
+        jacobian_source='jac_fun', jacobian_rtol=0.35,
+        include_mse=False, convergence={'success': True})
+    design_wide = rank_experiments(fit_wide, candidates, parameter_units=units)
+    assert design_wide.baseline_rank == 1
+    for res in design_wide.candidates:
+        assert res.status == 'rank_deficient' and res.combined_rank == 2
+        assert res.score is None
+
+
+def test_disparate_scale_rank_repair_preserves_rank_and_observation_invariance():
+    """Preserve certified rank and exact pooled score across 1e20 scale ratios and rotations."""
+    large_scale = 1e20  # [1 / p_a], disparate candidate sensitivity scale
+
+    def make_matrix_cb(param_names, mat):
+        """Build a sensitivity callback returning columns of ``mat``.
+
+        Parameters
+        ----------
+        param_names : tuple of str
+            Ordered parameter names corresponding to columns of ``mat``.
+        mat : numpy.ndarray
+            Prospective sensitivity matrix [1 / p_i] of shape ``(m, p)``.
+
+        Returns
+        -------
+        callable
+            Callback returning sensitivity arrays [1 / p_i] keyed by parameter name.
+        """
+        def evaluate(_point):
+            """Return sensitivity arrays [1 / p_i] keyed by parameter name.
+
+            Parameters
+            ----------
+            _point : mapping of str to float
+                Accepted parameter estimates [p_i], unused by this linear case.
+
+            Returns
+            -------
+            dict of str to numpy.ndarray
+                Length-``m`` sensitivity vectors [1 / p_i] per parameter.
+            """
+            return {name: mat[:, idx] for idx, name in enumerate(param_names)}
+        return evaluate
+
+    # Case 1 (3-parameter rank-1 baseline + full-rank disparate scales across
+    # all column orderings, including Astra's diag(1e10, 1e10, 1e40) probe):
+    # F_pool = 2*ones((3,3)) + diag(d0^2, d1^2, d2^2).
+    names3 = ('a', 'b', 'c')
+    units3 = dict.fromkeys(names3, '[-]')
+    jac3 = np.array([
+        [1.0, 1.0, 0.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0, 0.0, 0.0],
+    ])  # [1 / p_i]
+    fit3 = IdentifiabilityReport.from_fit(
+        jac3, np.zeros(5), [1.0, 1.0, 1.0], names3, 5,
+        noise_model='declared_uncertainty', measurement_units={'y': '[-]'},
+        jacobian_source='jac_fun', jacobian_rtol=0.42,
+        include_mse=False, convergence={'success': True})
+    # Exact 3x3 orthogonal Householder reflection (I - 2 u u^T, u = [1, 2, -2]/3).
+    u3 = np.array([1.0, 2.0, -2.0]) / 3.0  # [-]
+    q3 = np.eye(3) - 2.0 * np.outer(u3, u3)  # [-]
+    expected3 = float(np.log(5.0) + 2.0 * np.log(large_scale))  # log(5e40 + 2)
+    for idx, diag_vals in enumerate((
+        (large_scale, 1.0, 1.0),
+        (1.0, large_scale, 1.0),
+        (1.0, 1.0, large_scale),
+    )):
+        c3 = np.diag(diag_vals)  # [1 / p_i]
+        cands3 = [
+            CandidateExperiment(f'diag3_{idx}', make_matrix_cb(names3, c3), np.eye(3)),
+            CandidateExperiment(f'rotated3_{idx}', make_matrix_cb(names3, q3 @ c3), np.eye(3)),
+        ]  # Unit variance [-]
+        design3 = rank_experiments(fit3, cands3, parameter_units=units3)
+        assert design3.baseline_rank == 1
+        for res in design3.candidates:
+            assert res.status == 'ranked', res
+            assert res.candidate_rank == 3 and res.combined_rank == 3
+            assert res.log_information_gain is None
+            assert res.score == pytest.approx(expected3, rel=RTOL)
+
+    # Disproportionate large-last scales (1e10, 1e10, 1e40) where un-equilibrated
+    # SVD loses accuracy in weaker columns: exact log det = 2*log(1e10*1e10*1e40).
+    mid_scale, huge_scale = 1e10, 1e40  # [1 / p_i]
+    c3_asym = np.diag([mid_scale, mid_scale, huge_scale])  # [1 / p_i]
+    expected3_asym = float(
+        2.0 * (2.0 * np.log(mid_scale) + np.log(huge_scale))
+    )  # log det in fitted units
+    design3_asym = rank_experiments(
+        fit3,
+        [
+            CandidateExperiment('asym_diag', make_matrix_cb(names3, c3_asym), np.eye(3)),
+            CandidateExperiment('asym_rot', make_matrix_cb(names3, q3 @ c3_asym), np.eye(3)),
+        ],
+        parameter_units=units3,
+    )
+    for res in design3_asym.candidates:
+        assert res.status == 'ranked' and res.combined_rank == 3
+        assert res.score == pytest.approx(expected3_asym, rel=RTOL)
+
+    # Truncation path (m=3, p=3, candidate_rank=2 < min(m, p)): column-equilibrated
+    # SVD preserves log(2e40) across parameter orderings and Q3 rotations.
+    fit3_tight = IdentifiabilityReport.from_fit(
+        jac3, np.zeros(5), [1.0, 1.0, 1.0], names3, 5,
+        noise_model='declared_uncertainty', measurement_units={'y': '[-]'},
+        jacobian_source='jac_fun', jacobian_rtol=0.1,
+        include_mse=False, convergence={'success': True})
+    expected3_trunc = float(np.log(2.0) + 2.0 * np.log(large_scale))  # log(2e40)
+    for idx, diag_vals in enumerate((
+        (large_scale, 1.0, 0.0),
+        (1.0, large_scale, 0.0),
+        (0.0, 1.0, large_scale),
+    )):
+        c3_r2 = np.diag(diag_vals)  # [1 / p_i], rank 2 in 3 observations
+        design3_trunc = rank_experiments(
+            fit3_tight,
+            [
+                CandidateExperiment(f'r2_{idx}', make_matrix_cb(names3, c3_r2), np.eye(3)),
+                CandidateExperiment(f'r2_rot_{idx}', make_matrix_cb(names3, q3 @ c3_r2), np.eye(3)),
+            ],
+            parameter_units=units3,
+        )
+        for res in design3_trunc.candidates:
+            assert res.status == 'ranked' and res.candidate_rank == 2
+            assert res.combined_rank == 3
+            assert res.score == pytest.approx(expected3_trunc, rel=RTOL)
+
+    # Case 2 (2-parameter rank-1 baseline + diag(1e20, 1), reversed rows, and Q @ C):
+    # F_pool = [[2,2],[2,2]] + diag(1e40, 1) -> exact det = 3e40 + 2.
+    names2 = ('a', 'b')
+    units2 = dict.fromkeys(names2, '[-]')
+    jac2 = np.array([
+        [1.0, 1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0, 0.0],
+    ])  # [1 / p_i]
+    fit2 = IdentifiabilityReport.from_fit(
+        jac2, np.zeros(4), [1.0, 1.0], names2, 4,
+        noise_model='declared_uncertainty', measurement_units={'y': '[-]'},
+        jacobian_source='jac_fun', jacobian_rtol=0.42,
+        include_mse=False, convergence={'success': True})
+    c2 = np.diag([large_scale, 1.0])  # [1 / p_i]
+    q2 = np.array([[0.6, -0.8], [0.8, 0.6]])  # [-], exact Pythagorean rotation
+    expected2 = float(np.log(3.0) + 2.0 * np.log(large_scale))  # log(3e40 + 2)
+    cands2 = [
+        CandidateExperiment('diag2', make_matrix_cb(names2, c2), np.eye(2)),
+        CandidateExperiment('reversed2', make_matrix_cb(names2, c2[::-1]), np.eye(2)),
+        CandidateExperiment('rotated2', make_matrix_cb(names2, q2 @ c2), np.eye(2)),
+    ]  # Unit variance [-]
+    design2 = rank_experiments(fit2, cands2, parameter_units=units2)
+    assert design2.baseline_rank == 1
+    for res in design2.candidates:
+        assert res.status == 'ranked', res
+        assert res.candidate_rank == 2 and res.combined_rank == 2
+        assert res.log_information_gain is None
+        assert res.score == pytest.approx(expected2, rel=RTOL)
+
+    # Case 3 (exact set-aside parameter: F_0 = diag(1, 1, 0)):
+    # (a) Exact-null projection cancellation probe: C = [[2**66, 0, 1], [0, 1, 0]],
+    # where Q @ C keeps col 0 strictly parallel to col 2; exact det = 2 -> log(2).
+    # (b) Disparate 1e20 sensitivity on the set-aside parameter itself: exact det = 2e40.
+    jac_exact = np.array([
+        [1.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0],
+    ])  # [1 / p_i], parameter 'c' is zero_information
+    fit_exact = IdentifiabilityReport.from_fit(
+        jac_exact, np.zeros(5), [1.0, 1.0, 1.0], names3, 5,
+        noise_model='declared_uncertainty', measurement_units={'y': '[-]'},
+        jacobian_source='jac_fun', jacobian_rtol=np.finfo(float).eps,
+        include_mse=False, convergence={'success': True})
+    assert fit_exact.zero_information == ('c',)
+    pow2_scale = 2.0**66  # [1 / p_a], power of two keeps Q @ C cols exactly parallel
+    c_cancel = np.array([[pow2_scale, 0.0, 1.0], [0.0, 1.0, 0.0]])  # [1 / p_i]
+    design_cancel = rank_experiments(
+        fit_exact,
+        [
+            CandidateExperiment('cancel_base', make_matrix_cb(names3, c_cancel), np.eye(2)),
+            CandidateExperiment('cancel_rev', make_matrix_cb(names3, c_cancel[::-1]), np.eye(2)),
+            CandidateExperiment('cancel_rot', make_matrix_cb(names3, q2 @ c_cancel), np.eye(2)),
+        ],
+        parameter_units=units3,
+    )
+    assert design_cancel.baseline_rank == 2
+    for res in design_cancel.candidates:
+        assert res.status == 'ranked' and res.combined_rank == 3
+        assert res.score == pytest.approx(np.log(2.0), rel=RTOL)
+
+    c_set_aside = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, large_scale]])  # [1 / p_i]
+    expected_sa = float(np.log(2.0) + 2.0 * np.log(large_scale))  # log(2e40)
+    design_sa = rank_experiments(
+        fit_exact,
+        [
+            CandidateExperiment('sa_base', make_matrix_cb(names3, c_set_aside), np.eye(2)),
+            CandidateExperiment('sa_rot', make_matrix_cb(names3, q2 @ c_set_aside), np.eye(2)),
+        ],
+        parameter_units=units3,
+    )
+    for res in design_sa.candidates:
+        assert res.status == 'ranked' and res.combined_rank == 3
+        assert res.score == pytest.approx(expected_sa, rel=RTOL)
