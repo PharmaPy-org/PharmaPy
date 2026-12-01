@@ -4,7 +4,7 @@ Scope: ``doc/online_docs/examples/experiment_design.rst``. Its ``testcode``
 directives run in document order in one namespace; each directive's printed
 output must equal the ``testoutput`` directive that follows it, so the
 documented ranking (``['middle', 'late', 'early']``, winning schedule
-``(1.5, 2.5) s``, and predicted uncertainty volume ratio ``0.902``) cannot
+``(1.5, 2.5) s``, and predicted uncertainty volume ratio ``0.769``) cannot
 drift silently from ``ParamEstim``, ``StatsModule``, or ``ExperimentDesign``.
 The printed ranking and volume ratio are also checked against an independent
 ``scipy.optimize.least_squares`` fit and closed-form Fisher calculation of the
@@ -121,6 +121,7 @@ def test_page_has_matching_code_and_output_blocks():
     assert len(CODE) == len(OUTPUT) == NUM_BLOCKS
     assert len(OPTIONAL_BLOCKS) == 1
     assert 'pydex_prior' in OPTIONAL_BLOCKS[0]
+    assert 'hot_std**2 * fit.residual_mean_square' in OPTIONAL_BLOCKS[0]
 
 
 def test_documented_experiment_design_output_and_independent_values(capsys):
@@ -148,7 +149,8 @@ def test_documented_experiment_design_output_and_independent_values(capsys):
     added_fisher = {}  # [s**2]
     for name, times in SCHEDULES.items():
         sens = -times * HOT_INITIAL * np.exp(-rate * times) / HOT_STD  # [s]
-        added_fisher[name] = float(sens @ sens)  # [s**2]
+        # Candidates use relative_noise=True, scaling variance by estimated mse.
+        added_fisher[name] = float((sens @ sens) / mse)  # [s**2]
     expected_order = sorted(added_fisher, key=added_fisher.get, reverse=True)
     guide_order = [plan.name for plan in namespace['design'].candidates]
     assert guide_order == expected_order == ['middle', 'late', 'early']

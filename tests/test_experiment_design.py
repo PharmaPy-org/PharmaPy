@@ -238,12 +238,17 @@ def test_failed_candidates_have_context_and_do_not_interrupt_ranking():
         return {'k': mixed_sensitivities(point)['k']}
 
     bad_covariance = CORRELATED_NOISE.copy()  # [observation_i * observation_j]
-    # Negative temperature variance violates positive definiteness.
+    # Negative temperature variance violates positive definiteness at construction.
     bad_covariance[-1, -1] *= -1
+    with pytest.raises(ValueError, match='Noise covariance must be positive definite'):
+        CandidateExperiment('bad-pd', mixed_sensitivities, bad_covariance)
+
+    # Valid SPD covariance with four observations mismatches the three-row callback.
+    wrong_shape_noise = np.eye(len(TIMES) + 1)  # [observation_i * observation_j]
     candidates = [
         CandidateExperiment('domain', outside_domain, CORRELATED_NOISE),
         CandidateExperiment('missing', incomplete, CORRELATED_NOISE),
-        CandidateExperiment('noise', mixed_sensitivities, bad_covariance),
+        CandidateExperiment('noise', mixed_sensitivities, wrong_shape_noise),
         CandidateExperiment('valid', mixed_sensitivities, CORRELATED_NOISE),
     ]
     design = rank_experiments(fit, candidates, parameter_units=UNITS)
@@ -254,7 +259,7 @@ def test_failed_candidates_have_context_and_do_not_interrupt_ranking():
         f"Sensitivity evaluation: RuntimeError: no feasible trajectory "
         f"at k={fit.estimates[1]:.3f} 1/s")
     assert 'keyed by exactly the fitted parameters' in missing.diagnostic
-    assert 'Noise covariance must be positive definite' in noise.diagnostic
+    assert 'Noise covariance must have shape (3, 3)' in noise.diagnostic
     for failure in (domain, missing, noise):
         assert failure.status == 'failed'
         assert failure.added_information is failure.combined_rank is failure.score is None
@@ -579,11 +584,14 @@ def test_covariance_symmetry_accepts_roundoff_and_detects_actual_asymmetry():
         """Return one independent sensitivity [1 / p_i] per observation."""
         return dict(zip(point, np.eye(2)))
 
-    candidates = [CandidateExperiment('roundoff', sensitivities, rounded),
-                  CandidateExperiment('asymmetric', sensitivities, asymmetric)]
-    ranked, failed = rank_experiments(fit, candidates, parameter_units=UNITS).candidates
-    assert (ranked.status, failed.status) == ('ranked', 'failed')
-    assert 'must be finite and symmetric' in failed.diagnostic
+    with pytest.raises(ValueError, match='must be symmetric on the correlation scale'):
+        CandidateExperiment('asymmetric', sensitivities, asymmetric)
+
+    ranked, = rank_experiments(
+        fit, [CandidateExperiment('roundoff', sensitivities, rounded)],
+        parameter_units=UNITS,
+    ).candidates
+    assert ranked.status == 'ranked'
     # Analytic inverse of the two-variable correlation matrix with unit
     # derivative rows, rescaled by the two observation deviations.
     inverse_correlation = np.array([[1, -correlation], [-correlation, 1]]
@@ -1424,3 +1432,276 @@ def test_disparate_scale_rank_repair_preserves_rank_and_observation_invariance()
     for res in design_sa.candidates:
         assert res.status == 'ranked' and res.combined_rank == 3
         assert res.score == pytest.approx(expected_sa, rel=RTOL)
+
+
+def test_propagated_covariance_cancellation_roundoff_is_accepted_and_ranked():
+    """Accept J C J^T covariance with off-diagonal cancellation roundoff."""
+    fit = orthogonal_fit()
+    # Deterministic error-propagation fixture from review: off-diagonal entry
+    # (0, 2) cancels near zero so entrywise relative asymmetry exceeds 4*eps,
+    # whereas correlation-scale asymmetry is O(eps) (~8.5e-17).
+    prop_jac = np.array([
+        [0.91, -0.58, 0.66],
+        [-0.7, 0.03, -0.73],
+        [0.38, 0.68, -0.15],
+    ])  # [observation / latent source]
+    latent_var = np.array([0.096, 0.084, 0.04])  # [latent source**2]
+    # Explicit elementwise accumulation avoids BLAS platform dependence.
+    propagated = np.array([
+        [
+            sum((prop_jac[i, k] * latent_var[k]) * prop_jac[j, k] for k in range(3))
+            for j in range(3)
+        ]
+        for i in range(3)
+    ])  # [observation_i * observation_j]
+    assert not np.array_equal(propagated, propagated.T)
+    asymmetry = np.abs(propagated - propagated.T)  # [observation_i * observation_j]
+    entry_scale = np.maximum(
+        np.abs(propagated), np.abs(propagated.T)
+    )  # [observation_i * observation_j]
+    # Confirm the legacy 4*eps entrywise check would have rejected this matrix.
+    assert np.max(asymmetry / entry_scale) > 4 * np.finfo(float).eps
+
+    # Well-conditioned 3-observation plan vs weak competing plan.
+    plan_jac = np.array([
+        [1.0, 0.2],
+        [0.1, 1.0],
+        [0.5, -0.4],
+    ])  # [observation / p_i]
+    weak_scale = 0.05  # [1 / p_i], yields small gain well below propagated plan
+
+    def strong_cb(_point):
+        """Return three-observation sensitivities for the propagated-noise plan.
+
+        Parameters
+        ----------
+        _point : mapping of str to float
+            Accepted parameter estimates [p_i], unused by this linear plan.
+
+        Returns
+        -------
+        dict of str to numpy.ndarray
+            Sensitivities [observation / p_i] keyed by fitted parameter name.
+        """
+        return {'rise': plan_jac[:, 0], 'k': plan_jac[:, 1]}
+
+    def weak_cb(_point):
+        """Return weak one-observation sensitivities for the competing plan.
+
+        Parameters
+        ----------
+        _point : mapping of str to float
+            Accepted parameter estimates [p_i], unused by this linear plan.
+
+        Returns
+        -------
+        dict of str to list of float
+            Length-1 sensitivity vectors [observation / p_i] per parameter.
+        """
+        return {'rise': [weak_scale], 'k': [weak_scale]}
+
+    candidates = [
+        CandidateExperiment('weak', weak_cb, [[1.0]]),
+        CandidateExperiment('propagated', strong_cb, propagated),
+    ]
+    design = rank_experiments(fit, candidates, parameter_units=UNITS)
+    best, second = design.candidates
+    assert (best.name, second.name) == ('propagated', 'weak')
+    assert best.status == 'ranked'
+    # Independent Fisher check using symmetrized matrix (roundoff difference).
+    sym_cov = (propagated + propagated.T) / 2  # [observation_i * observation_j]
+    expected_added = plan_jac.T @ np.linalg.solve(sym_cov, plan_jac)  # [1/(p_i*p_j)]
+    np.testing.assert_allclose(best.added_information, expected_added,
+                               rtol=RTOL, atol=0)
+    expected_gain = float(np.linalg.slogdet(np.eye(2) + expected_added)[1])  # [-]
+    assert best.log_information_gain == pytest.approx(expected_gain, rel=RTOL)
+
+
+def test_covariance_symmetry_is_invariant_to_channel_units_and_extreme_scales():
+    """Keep accept/reject verdicts invariant to channel scaling and extreme magnitudes."""
+    def unit_cb(point):
+        """Return two-observation identity sensitivities for each parameter.
+
+        Parameters
+        ----------
+        point : mapping of str to float
+            Accepted parameter estimates [p_i] supplying the parameter keys.
+
+        Returns
+        -------
+        dict of str to numpy.ndarray
+            Length-2 unit sensitivity vectors [observation / p_i] per parameter.
+        """
+        return dict(zip(point, np.eye(2)))
+
+    # 1. Heterogeneous channel scaling (1e6 factor) leaves correlation-scale
+    # symmetry verdicts unchanged for both roundoff-valid and asymmetric cases.
+    channel_scale = np.array([1e6, 1.0])  # [scaled unit / base unit]
+    scale_matrix = np.outer(
+        channel_scale, channel_scale
+    )  # [(scaled unit / base unit)**2]
+    roundoff_pert = 1e-15  # [-], far below sqrt(eps)
+    gross_pert = 1e-5  # [-], far above sqrt(eps) (~1.49e-8)
+    valid_base = np.array([[1.0, 0.2], [0.2 + roundoff_pert, 1.0]])  # [-]
+    invalid_base = np.array([[1.0, 0.2], [0.2 + gross_pert, 1.0]])  # [-]
+    for factor in (1.0, scale_matrix):
+        accepted = CandidateExperiment('ok', unit_cb, valid_base * factor)
+        assert accepted.noise_covariance.shape == (2, 2)
+        with pytest.raises(ValueError, match='must be symmetric on the correlation scale'):
+            CandidateExperiment('bad', unit_cb, invalid_base * factor)
+
+    # 2. Extreme tiny (1e-305) and huge (1e290) scales avoid underflow/overflow
+    # in the correlation-scale symmetry check.
+    tiny_var = 1e-305  # [observation**2]
+    tiny_cov = np.array([
+        [tiny_var, 0.1 * tiny_var],
+        [0.1 * tiny_var + 1e-318, tiny_var],
+    ])  # [observation_i * observation_j]
+    assert CandidateExperiment('tiny', unit_cb, tiny_cov).noise_covariance.shape == (2, 2)
+
+    huge_var = 1e290  # [observation**2]
+    huge_cov = np.array([
+        [huge_var, 0.1 * huge_var],
+        [0.1 * huge_var + 1e275, huge_var],
+    ])  # [observation_i * observation_j]
+    assert CandidateExperiment('huge', unit_cb, huge_cov).noise_covariance.shape == (2, 2)
+
+    # Asymmetric huge matrix must still be rejected cleanly without overflow error.
+    huge_bad = np.array([
+        [huge_var, 0.1 * huge_var],
+        [0.2 * huge_var, huge_var],
+    ])  # [observation_i * observation_j]
+    with pytest.raises(ValueError, match='must be symmetric on the correlation scale'):
+        CandidateExperiment('huge-bad', unit_cb, huge_bad)
+
+
+def test_candidate_experiment_construction_validation_and_identity_semantics():
+    """Validate static fields eagerly, freeze covariance copy, and use eq=False."""
+    def cb(point):
+        """Return one-observation unit sensitivities per parameter.
+
+        Parameters
+        ----------
+        point : mapping of str to float
+            Accepted parameter estimates [p_i] supplying the parameter keys.
+
+        Returns
+        -------
+        dict of str to list of float
+            Length-1 unit sensitivity vectors [1 / p_i] keyed by parameter name.
+        """
+        return {name: [1.0] for name in point}
+
+    source_cov = np.array([[1.0, 0.2], [0.2, 2.0]])  # [observation_i * observation_j]
+    first = CandidateExperiment('plan-a', cb, source_cov)
+    second = CandidateExperiment('plan-a', cb, source_cov)
+    # Mutating caller's array does not alter stored read-only covariance.
+    source_cov[0, 0] = -99.0
+    assert first.noise_covariance[0, 0] == 1.0
+    assert not first.noise_covariance.flags.writeable
+    # Identity equality and hashing work with array covariances (eq=False).
+    assert first == first
+    assert first != second
+    assert len({first, second}) == 2
+
+    invalid_cases = [
+        (('   ', cb, [[1.0]], False), 'Candidate name must be a nonempty string'),
+        ((123, cb, [[1.0]], False), 'Candidate name must be a nonempty string'),
+        (('bad-cb', {'k': [1.0]}, [[1.0]], False), 'sensitivities must be callable'),
+        (('bad-flag', cb, [[1.0]], 'yes'), 'relative_noise must be a bool'),
+        (('bad-flag-int', cb, [[1.0]], 1), 'relative_noise must be a bool'),
+        (('masked', cb, np.ma.array([[1.0]], mask=[[True]]), False), 'masked values'),
+        (('non-square', cb, [[1.0, 0.0]], False), 'nonempty real square matrix'),
+        (('empty', cb, np.empty((0, 0)), False), 'nonempty real square matrix'),
+        (('complex', cb, [[1.0 + 0j]], False), 'nonempty real square matrix'),
+        (('nan-cov', cb, [[np.nan]], False), 'Noise covariance must be finite'),
+        (('zero-diag', cb, [[0.0, 0.0], [0.0, 1.0]], False), 'must be positive definite'),
+        (('non-pd', cb, [[1.0, 2.0], [2.0, 1.0]], False), 'must be positive definite'),
+    ]
+    for args, message in invalid_cases:
+        with pytest.raises(ValueError, match=message):
+            CandidateExperiment(*args)
+
+
+def test_rank_experiments_public_validation_and_nonfinite_sensitivities():
+    """Protect rank_experiments public guards and nonfinite callback rejection."""
+    fit = orthogonal_fit()
+
+    def valid_cb(point):
+        """Return one-observation unit sensitivities per parameter.
+
+        Parameters
+        ----------
+        point : mapping of str to float
+            Accepted parameter estimates [p_i] supplying the parameter keys.
+
+        Returns
+        -------
+        dict of str to list of float
+            Length-1 unit sensitivity vectors [1 / p_i] keyed by parameter name.
+        """
+        return {name: [1.0] for name in point}
+
+    valid = CandidateExperiment('valid', valid_cb, [[1.0]])
+
+    with pytest.raises(ValueError, match="criterion must be 'D-optimal'"):
+        rank_experiments(fit, [valid], parameter_units=UNITS, criterion='A-optimal')
+
+    for bad_units in (
+        {'rise': 'K*L/mol'},  # missing k
+        {**UNITS, 'extra': '[-]'},  # extra key
+        {'rise': '  ', 'k': '1/s'},  # blank unit
+        ['K*L/mol', '1/s'],  # non-mapping
+    ):
+        with pytest.raises(ValueError, match='Provide a unit for each fitted parameter'):
+            rank_experiments(fit, [valid], parameter_units=bad_units)
+
+    for bad_candidates in ([], {valid}, ['not-a-candidate']):
+        with pytest.raises(ValueError, match='nonempty sequence of candidate experiments'):
+            rank_experiments(fit, bad_candidates, parameter_units=UNITS)
+
+    duplicate = CandidateExperiment('valid', valid_cb, [[1.0]])
+    with pytest.raises(ValueError, match='unique, nonempty names'):
+        rank_experiments(fit, [valid, duplicate], parameter_units=UNITS)
+
+    def nan_cb(_point):
+        """Return a NaN sensitivity to exercise nonfinite callback rejection.
+
+        Parameters
+        ----------
+        _point : mapping of str to float
+            Accepted parameter estimates [p_i], unused by this error fixture.
+
+        Returns
+        -------
+        dict of str to list of float
+            Length-1 sensitivity vectors [1 / p_i] containing a NaN entry.
+        """
+        return {'rise': [np.nan], 'k': [1.0]}
+
+    def inf_cb(_point):
+        """Return an infinite sensitivity to exercise nonfinite callback rejection.
+
+        Parameters
+        ----------
+        _point : mapping of str to float
+            Accepted parameter estimates [p_i], unused by this error fixture.
+
+        Returns
+        -------
+        dict of str to list of float
+            Length-1 sensitivity vectors [1 / p_i] containing an infinite entry.
+        """
+        return {'rise': [1.0], 'k': [np.inf]}
+
+    design = rank_experiments(
+        fit,
+        [
+            CandidateExperiment('nan-plan', nan_cb, [[1.0]]),
+            CandidateExperiment('inf-plan', inf_cb, [[1.0]]),
+        ],
+        parameter_units=UNITS,
+    )
+    for res in design.candidates:
+        assert res.status == 'failed'
+        assert 'Sensitivities must be nonempty and finite' in res.diagnostic

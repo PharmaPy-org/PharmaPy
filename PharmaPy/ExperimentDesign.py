@@ -10,14 +10,92 @@ from numpy.typing import ArrayLike
 from PharmaPy.StatsModule import IdentifiabilityReport
 
 
-@dataclass(frozen=True)
+def _validate_noise_covariance(noise_covariance: ArrayLike) -> np.ndarray:
+    """Validate and copy a candidate observation noise covariance matrix.
+
+    Parameters
+    ----------
+    noise_covariance : array_like
+        Real, finite, symmetric positive-definite matrix of shape
+        ``(n_observations, n_observations)``, entries
+        [observation_i unit * observation_j unit] (divided by residual mean
+        square when ``relative_noise=True``).
+
+    Returns
+    -------
+    numpy.ndarray
+        Read-only float64 copy of ``noise_covariance`` in the input units.
+
+    Raises
+    ------
+    ValueError
+        If ``noise_covariance`` contains masked values, is not a nonempty real
+        square matrix, has non-finite entries, has non-positive variances,
+        exceeds the correlation-scale symmetry tolerance, or fails Cholesky
+        factorization.
+
+    Notes
+    -----
+    Symmetry is checked on the unit-invariant correlation scale,
+    ``|R_ij - R_ji| <= sqrt(eps) * sqrt(R_ii) * sqrt(R_jj)``, matching
+    :func:`PharmaPy.StatsModule._covariance_factor`. The ``sqrt(eps)``
+    tolerance is a design assumption: well above float64 roundoff from
+    ``D R D`` scaling or ``J C J^T`` error propagation (even when off-diagonal
+    cancellation makes ``|R_ij|`` small), and well below any meaningful
+    correlation. Comparing ``|R_ij - R_ji| / max(s_i, s_j)`` against
+    ``sqrt(eps) * min(s_i, s_j)`` avoids overflow and underflow across
+    representable float64 scales. Positive definiteness is verified with
+    lower-triangle Cholesky, matching the calibration weight matrix.
+    """
+    if np.ma.is_masked(noise_covariance):
+        raise ValueError("Noise covariance cannot contain masked values")
+    raw = np.asarray(noise_covariance)  # [observation_i * observation_j]
+    if (raw.ndim != 2 or raw.shape[0] == 0 or raw.shape[0] != raw.shape[1]
+            or raw.dtype.kind not in 'iuf'):
+        raise ValueError("Noise covariance must be a nonempty real square matrix")
+    noise = np.array(raw, dtype=float, copy=True)  # [observation_i * observation_j]
+    if not np.isfinite(noise).all():
+        raise ValueError("Noise covariance must be finite")
+    variances = np.diag(noise)  # [observation_i**2]
+    if np.any(variances <= 0):
+        raise ValueError("Noise covariance must be positive definite")
+
+    # Design assumption matching PharmaPy.StatsModule._covariance_factor:
+    # unit-invariant correlation-scale tolerance sqrt(eps) (~1.49e-8 [-]).
+    symmetry_rtol = float(np.sqrt(np.finfo(float).eps))  # [-]
+    std = np.sqrt(variances)  # [observation_i]
+    std_max = np.maximum(std[:, None], std[None, :])  # [observation]
+    std_min = np.minimum(std[:, None], std[None, :])  # [observation]
+    with np.errstate(over='ignore'):
+        asymmetry = np.abs(noise - noise.T)  # [observation_i * observation_j]
+    if np.any((asymmetry / std_max) > symmetry_rtol * std_min):
+        with np.errstate(over='ignore', invalid='ignore'):
+            largest = float(np.max((asymmetry / std_max) / std_min))  # [-]
+        raise ValueError(
+            "Noise covariance must be symmetric on the correlation scale "
+            f"(largest scaled asymmetry {largest:.3g} exceeds {symmetry_rtol:.3g})"
+        )
+
+    with np.errstate(over='raise', divide='raise', invalid='raise',
+                     under='ignore'):
+        try:
+            np.linalg.cholesky(noise)
+        except np.linalg.LinAlgError as error:
+            raise ValueError("Noise covariance must be positive definite") from error
+
+    noise.setflags(write=False)
+    return noise
+
+
+@dataclass(frozen=True, eq=False)
 class CandidateExperiment:
     """One feasible control and sampling plan with a fixed noise model.
 
     Attributes
     ----------
     name : str
-        Unique identifier for the declared controls and observation schedule.
+        Unique, nonblank identifier for the declared controls and observation
+        schedule.
     sensitivities : callable
         Takes a read-only mapping of accepted values keyed by parameter name,
         in the fitted units. Returns a mapping with exactly the same names.
@@ -27,25 +105,64 @@ class CandidateExperiment:
         replicates. The callback evaluates the declared plan and raises an
         exception if it cannot evaluate it. It owns model state and should
         produce the same sensitivities on repeated evaluations.
-    noise_covariance : array_like
+    noise_covariance : numpy.ndarray
         Real, finite, symmetric positive-definite matrix of shape
-        (n_observations, n_observations). Entry (i, j) has units
+        (n_observations, n_observations), stored as a read-only float64 copy
+        at construction. Entry (i, j) has units
         [observation_i unit * observation_j unit] for absolute noise. For
         independent observations use a diagonal matrix of variances.
-        Mirrored entries may differ by floating-point roundoff. Cholesky
-        uses the lower triangle, as for the calibration weight matrix.
+        Mirrored entries may differ by floating-point roundoff up to
+        ``sqrt(eps) * sqrt(R_ii * R_jj)`` on the correlation scale (matching
+        :func:`PharmaPy.StatsModule._covariance_factor`). Cholesky uses the
+        lower triangle, as for the calibration weight matrix.
     relative_noise : bool, optional
         If True, multiply the supplied covariance by the calibration
         residual mean square. This requires a fit with estimated variance
         scaling. The supplied covariance has the absolute covariance units
         divided by the units of that scale. Default False treats the
         supplied covariance as absolute even when the fit estimated a scale.
+
+    Raises
+    ------
+    ValueError
+        At construction, if ``name`` is not a nonblank string,
+        ``sensitivities`` is not callable, ``relative_noise`` is not a bool,
+        or ``noise_covariance`` is masked, non-real, non-square, empty,
+        non-finite, asymmetric beyond ``sqrt(eps)`` on the correlation scale,
+        or not positive definite.
+
+    Notes
+    -----
+    Uses identity-based equality and hashing (``eq=False``), matching
+    :class:`CandidateEvaluation` and :class:`ExperimentDesignReport`, so array
+    covariances do not raise ambiguous truth-value errors on comparison.
     """
 
     name: str
     sensitivities: Callable[[Mapping[str, float]], Mapping[str, ArrayLike]]
     noise_covariance: ArrayLike
     relative_noise: bool = False
+
+    def __post_init__(self) -> None:
+        """Validate static candidate fields and freeze the covariance copy.
+
+        Raises
+        ------
+        ValueError
+            If ``name``, ``sensitivities``, ``relative_noise``, or
+            ``noise_covariance`` fails static validation.
+        """
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("Candidate name must be a nonempty string")
+        if not callable(self.sensitivities):
+            raise ValueError("Candidate sensitivities must be callable")
+        if not isinstance(self.relative_noise, (bool, np.bool_)):
+            raise ValueError("relative_noise must be a bool")
+        validated_noise = _validate_noise_covariance(
+            self.noise_covariance
+        )  # [observation_i * observation_j]
+        object.__setattr__(self, 'relative_noise', bool(self.relative_noise))
+        object.__setattr__(self, 'noise_covariance', validated_noise)
 
 
 @dataclass(frozen=True, eq=False)
@@ -618,20 +735,10 @@ def _whiten_sensitivities(
     if not jacobian.size or not np.isfinite(jacobian).all():
         raise ValueError("Sensitivities must be nonempty and finite")
 
-    noise = np.asarray(candidate.noise_covariance)  # [observation_i * observation_j]
+    noise = _validate_noise_covariance(candidate.noise_covariance)  # [observation_i * observation_j]
     shape = (jacobian.shape[0],) * 2
-    if noise.dtype.kind not in 'iuf' or noise.shape != shape:
-        raise ValueError(f"Noise covariance must be real with shape {shape}")
-    noise = noise.astype(float)  # [observation_i * observation_j], divided by s2 if relative
-    if not np.isfinite(noise).all():
-        raise ValueError("Noise covariance must be finite and symmetric")
-    # D R D contributes up to two multiplication errors in each triangle.
-    symmetry_rtol = 4 * np.finfo(float).eps  # [-]
-    noise_scale = np.maximum(np.abs(noise), np.abs(noise.T))  # [observation_i * observation_j]
-    with np.errstate(over='ignore'):
-        asymmetry = np.abs(noise - noise.T)  # [observation_i * observation_j]
-    if np.any(asymmetry > symmetry_rtol * noise_scale):
-        raise ValueError("Noise covariance must be finite and symmetric")
+    if noise.shape != shape:
+        raise ValueError(f"Noise covariance must have shape {shape}; got {noise.shape}")
     if not isinstance(candidate.relative_noise, (bool, np.bool_)):
         raise ValueError("relative_noise must be a bool")
     if candidate.relative_noise and not fit.variance_scale_estimated:
