@@ -6,6 +6,7 @@ from PharmaPy.Containers import Mixer
 from PharmaPy.Phases import LiquidPhase
 from PharmaPy.Scheduling import BatchTask, export_batch_stn
 from PharmaPy.SimExec import SimulationExec
+from PharmaPy.Streams import LiquidStream
 
 pytestmark = pytest.mark.unit
 
@@ -77,4 +78,38 @@ def test_rejects_invalid_scenario_quantities(batch_case, field, value, message):
     simulation, tasks, scenario = batch_case
     scenario[field] = value
     with pytest.raises(ValueError, match=message):
+        export_batch_stn(simulation, tasks, **scenario)
+
+
+def test_rejects_continuous_mixer_before_and_after_solve(data_path):
+    """Reject a real continuous Mixer before interpreting any processing time."""
+    properties = str(data_path['flowsheet'] / 'compound_database.json')
+    simulation = SimulationExec(properties, {'Mix': []})
+    simulation.Mix = Mixer()
+    feed_flow = 0.05  # [kg/s], synthetic continuous liquid stream flow
+    simulation.Mix.Inlets = LiquidStream(
+        properties, mass_flow=feed_flow, mass_frac=[1.0, 0.0, 0.0, 0.0, 0.0],
+    )  # [-]
+    assert simulation.Mix.is_continuous is True
+
+    reference_mass = 1.0  # [kg], placeholder declaration to reach unit-mode guard
+    tasks = {
+        'Mix': BatchTask('Mixer', {'Feed': reference_mass},
+                         {'Blend': reference_mass}),
+    }
+    scenario = dict(
+        period_seconds=10.0,  # [s]
+        horizon_periods=1,  # [-]
+        storage_capacities_kg={'Feed': reference_mass, 'Blend': reference_mass},
+        initial_inventory_kg={'Feed': reference_mass},
+        demand_kg={('Blend', 1): reference_mass},
+    )  # [kg]
+
+    # Rejected before SolveFlowsheet (distinct from 'no solved processing time').
+    with pytest.raises(ValueError, match=r"Task 'Mix'.*continuous unit Mixer"):
+        export_batch_stn(simulation, tasks, **scenario)
+
+    # Still rejected after algebraic solve (distinct from zero-duration error).
+    simulation.SolveFlowsheet(verbose=False)
+    with pytest.raises(ValueError, match=r"Task 'Mix'.*continuous unit Mixer"):
         export_batch_stn(simulation, tasks, **scenario)

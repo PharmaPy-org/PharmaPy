@@ -17,12 +17,20 @@ reactors and write the instance.
 The first reactor processes a batch for 25 s and the second for 43 s. The
 20 s grid therefore reserves two and three periods, respectively. The feed,
 intermediate, and product are complete liquid mixtures, each approximately
-0.782 kg. The storage limits and feed inventory each allow one batch. A
-withdrawal of one product batch at period five requires the first reactor to
-start at period zero and the second to start at period two. The buffer holds
-material which the downstream task can take at the same grid point at which
-it is released. Transfer, startup, and turnaround have zero length in this
-example.
+0.782 kg (from a synthetic 2 L concentration fixture whose inventory density
+is approximately 391 kg/m³, rather than the ~892 kg/m³ ideal-mixing property
+density reported by ``Outlet.getDensity()``). The storage limits and feed
+inventory each allow one batch. A withdrawal of one product batch at period
+five requires the first reactor to start at period zero and the second to
+start at period two. The buffer holds material which the downstream task can
+take at the same grid point at which it is released. Transfer, startup, and
+turnaround have zero length in this example.
+
+Example source
+--------------
+
+.. literalinclude:: stn_batch_example.py
+   :language: python
 
 Data available to the scheduler
 -------------------------------
@@ -35,34 +43,112 @@ of a direct edge between selected units to represent a handoff. If you omit
 an intermediate unit, specify how its transfers and timing enter the scheduling
 model. Export immediately after a successful solve. The physical durations
 span the full retained result. For a reactor continued across solves, declare
-the masses for that entire span or start from a fresh batch.
+the masses for that entire span or start from a fresh batch. Continuous units
+(where ``is_continuous`` is true and ``time_processing`` is only a simulation
+horizon) are rejected with ``ValueError``.
 
 Give tasks the same equipment identifier if they compete for the same unit.
 Supply finite physical storage limits, initial inventory, and product demand
 for the scenario. Document how you obtained these quantities and which material
 streams the scheduling boundary covers.
 
-The output uses ``I`` for tasks, ``J`` for equipment, and ``K`` for material
-states. It records ``delta`` and ``tau_p`` in seconds, ``lastT`` as the final
-period, and ``tau`` as the positive number of periods reserved for a task.
-The grid includes period zero. The indexed tables use ``index`` and ``value``
-records. Task-material, task-equipment, and material-period indices are pairs.
-Storage and initial inventory have a single string state index.
+Exported JSON schema
+--------------------
 
-``rho_minus`` and ``rho_plus`` are kilograms per kilogram of reference input
-batch. ``beta_min`` and ``beta_max`` are both equal to the reference batch
-mass [kg]. Include every material input. If you omit a discharge or loss from
-the scheduling inventory, the sum of the tracked output coefficients is less
-than one. If numerical or measurement uncertainty exceeds arithmetic roundoff,
-pass a justified absolute allowance [kg] as ``mass_balance_tolerance_kg``.
-The export keeps the declared material yields. ``gamma``, ``S0``, and ``demand``
-are storage limits, initial
-inventory, and scheduled withdrawals [kg]. Holding the batch size fixed keeps
-the scheduling instance within the simulated operating point. The scheduler
-accounts for consumption at start and production at completion. Use this
-approximation only when the batch boundary is an appropriate representation
-of the transfers. A model with continuous releases needs a different task
-representation.
+The discrete-time STN formulation follows Kondili, Pantelides, and Sargent
+(1993, *Computers & Chemical Engineering*, 17(2), 211–227) and Shah,
+Pantelides, and Sargent (1993, *Computers & Chemical Engineering*, 17(2),
+229–244). The JSON key names and record layout below define PharmaPy's own
+fixed-batch export contract.
+
+Every indexed parameter table is a JSON list of
+``{"index": ..., "value": ...}`` objects with sparse semantics: absent ``S0``
+and ``demand`` entries are zero, and absent arc or compatibility entries are
+unavailable. Task order in ``I`` follows ``simulation.execution_names``;
+resource order in ``J`` follows first appearance across tasks; state order in
+``K`` follows ``storage_capacities_kg``.
+
+.. list-table:: Fixed-batch STN JSON contract
+   :header-rows: 1
+
+   * - Key(s)
+     - Representation / ``index`` format
+     - Value and units
+   * - ``I``, ``J``, ``K``
+     - Arrays of unique strings
+     - Tasks, equipment resources, and material states [-]
+   * - ``delta``
+     - Scalar float
+     - Positive finite discrete period width [s]
+   * - ``lastT``
+     - Scalar integer
+     - Final grid period index [-] (discrete grid is ``0..lastT``)
+   * - ``I_i_k_minus``, ``I_i_k_plus``
+     - Records indexed ``[task, state]``
+     - Integer ``1`` [-], input/output material-arc indicators
+   * - ``rho_minus``, ``rho_plus``
+     - Records indexed ``[task, state]``
+     - Positive finite float [kg / kg of reference input batch]
+   * - ``I_i_j_prod``
+     - Records indexed ``[task, resource]``
+     - Integer ``1`` [-], task-equipment compatibility indicator
+   * - ``tau_p``
+     - Records indexed ``[task, resource]``
+     - Positive physical processing duration [s]
+   * - ``tau``
+     - Records indexed ``[task, resource]``
+     - Positive integer reserved periods [-] (``ceil`` to grid endpoint)
+   * - ``beta_min``, ``beta_max``
+     - Records indexed ``[task, resource]``
+     - Equal fixed reference input batch mass [kg]
+   * - ``gamma``
+     - Records indexed by ``state`` string
+     - Finite nonnegative storage capacity [kg]
+   * - ``S0``
+     - Records indexed by ``state`` string
+     - Finite nonnegative initial inventory [kg]
+   * - ``demand``
+     - Records indexed ``[state, period]``
+     - Finite nonnegative scheduled withdrawal [kg] at integer period
+   * - ``cost``
+     - Empty array ``[]``
+     - No cost-entry contract yet; zero per-start cost in this prototype
+
+Include every material input in ``BatchTask.inputs_kg``. If you omit a
+discharge or loss from the scheduling inventory, the sum of the tracked output
+coefficients ``rho_plus`` is less than one. If numerical or measurement
+uncertainty exceeds arithmetic roundoff, pass a justified absolute allowance
+[kg] as ``mass_balance_tolerance_kg``. The export keeps the declared material
+yields rather than clipping or normalizing them. Holding ``beta_min`` and
+``beta_max`` equal keeps the scheduling instance at the simulated operating
+point.
+
+Timing semantics: a task starting at period ``t`` occupies its equipment over
+``[t, t + tau)``, consumes inputs at ``t``, and releases outputs at
+``t + tau``. Completion and downstream consumption may occur at the same grid
+point. Every task start must finish within ``0..lastT``, and initial inventory
+``S0`` is available before period-zero events. Exporting validates the declared
+data but does not itself solve or establish schedule feasibility. Use this
+start-consumption/completion-release approximation only when the batch boundary
+appropriately represents the transfers; for a semibatch unit
+(``is_continuous = False``), declare total feed in ``inputs_kg`` and record the
+start-consumption approximation explicitly.
+
+Not implemented in this prototype
+---------------------------------
+
+The following capabilities remain out of scope for this initial fixed-batch
+prototype and are deferred to follow-up work (including `#367
+<https://github.com/PharmaPy-org/PharmaPy/issues/367>`_):
+
+* Resource-Task Network (RTN) export.
+* Variable batch size (``beta_min < beta_max``) and sourced per-start costs
+  (``cost``).
+* Sequence-dependent changeovers, cleaning, and turnaround times.
+* Continuous units (rejected at export with ``ValueError``).
+* Multiple alternative equipment options per task.
+* Per-edge named outlets for multi-outlet units
+  (`#340 <https://github.com/PharmaPy-org/PharmaPy/issues/340>`_).
 
 Interface decisions for the next prototype
 ------------------------------------------

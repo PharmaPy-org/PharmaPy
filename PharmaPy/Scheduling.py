@@ -155,32 +155,59 @@ def export_batch_stn(
     Returns
     -------
     dict
-        STN instance ready for JSON serialization. ``I``, ``J`` and ``K``
-        list tasks, resources and material states. ``delta`` and ``tau_p``
-        are seconds, ``lastT`` and ``tau`` are period indices or counts [-],
-        ``rho_minus`` and ``rho_plus`` are kg per kg of reference batch,
-        and ``beta_min``, ``beta_max``, ``gamma``, ``S0`` and ``demand``
-        are kg. Compatibility and arc indicators are dimensionless. ``cost``
-        is an empty cost table, so the scheduling model charges zero per start.
+        PharmaPy fixed-batch STN JSON instance. Sets: ``I`` (tasks in
+        ``simulation.execution_names`` order), ``J`` (distinct resources in
+        first-seen task order), and ``K`` (material states in
+        ``storage_capacities_kg`` order). Scalars: ``delta`` (period width
+        [s]) and ``lastT`` (final discrete period index [-] on grid
+        ``0..lastT``). Parameter tables are lists of
+        ``{"index": ..., "value": ...}`` records with sparse semantics (absent
+        ``S0``/``demand`` entries are zero; absent arc/compatibility entries
+        are unavailable): ``I_i_k_minus`` and ``I_i_k_plus`` (``[task, state]``
+        -> ``1`` [-]), ``rho_minus`` and ``rho_plus`` (``[task, state]`` ->
+        kg per kg of reference input batch), ``I_i_j_prod``
+        (``[task, resource]`` -> ``1`` [-]), ``tau_p`` (``[task, resource]`` ->
+        physical duration [s]), ``tau`` (``[task, resource]`` -> integer
+        reserved periods [-]), ``beta_min`` and ``beta_max``
+        (``[task, resource]`` -> equal fixed reference input mass [kg]),
+        ``gamma`` and ``S0`` (``state`` -> capacity / initial inventory [kg]),
+        ``demand`` (``[state, period]`` -> withdrawal [kg]), and ``cost``
+        (empty list in this prototype; zero per-start cost).
 
     Raises
     ------
     ValueError
-        If the reference case lacks tasks, a selected unit lacks a positive
-        duration or declared material states, an edge lacks a common state,
-        a task exceeds the planning horizon, or a quantity is invalid.
+        If the reference case lacks tasks, a selected unit is continuous
+        (``is_continuous`` is true), a selected unit lacks a positive duration
+        or declared material states, an edge lacks a common state, a task
+        exceeds the planning horizon, or a quantity is invalid.
 
     Notes
     -----
+    The discrete-time STN formulation follows Kondili, Pantelides, and Sargent
+    (1993, *Computers & Chemical Engineering*, 17(2), 211–227) and Shah,
+    Pantelides, and Sargent (1993, *Computers & Chemical Engineering*, 17(2),
+    229–244); the JSON key names and record layout above define PharmaPy's own
+    fixed-batch export contract.
+
     The batch-size coordinate is the total input mass. Both bounds are set to
     the simulated reference size because scaling duration and yield away from
     that case is unverified. The duration is rounded up to the first positive
     grid endpoint at or beyond the recorded physical time. For a duration
     already equal to an endpoint, the task occupies exactly that many periods.
-    The STN consumes material at task start and releases it at completion.
-    This is an approximation for a model with time-distributed transfers. It
-    leaves composition, operating conditions, equipment sizing, cleaning and
-    economics to the caller's documented case assumptions.
+    A task starting at period ``t`` occupies its resource over ``[t, t + tau)``,
+    consumes its declared inputs at ``t``, and releases its declared outputs at
+    ``t + tau`` (where a downstream task may consume them at the same grid
+    point); starts must finish by ``lastT`` and initial inventory ``S0`` is
+    available before period-zero events. Continuous units (``is_continuous``
+    true, whose ``time_processing`` is a simulation horizon rather than a batch
+    occupancy) are rejected. Semibatch units have ``is_continuous = False`` and
+    may be exported when the caller declares total feed mass in ``inputs_kg``
+    and accepts the start-consumption/completion-release approximation. The
+    exporter validates declarations and does not itself solve or certify
+    schedule feasibility. It leaves composition, operating conditions,
+    equipment sizing, cleaning and economics to the caller's documented case
+    assumptions.
     """
     for field, mapping in (
         ('tasks', tasks), ('storage_capacities_kg', storage_capacities_kg),
@@ -206,6 +233,14 @@ def export_batch_stn(
     unknown = [name for name in tasks if name not in simulation.execution_names]
     if unknown:
         raise ValueError(f'STN tasks are not flowsheet units: {unknown!r}.')
+    for name in task_names:
+        unit = getattr(simulation, name, None)
+        if bool(getattr(unit, 'is_continuous', False)):
+            raise ValueError(
+                f'Task {name!r} refers to continuous unit '
+                f'{type(unit).__name__}; fixed-batch STN export supports '
+                'only batch units.'
+            )
     for name, task in tasks.items():
         if not isinstance(task, BatchTask):
             raise ValueError(f'Task {name!r} must be declared with a BatchTask.')

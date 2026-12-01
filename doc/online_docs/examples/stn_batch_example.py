@@ -32,8 +32,12 @@ def solve_reference_sequence(first_duration: float, second_duration: float
     properties = str(checkout / "tests/integration/data/pfr_test_pure_comp.json")
 
     temperature = 298.15  # [K], isothermal operation at the kinetics reference
-    liquid_volume = 0.002  # [m**3], nominal volume of the shipped reactor case
+    liquid_volume = 0.002  # [m**3], synthetic liquid charge volume
     # [mol/L], A, B, C and solvent in database order; excess B prevents symmetry.
+    # This synthetic concentration fixture follows existing reactor test
+    # precedent and does not close additive-volume ideal mixing (total mass
+    # ~0.782 kg in 2 L implies ~391 kg/m**3 inventory density vs ~892 kg/m**3
+    # from Outlet.getDensity()).
     concentrations = [0.1, 0.2, 0.0, 5.0]
     # [L/mol/s], synthetic rate giving measurable conversion in both stages.
     rate_constant = 0.04

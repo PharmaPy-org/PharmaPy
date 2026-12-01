@@ -263,3 +263,60 @@ def test_preserve_declared_mass_within_closure_uncertainty(connected_batch):
         recorded = stn['rho_plus'][0]['value']  # [kg/kg], preserves supplied yield
         assert recorded > 1.0
         assert recorded == pytest.approx(output / first.inputs_kg['feed'])
+
+
+def test_rejects_solved_continuous_cstr():
+    """Reject a real solved isothermal CSTR even with positive runtime span."""
+    from PharmaPy.Kinetics import RxnKinetics
+    from PharmaPy.Phases import LiquidPhase
+    from PharmaPy.Reactors import CSTR
+    from PharmaPy.Scheduling import BatchTask, export_batch_stn
+    from PharmaPy.SimExec import SimulationExec
+    from PharmaPy.Streams import LiquidStream
+    from PharmaPy.Utilities import CoolingWater
+
+    checkout = Path(__file__).resolve().parents[1]
+    properties = str(checkout / "tests/integration/data/pfr_test_pure_comp.json")
+    temperature = 298.15  # [K], isothermal kinetics reference temperature
+    holdup_vol = 0.002  # [m**3], synthetic CSTR holdup volume
+    vol_flow = 1.0e-5  # [m**3/s], continuous feed flow giving 200 s residence time
+    concentrations = [0.1, 0.2, 0.0, 5.0]  # [mol/L], A, B, C, solvent
+    rate_constant = 0.04  # [L/mol/s], same synthetic reaction as batch example
+    runtime_s = 500.0  # [s], chosen simulation horizon (not a batch occupancy)
+    period_s = 100.0  # [s], grid width that would yield tau = 5 if accepted
+
+    simulation = SimulationExec(properties, flowsheet={'CSTR01': []})
+    reactor = CSTR(isothermal=True)
+    reactor.Kinetics = RxnKinetics(
+        properties, k_params=[rate_constant], ea_params=[0.0],
+        rxn_list=['A + B --> C'], temp_ref=temperature, reformulate_kin=False,
+    )
+    reactor.Utility = CoolingWater(temp_in=temperature, mass_flow=0.1)  # [kg/s]
+    reactor.Inlet = LiquidStream(
+        properties, temp=temperature, vol_flow=vol_flow, mole_conc=concentrations,
+    )
+    reactor.Phases = LiquidPhase(
+        properties, temp=temperature, vol=holdup_vol, mole_conc=concentrations,
+    )
+    simulation.CSTR01 = reactor
+
+    simulation.SolveFlowsheet(
+        kwargs_run={'CSTR01': {'runtime': runtime_s, 'verbose': False}},
+        verbose=False,
+    )
+    assert simulation.CSTR01.is_continuous is True
+    assert simulation.time_processing['CSTR01'] == pytest.approx(runtime_s)
+
+    ref_mass_kg = reactor.Inlet.mass_flow * runtime_s  # [kg], horizon throughput
+    tasks = {
+        'CSTR01': BatchTask(
+            'cstr-1', {'feed': ref_mass_kg}, {'product': ref_mass_kg},
+        ),
+    }
+    with pytest.raises(ValueError, match=r"Task 'CSTR01'.*continuous unit CSTR"):
+        export_batch_stn(
+            simulation, tasks, period_seconds=period_s, horizon_periods=6,
+            storage_capacities_kg={'feed': ref_mass_kg, 'product': ref_mass_kg},
+            initial_inventory_kg={'feed': ref_mass_kg},
+            demand_kg={('product', 5): ref_mass_kg},
+        )
