@@ -11,7 +11,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from PharmaPy.Errors import PharmaPyValueError
 from PharmaPy.Phases import BulkLiquidDensity, LiquidPhase
+from PharmaPy.Phases_Refactored import BasePhase
 from PharmaPy.ThermoModule import MissingPropertyError
 
 
@@ -23,6 +25,11 @@ SPECIES_ORDERS = (('C', 'carrier', 'A', 'B'), ('B', 'C', 'carrier', 'A'))
 SOLUTES = {'A': 1.25, 'B': 0.375, 'C': 0.5}  # [mol/L]
 SOLUTE_DENSITY = 170.0  # [kg/m**3], 125 + 15 + 30 from the charge above
 NATIVE_DENSITY = 800.0  # [kg/m**3], all pure species share this synthetic value
+# Unequal synthetic pure densities prevent additive-volume closure from
+# collapsing algebraically to the bulk mass balance.
+UNEQUAL_PURE_DENSITIES = {
+    'A': 1100.0, 'B': 790.0, 'C': 1300.0, 'carrier': 900.0,
+}  # [kg/m**3]
 BULK_DENSITY = 1050.0  # [kg/m**3], assumed constant for the synthetic liquid
 NATIVE_CARRIER = 7.875  # [mol/L], (800 - 170) kg/m**3 / (80 g/mol)
 BULK_CARRIER = 11.0  # [mol/L], (1050 - 170) kg/m**3 / (80 g/mol)
@@ -217,25 +224,316 @@ def test_bulk_density_closes_molar_and_mass_charges(thermo_path, basis, carrier_
 
 
 @pytest.mark.unit
-def test_bulk_density_matching_native_charge_is_equivalent(thermo_path):
-    """Recover the additive-volume charge when both closures prescribe 800 kg/m³.
+@pytest.mark.parametrize('pure_densities', [
+    dict.fromkeys(MOLAR_MASS, NATIVE_DENSITY),
+    UNEQUAL_PURE_DENSITIES,
+], ids=['uniform-800', 'unequal-pure-densities'])
+def test_bulk_density_matching_native_charge_is_equivalent(
+        tmp_path, pure_densities):
+    """Recover the additive-volume charge for both uniform and unequal densities.
 
     Parameters
     ----------
-    thermo_path : str
-        Synthetic species file with every pure density set to 800 kg/m³.
+    tmp_path : pathlib.Path
+        Isolated temporary directory for the parametrized pure-species file.
+    pure_densities : dict of str to float
+        Pure-species liquid densities [kg/m**3] in the database under test.
     """
+    order = SPECIES_ORDERS[0]
+    data = {
+        name: {'mw': MOLAR_MASS[name], 'rho_liq': pure_densities[name],
+               'cp_liq': [HEAT_CAPACITY[name]], 'source': 'Synthetic test data'}
+        for name in order
+    }
+    path = tmp_path / 'parity_species.json'
+    path.write_text(json.dumps(data), encoding='utf-8')
+
+    # Independent additive-volume balance: sum_i (c_i * mw_i / rho_i) = 1.
+    solute_vol_frac = sum(
+        SOLUTES[name] * MOLAR_MASS[name] / pure_densities[name]
+        for name in SOLUTES
+    )  # [-]
+    expected_carrier_mass_conc = (
+        pure_densities['carrier'] * (1.0 - solute_vol_frac)
+    )  # [kg/m**3]
+    expected_mixture_density = (
+        SOLUTE_DENSITY + expected_carrier_mass_conc
+    )  # [kg/m**3]
+    expected_mole_conc = np.array([
+        expected_carrier_mass_conc / MOLAR_MASS['carrier']
+        if name == 'carrier' else SOLUTES[name]
+        for name in order
+    ])  # [mol/L]
+
     options = {'vol': VOLUME, 'mole_conc': SOLUTES, 'name_solv': 'carrier'}
-    native = LiquidPhase(thermo_path, **options)
-    measured = LiquidPhase(thermo_path, **options, bulk_density=BulkLiquidDensity(
-        mass_density=NATIVE_DENSITY, source=SOURCE))
+    native = LiquidPhase(str(path), **options)
+    native_density = native.mass / native.vol  # [kg/m**3]
+    assert native_density == pytest.approx(
+        expected_mixture_density, rel=ROUNDING_RTOL, abs=0,
+    )
+    if len(set(pure_densities.values())) > 1:
+        assert not np.isclose(native_density, pure_densities['carrier'])
+
+    measured = LiquidPhase(str(path), **options, bulk_density=BulkLiquidDensity(
+        mass_density=native_density, source=SOURCE))
 
     np.testing.assert_allclose(measured.mole_conc, native.mole_conc,
+                               rtol=ROUNDING_RTOL, atol=0)
+    np.testing.assert_allclose(measured.mole_conc, expected_mole_conc,
                                rtol=ROUNDING_RTOL, atol=0)
     np.testing.assert_allclose(measured.mass_conc, native.mass_conc,
                                rtol=ROUNDING_RTOL, atol=0)
     assert measured.mass == pytest.approx(native.mass, rel=ROUNDING_RTOL, abs=0)
     assert measured.moles == pytest.approx(native.moles, rel=ROUNDING_RTOL, abs=0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    'order',
+    [('carrier', 'A', 'B', 'C'), SPECIES_ORDERS[0]],
+    ids=['solvent-index-zero', 'solvent-index-one'],
+)
+def test_bulk_phase_retains_declared_solvent_index(tmp_path, order):
+    """Preserve ind_solv, including index 0, without triggering ideal closure.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Isolated temporary directory for the ordered species database.
+    order : tuple of str
+        Database species order placing ``carrier`` at index 0 or 1.
+    """
+    data = {
+        name: {'mw': MOLAR_MASS[name], 'rho_liq': UNEQUAL_PURE_DENSITIES[name],
+               'cp_liq': [HEAT_CAPACITY[name]], 'source': 'Synthetic test data'}
+        for name in order
+    }
+    path = tmp_path / 'ordered_species.json'
+    path.write_text(json.dumps(data), encoding='utf-8')
+
+    phase = LiquidPhase(
+        str(path), vol=VOLUME, name_solv='carrier', mole_conc=SOLUTES,
+        bulk_density=BulkLiquidDensity(mass_density=BULK_DENSITY, source=SOURCE),
+    )
+    assert phase.ind_solv == order.index('carrier')
+    assert phase.concentration_basis is True
+    assert phase.mole_conc[phase.ind_solv] == pytest.approx(
+        BULK_CARRIER, rel=ROUNDING_RTOL, abs=0,
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('basis, solute_update', [
+    ('mole_conc', {'A': 1.0, 'B': 0.5, 'C': 0.6}),  # [mol/L]
+    ('mass_conc', {'A': 100.0, 'B': 20.0, 'C': 36.0}),  # [kg/m**3]
+    ('mole_conc', {'A': [1.0, 0.8], 'B': [0.5, 0.6], 'C': [0.6, 0.7]}),  # [mol/L]
+], ids=['mole-scalar-map', 'mass-scalar-map', 'mole-profile-map'])
+def test_bulk_phase_update_rejects_omitted_solvent_mapping_without_mutation(
+        thermo_path, basis, solute_update):
+    """Reject solute-only mapping updates and leave phase state intact.
+
+    Parameters
+    ----------
+    thermo_path : str
+        Synthetic pure-species JSON path in the default fixture order.
+    basis : {'mole_conc', 'mass_conc'}
+        Concentration keyword supplied to ``updatePhase``.
+    solute_update : dict
+        Mapping omitting the declared solvent ``'carrier'``.
+    """
+    phase = LiquidPhase(
+        thermo_path, vol=VOLUME, name_solv='carrier', mole_conc=SOLUTES,
+        bulk_density=BulkLiquidDensity(mass_density=BULK_DENSITY, source=SOURCE),
+    )
+    initial_mass = phase.mass  # [kg]
+    initial_mole_conc = phase.mole_conc.copy()  # [mol/L]
+
+    with pytest.raises(
+        ValueError,
+        match=r"does not automatically re-complete declared solvent 'carrier'",
+    ):
+        phase.updatePhase(vol=VOLUME, **{basis: solute_update})
+
+    assert phase.mass == pytest.approx(initial_mass, rel=ROUNDING_RTOL, abs=0)
+    np.testing.assert_array_equal(phase.mole_conc, initial_mole_conc)
+    assert phase.concentration_basis is True
+
+
+@pytest.mark.unit
+def test_bulk_phase_update_accepts_explicit_zero_solvent_and_rejects_all_zero(
+        thermo_path):
+    """Allow explicit zero solvent when solutes remain; reject all-zero total."""
+    phase = LiquidPhase(
+        thermo_path, vol=VOLUME, name_solv='carrier', mole_conc=SOLUTES,
+        bulk_density=BulkLiquidDensity(mass_density=BULK_DENSITY, source=SOURCE),
+    )
+    explicit_zero_carrier = {**SOLUTES, 'carrier': 0.0}  # [mol/L]
+    phase.updatePhase(vol=VOLUME, mole_conc=explicit_zero_carrier)
+    assert phase.concentration_basis is True
+    assert phase.mole_conc[phase.ind_solv] == 0.0
+    assert phase.mass == pytest.approx(
+        SOLUTE_DENSITY * VOLUME, rel=ROUNDING_RTOL, abs=0,
+    )
+
+    with pytest.raises(PharmaPyValueError, match='concentrations sum to zero'):
+        phase.updatePhase(vol=VOLUME, mole_conc={'carrier': 0.0})
+
+
+@pytest.mark.unit
+def test_bulk_phase_update_positional_vectors_preserve_carrier_without_rho_liq(
+        tmp_path):
+    """Apply complete 1-D and 2-D vectors authoritatively without pure rho_liq."""
+    order = SPECIES_ORDERS[0]
+    data = {
+        name: {'mw': MOLAR_MASS[name], 'rho_liq': UNEQUAL_PURE_DENSITIES[name],
+               'cp_liq': [HEAT_CAPACITY[name]], 'source': 'Synthetic test data'}
+        for name in order
+    }
+    del data['carrier']['rho_liq']
+    path = tmp_path / 'unequal_no_carrier_rho.json'
+    path.write_text(json.dumps(data), encoding='utf-8')
+
+    phase = LiquidPhase(
+        str(path), vol=VOLUME, name_solv='carrier', mole_conc=SOLUTES,
+        bulk_density=BulkLiquidDensity(mass_density=BULK_DENSITY, source=SOURCE),
+    )
+    # Full 1-D vector preserving carrier [mol/L] in database order (C, carrier, A, B).
+    updated_vec = np.array([0.6, BULK_CARRIER, 1.0, 0.5])  # [mol/L]
+    expected_density = (
+        0.6 * MOLAR_MASS['C'] + BULK_CARRIER * MOLAR_MASS['carrier']
+        + 1.0 * MOLAR_MASS['A'] + 0.5 * MOLAR_MASS['B']
+    )  # [kg/m**3], 36 + 880 + 100 + 20 = 1036
+    phase.updatePhase(vol=VOLUME, mole_conc=updated_vec)
+    assert phase.concentration_basis is True
+    np.testing.assert_allclose(phase.mole_conc, updated_vec,
+                               rtol=ROUNDING_RTOL, atol=0)
+    assert phase.mass == pytest.approx(
+        expected_density * VOLUME, rel=ROUNDING_RTOL, abs=0,
+    )
+
+    # Full 1-D transition to zero carrier (e.g., exhausted solvent) is accepted.
+    zero_carrier_vec = np.array([0.6, 0.0, 1.0, 0.5])  # [mol/L]
+    phase.updatePhase(vol=VOLUME, mole_conc=zero_carrier_vec)
+    np.testing.assert_allclose(phase.mole_conc, zero_carrier_vec,
+                               rtol=ROUNDING_RTOL, atol=0)
+
+    # Full 2-D profile shaped (num_points, num_species) works authoritatively.
+    profile = np.array([updated_vec, zero_carrier_vec])  # [mol/L]
+    phase.updatePhase(vol=VOLUME, mole_conc=profile)
+    assert phase.concentration_basis is True
+    np.testing.assert_allclose(phase.mole_conc, profile,
+                               rtol=ROUNDING_RTOL, atol=0)
+
+    # Wrong-width, masked, and non-real updates are rejected without mutating state.
+    saved_mass = phase.mass.copy()  # [kg], per-point masses of the 2-D profile
+    saved_mole_conc = phase.mole_conc.copy()  # [mol/L]
+    with pytest.raises(ValueError, match=r"must have shape \(4,\)"):
+        phase.updatePhase(vol=VOLUME, mole_conc=np.array([1.0, 0.5]))
+    masked_vec = np.ma.array(updated_vec, mask=[False, True, False, False])  # [mol/L]
+    with pytest.raises(ValueError, match='cannot contain masked values'):
+        phase.updatePhase(vol=VOLUME, mole_conc=masked_vec)
+    with pytest.raises(ValueError, match='cannot contain masked values'):
+        phase.updatePhase(vol=VOLUME, mole_conc={**SOLUTES, 'carrier': np.ma.masked})
+    complex_vec = np.array([
+        np.complex128(0.6 + 1j), BULK_CARRIER, 1.0, 0.5,
+    ])  # [mol/L], complex C concentration
+    with pytest.raises(ValueError, match='must contain real numbers'):
+        phase.updatePhase(vol=VOLUME, mole_conc=complex_vec)
+
+    np.testing.assert_allclose(phase.mass, saved_mass, rtol=ROUNDING_RTOL, atol=0)
+    np.testing.assert_array_equal(phase.mole_conc, saved_mole_conc)
+    assert phase.concentration_basis is True
+
+
+@pytest.mark.unit
+def test_bulk_phase_update_rejects_solvent_blend_and_allows_fraction_switch(
+        thermo_path):
+    """Reject solvent-blend updates; keep provenance and guard after fraction switch."""
+    bulk = BulkLiquidDensity(mass_density=BULK_DENSITY, source=SOURCE)
+    phase = LiquidPhase(
+        thermo_path, vol=VOLUME, name_solv='carrier', mole_conc=SOLUTES,
+        bulk_density=bulk,
+    )
+
+    with pytest.raises(ValueError, match="solvent-blend 'mass_frac' mapping"):
+        phase.updatePhase(
+            vol=VOLUME, mole_conc={'A': 1.0}, mass_frac={'carrier': 1.0},
+        )
+
+    # Pure fraction update switches to ideal mixing while keeping provenance.
+    equal_fractions = np.full(len(MOLAR_MASS), 0.25)  # [-], four equal species
+    phase.updatePhase(vol=VOLUME, mass_frac=equal_fractions)
+    assert phase.concentration_basis is False
+    assert phase.bulk_density == bulk
+    assert phase.mass == pytest.approx(
+        NATIVE_DENSITY * VOLUME, rel=ROUNDING_RTOL, abs=0,
+    )
+
+    # Subsequent solute-only concentration mapping still raises rather than
+    # silently zeroing the declared solvent.
+    with pytest.raises(
+        ValueError,
+        match=r"does not automatically re-complete declared solvent 'carrier'",
+    ):
+        phase.updatePhase(vol=VOLUME, mole_conc={'A': 1.0})
+
+
+@pytest.mark.unit
+def test_exhausted_bulk_charge_does_not_force_absent_carrier_in_crystallizer(
+        tmp_path):
+    """An exhausted bulk-density carrier without rho_liq stays absent in BatchCryst."""
+    from PharmaPy.Crystallizers import BatchCryst
+
+    order = SPECIES_ORDERS[0]
+    data = {
+        name: {'mw': MOLAR_MASS[name], 'rho_liq': UNEQUAL_PURE_DENSITIES[name],
+               'cp_liq': [HEAT_CAPACITY[name]], 'source': 'Synthetic test data'}
+        for name in order
+    }
+    del data['carrier']['rho_liq']
+    path = tmp_path / 'exhausted_cryst.json'
+    path.write_text(json.dumps(data), encoding='utf-8')
+
+    # Bulk density equals solute mass concentration exactly -> zero carrier.
+    phase = LiquidPhase(
+        str(path), vol=VOLUME, name_solv='carrier', mole_conc=SOLUTES,
+        bulk_density=BulkLiquidDensity(mass_density=SOLUTE_DENSITY, source=SOURCE),
+    )
+    assert phase.ind_solv == order.index('carrier')
+    assert phase.mass_conc[phase.ind_solv] == 0.0
+
+    cryst = BatchCryst(target_comp='A', method='1D-FVM')
+    cryst.Liquid_1 = phase
+    cryst.kron_jtg = np.array([1.0 if name == 'A' else 0.0 for name in order])  # [-]
+    cryst._start_cryst_presence()
+
+    assert not cryst._presence.mask[phase.ind_solv]
+    cryst._check_present_species_data()
+
+
+@pytest.mark.unit
+def test_from_legacy_rejects_concentration_basis_bulk_phase_and_accepts_fraction(
+        data_path):
+    """Reject unsupported concentration-basis conversion; allow fraction-basis."""
+    properties = str(data_path['flowsheet'] / 'compound_database.json')
+    species = list(json.loads(Path(properties).read_text(encoding='utf-8')))
+    solute, solvent = species[0], species[-1]
+    solute_conc = 0.5  # [mol/L], representative dilute solute charge
+    phase = LiquidPhase(
+        properties, vol=VOLUME, name_solv=solvent,
+        mole_conc={solute: solute_conc},
+        bulk_density=BulkLiquidDensity(mass_density=BULK_DENSITY, source=SOURCE),
+    )
+    with pytest.raises(NotImplementedError, match=r'bulk-density LiquidPhase.*#353'):
+        BasePhase.from_legacy(phase)
+
+    # After switching explicitly to fraction basis, conversion follows the
+    # standard ideal-mixing fraction contract without enabling ideal solvent closure.
+    equal_fractions = np.full(len(species), 1.0 / len(species))  # [-]
+    phase.updatePhase(vol=VOLUME, mass_frac=equal_fractions)
+    converted = BasePhase.from_legacy(phase)
+    assert converted.mass == pytest.approx(phase.mass, rel=ROUNDING_RTOL, abs=0)
+    assert converted.ind_solv is None
 
 
 @pytest.mark.unit
