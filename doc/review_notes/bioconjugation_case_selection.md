@@ -253,7 +253,9 @@ open-access KIT/AstraZeneca kinetic series (Andris et al., 2019; Weggen et al.,
        non-reducing intact-ADC RP-UHPLC. Simulation modes include batch
        (`BatchReactor`), fed-batch (`SemibatchReactor`, e.g., $60\text{ s}$
        syringe-pump addition in $300\text{ mL}$ `GST-1`, Weggen et al., 2023,
-       Sec. 2.2.6), and continuous (`Mixer` + `PlugFlowReactor`) operating modes.
+       Sec. 2.2.6), and continuous (`Mixer` + `PlugFlowReactor`; multi-stream
+       mixing on this case database still requires per-species `rho_liq` under
+       `#353`, see Sections 3.1 and 7.2) operating modes.
      - **Model 1B (Reduced heavy-chain `Simple 1k + sink` and `Detailed 2k + sink`
        models, Weggen et al., 2024, Eqs. 1–10 & Table 2)**: tracks heavy-chain
        species $H_0^0, H_0^1, H_0^2, H_1^1, H_1^2, H_2^2$ (measured as summed
@@ -309,19 +311,34 @@ reference fluid in the CFD model. [Weggen et al. (2023), Sec. 2.2.2](https://doi
 | $\text{Solv}$ | `buffer` | $1.967 \times 10^1$ | Aqueous phosphate/EDTA buffer with $10\%\text{ v/v}$ DMSO cosolvent (mole-fraction-weighted average molar mass of $90\%\text{ v/v}$ $\text{H}_2\text{O}$ at $18.015\text{ g/mol}$, $0.90 \times 55.5 = 49.95\text{ mol/L}$ and $10\%\text{ v/v}$ DMSO at $78.13\text{ g/mol}$, $0.10 \times 14.1 = 1.41\text{ mol/L}$: $M_{\text{solv}} = 1010.5\text{ g/L} / 51.36\text{ mol/L} = 19.67\text{ g/mol}$) | Completed by the bulk-density mass balance |
 
 *Property inputs for the executable cases.* The batch and fed-batch charges
-supply `BulkLiquidDensity` from WP1.2 once per initial liquid state. The
-solvent mass concentration is the specified solution density minus the sum of
-the solute mass concentrations, all in $[\text{kg/m}^3]$. The completed
-concentration vector defines the stored liquid inventory. The synthetic
-fed-batch inlet uses the same reference density as a modeling assumption and
-passes its completed concentrations to `LiquidStream`. The separate WP4
-scheduling fixture uses its own neat-DMSO stock convention. [Bulk-density implementation, PR #571](https://github.com/PharmaPy-org/PharmaPy/pull/571)
+supply `BulkLiquidDensity` from WP1.2 (`PharmaPy.Phases.BulkLiquidDensity`)
+once per initial liquid state. The solvent mass concentration is the specified
+solution density minus the sum of the solute mass concentrations, all in
+$[\text{kg/m}^3]$. The completed concentration vector defines the stored liquid
+inventory. Because `BulkLiquidDensity` records free-text provenance (`source`)
+rather than structured temperature/pressure bounds, `LiquidPhase` does not
+validate `temp` or `pres` against `source`; applying the constant CFD-assigned
+density ($1010.5\text{ kg/m}^3$, Weggen et al., 2023, Sec. 2.2.2, which does
+not report a separate measurement temperature) at the $295.15\text{ K}$ fixture
+temperature and ambient pressure is an explicit case modeling assumption, and
+structured reference-state checks are deferred to `#353`.
+The synthetic fed-batch inlet uses the same reference density as a modeling
+assumption and passes its completed concentrations to `LiquidStream`. The
+separate WP4 scheduling fixture uses its own neat-DMSO stock convention.
+[Bulk-density implementation, PR #571](https://github.com/PharmaPy-org/PharmaPy/pull/571)
 
 `BIOCONJUGATION_DATABASE` supplies species molar masses and synthetic
 `cp_liq` coefficients $[\text{J}\cdot\text{mol}^{-1}\cdot\text{K}^{-1}]$ for
 the existing isothermal heat diagnostics. These single-liquid verification
-paths need no species `rho_liq` or `t_crit` entries. The native tests check
-the initial charge and the outlet inventory, including the added feed mass.
+paths (`BatchReactor`, `SemibatchReactor` charge, and completed `LiquidStream`
+inlet) need no species `rho_liq` or `t_crit` entries. However, `BulkLiquidDensity`
+scopes only initial single-solvent charges: multi-stream ideal-mixing paths
+such as `Mixer` rebuild outlets from mass fractions and still require
+pure-component `rho_liq` $[\text{kg/m}^3]$ for every nonzero species
+(`MissingPropertyError` on `BIOCONJUGATION_DATABASE`, demonstrated in
+`tests/test_bioconjugation_case_selection.py` and tracked under `#353` in
+Section 7.2). The native tests check the initial charge and the outlet
+inventory, including the added feed mass.
 
 *Note on heavy-chain versus intact-mAb concentration and rate-constant bases*:
 Every intact IgG1 molecule comprises two heavy chains and two light chains, so
@@ -627,7 +644,7 @@ and concentrated feed stock $c_{\text{Drug,feed}} = 10.0\text{ mmol/L} = 1.00 \t
 | Lab-scale glass stirred tank (`GST-1`, $60\text{ rpm}$, $P/V = 3.81\text{ W/m}^3$, Table 1) | $0.300$ | $9.4$ | $0.288$ | $1.50$ | $75.2$ | $2.30$ | $0.0035$ ($60\text{ s}$ feed, Sec. 3.2.3) | `SemibatchReactor` with $t_{\text{add}} \ge 60\text{ s}$ (ideal 0D model agrees with experimental DAR time course to $R^2 = 0.979$, Sec. 3.2.2) |
 | Large-scale single-use mixer (`SUM`, $400\text{ rpm}$, $P/V = 23.71\text{ W/m}^3$, Table 1) | $25.0$ | $17.6$ | $0.115$ | $2.81$ | $141$ | $0.922$ | $0.035$ ($60\text{ s}$ feed, Sec. 3.2.3; surface dosing experiences lower local $\varepsilon$ than vessel-mean $P/V$) | `SemibatchReactor` with subsurface payload dosing ($t_{\text{add}} = 60\text{–}300\text{ s}$) |
 | Large-scale glass stirred tank (`GST-2`, $60\text{ rpm}$, $P/V = 2.44\text{ W/m}^3$, Table 1) | $22.0$ | $32.2$ | $0.359$ | $5.13$ | $257$ | $2.87$ | $0.20$ (bolus, $t_{\text{add}}=0\text{ s}$); $0.08$ ($60\text{ s}$); $< 0.01$ ($300\text{ s}$) | **Mixing-sensitive under bolus addition** ($\text{Da}_{\text{blend},1}^{\text{plume}} \gg 1$, $\text{Da}_{E,1}^{\text{plume}} > 1$); requires `SemibatchReactor` controlled addition ($t_{\text{add}} \ge 300\text{ s}$) to restore 0D validity |
-| Continuous flow microreactor / static mixer (Nakahara et al., 2022, `10.1021/acs.oprd.2c00217`; `origin="synthetic"` engineering bound) | $1.0 \times 10^{-3}\text{–}1.0 \times 10^{-2}$ | $< 0.05$ (bound) | $< 0.005$ (bound) | $< 0.008$ | $< 0.40$ | $< 0.04$ | Negligible (bound) | `Mixer` + `PlugFlowReactor` (plug-flow axial transport with rapid radial micromixing) |
+| Continuous flow microreactor / static mixer (Nakahara et al., 2022, `10.1021/acs.oprd.2c00217`; `origin="synthetic"` engineering bound) | $1.0 \times 10^{-3}\text{–}1.0 \times 10^{-2}$ | $< 0.05$ (bound) | $< 0.005$ (bound) | $< 0.008$ | $< 0.40$ | $< 0.04$ | Negligible (bound) | `Mixer` + `PlugFlowReactor` (target continuous mode; blocked on `BIOCONJUGATION_DATABASE` until `#353` supplies multi-stream/species `rho_liq` closure) |
 
 **Key modeling conclusion for WP1.5**:
 1. In small-scale kinetic tubes ($1\text{–}4\text{ mL}$) and in pilot/commercial
@@ -860,13 +877,13 @@ concentrations $[\text{mol/L}]$.
 
 ## 7. Existing PharmaPy reaction/estimation paths and demonstrated blockers
 
-### 7.1 Verified working paths on `master` (`3194efd0`)
+### 7.1 Verified working paths (`master` `3194efd0` plus prerequisite `#571`)
 
-| Capability | PharmaPy Class / Module | Status on `master` (`3194efd0`) & Verification Evidence |
+| Capability | PharmaPy Class / Module | Status (`master` `3194efd0` + `#571`) & Verification Evidence |
 | --- | --- | --- |
 | Elementary & custom reaction kinetics and Jacobians | `RxnKinetics` (`PharmaPy/Kinetics.py`) | Ready: parses `rxn_list`, computes $\mathbf{r}_{\text{species}}$ $[\text{mol}\cdot\text{L}^{-1}\cdot\text{s}^{-1}]$, analytical state Jacobian $\partial \mathbf{r}/\partial \mathbf{c}$, and parameter Jacobian $\partial \mathbf{r}/\partial \boldsymbol{\theta}$ (`tests/test_bioconjugation_case_selection.py`, `tests/test_kinetics_custom_and_equilibrium.py`, `tests/test_reaction_kinetics_validation_and_parameters.py`) |
-| Batch, fed-batch, and plug-flow reactor simulation & sensitivities | `BatchReactor`, `SemibatchReactor`, `PlugFlowReactor` (`PharmaPy/Reactors.py`) | Ready for state integration across `BatchReactor`, `SemibatchReactor`, and `PlugFlowReactor` (`tests/test_reactor_modes.py`, `tests/test_reactor_correctness.py`, `tests/test_reactor_sensitivity_jacobian.py`, `tests/test_bioconjugation_case_selection.py`). Forward sensitivity integration (`eval_sens=True`, stored on `batch_reactor.sensit` and returned by `solve_unit`) is ready on `BatchReactor` (`#55` closed), whereas `SemibatchReactor.solve_unit(eval_sens=True)` currently raises `NotImplementedError` (`PharmaPy/Reactors.py:3064`, tracked in [#486](https://github.com/PharmaPy-org/PharmaPy/issues/486) and Section 7.2) |
-| Mixing and hold-tank unit operations | `Mixer`, `DynamicCollector` (`PharmaPy/Containers.py`) | Ready for inline dilution/mixing (`Mixer`) and dynamic hold/pooling (`DynamicCollector`), verified in `tests/test_mixer_container_balances.py`, `tests/test_dynamic_collector_inventory_balance.py`, and `tests/test_dynamic_collector_state_ordering.py` |
+| Batch, fed-batch, and plug-flow reactor simulation & sensitivities | `BatchReactor`, `SemibatchReactor`, `PlugFlowReactor` (`PharmaPy/Reactors.py`) | `BatchReactor` and `SemibatchReactor` state integration are ready and verified on `BIOCONJUGATION_DATABASE` using `#571`'s `BulkLiquidDensity` closure (`tests/test_bioconjugation_case_selection.py`, `tests/test_reactor_modes.py`, `tests/test_reactor_correctness.py`, `tests/test_reactor_sensitivity_jacobian.py`). Generic `PlugFlowReactor` tests pass on per-species `rho_liq` databases, whereas continuous `Mixer` + `PlugFlowReactor` mixing on this case database remains blocked by `#353` (Section 7.2). Forward sensitivity integration (`eval_sens=True`, stored on `batch_reactor.sensit` and returned by `solve_unit`) is ready on `BatchReactor` (`#55` closed), whereas `SemibatchReactor.solve_unit(eval_sens=True)` currently raises `NotImplementedError` (`PharmaPy/Reactors.py:3064`, tracked in [#486](https://github.com/PharmaPy-org/PharmaPy/issues/486) and Section 7.2) |
+| Mixing and hold-tank unit operations | `Mixer`, `DynamicCollector` (`PharmaPy/Containers.py`) | Generic balance paths are verified on per-species `rho_liq` databases in `tests/test_mixer_container_balances.py`, `tests/test_dynamic_collector_inventory_balance.py`, and `tests/test_dynamic_collector_state_ordering.py`. **Blocked on this case's `BIOCONJUGATION_DATABASE` (`#353`)**: `Mixer` builds its outlet from mass fractions via ideal-mixing density and raises `MissingPropertyError` for missing pure-component `rho_liq` (reproduced in `tests/test_bioconjugation_case_selection.py`; see Section 7.2) |
 | Structured experiment & measurement containers | `Experiment`, `Measurement`, `ParameterEstimation` (`PharmaPy/ParamEstim.py`) | Ready (`#484`, `#236`, `#238`, `#239`, `#252` closed): handles multi-experiment batch + fed-batch fits, missing observations (`NaN`), per-sample uncertainty weighting, `estimate_parameters`, and `get_confidence_intervals` (`tests/test_paramestim_experiment_objects.py`, `tests/test_simexec_experiment_alignment.py`, `tests/test_bioconjugation_case_selection.py`) |
 | Calibration provenance & deterministic replay | `CalibrationRecord`, `DataSource`, `Transformation`, `ModelRevision` (`PharmaPy/Records.py`) | Ready (PR [#480](https://github.com/PharmaPy-org/PharmaPy/pull/480) merged under open WP1.1 issue [#351](https://github.com/PharmaPy-org/PharmaPy/issues/351)): JSON round-trip, SHA-256 source pinning, `origin='literature'` / `'synthetic'`, and `CalibrationRecord.rerun` (`tests/test_calibration_records_guide.py`, `tests/test_records_simexec_capture.py`, `tests/test_bioconjugation_case_selection.py`) |
 | Chemometric & self-modeling spectral calibration | `MultipleCurveResolution` (`PharmaPy/ParamEstim.py`), `PCR_calibration` (`PharmaPy/Calibration.py`) | Ready (`#138`, `#240`, `#253`, `#254` closed): MCR bilinear $S = C A$ decomposition and PCR `get_regression`/`predict` with SNV preprocessing (`tests/test_calibration_snv_prediction.py`, `tests/test_calibration_prediction_diagnostics.py`, `tests/test_bioconjugation_case_selection.py`) |
@@ -880,7 +897,8 @@ concentrations $[\text{mol/L}]$.
 | [#338](https://github.com/PharmaPy-org/PharmaPy/issues/338), [#341](https://github.com/PharmaPy-org/PharmaPy/issues/341) | Named dictionary composition inputs on `LiquidPhase`/`LiquidStream` (`#338`) and dictionary indexing on `DynamicResult.retrieve_state` (`#341`) | Ergonomic API improvements tracked under the workflow epic [#337](https://github.com/PharmaPy-org/PharmaPy/issues/337) | Use database-ordered arrays and `output_names` tuple mapping on `master` until `#338`/`#341` land |
 | [#283](https://github.com/PharmaPy-org/PharmaPy/issues/283), [#287](https://github.com/PharmaPy-org/PharmaPy/issues/287), [#290](https://github.com/PharmaPy-org/PharmaPy/issues/290) | Custom reaction-order species indexing (`#283`), reversible negative-concentration flooring (`#287`), and repeated species in one reaction string (`#290`) | Selected bioconjugation reactions are irreversible elementary reactions with distinct reactant/product tokens, so `#283`, `#287`, and `#290` are not triggered by Models 1A/1B | Avoid writing buffer/catalyst on both sides of a reaction string (`#290`) unless `#290` is merged |
 | [#440](https://github.com/PharmaPy-org/PharmaPy/issues/440) | `Reactors`: result retrieval re-completes the solvent after a volume-changing reaction | The bulk-density charge supplies complete concentrations, so this fixture carries the solvent inventory through result retrieval | Track `#440` for other cases that use ideal-volume solvent completion |
-| [#352](https://github.com/PharmaPy-org/PharmaPy/issues/352), [#353](https://github.com/PharmaPy-org/PharmaPy/issues/353), [#354](https://github.com/PharmaPy-org/PharmaPy/issues/354), [#355](https://github.com/PharmaPy-org/PharmaPy/issues/355) | `[WP1.3/WP1.4][M6] Validate shared calibration, sensitivities and uncertainty` (`#352`), `[WP1.2] Property and thermodynamics interface for the PAT cases` (`#353`), `[WP1.3] Flowsheet-aware calibration and identifiability demonstration` (`#354`), and `[WP1.3][M6] Shared model-based experiment-design interface` (`#355`) | Shared calibration/uncertainty (`#352`), property interfaces (`#353`), flowsheet identifiability (`#354`), and MBDoE (`D`/`A`/`E`-optimality ranking across candidate feed durations $t_{\text{add}}$ and initial payload excesses, `#355`) will be consumed by `#356` | Weighted sensitivity Jacobians $\mathbf{J}$ and Fisher Information Matrix $\mathbf{F} = \mathbf{J}\mathbf{J}^\top$ are already computable from `ParameterEstimation.get_gradient(params, out_array=True)` on `master`; the case now uses the initial bulk-density option from [#571](https://github.com/PharmaPy-org/PharmaPy/pull/571); adopt the remaining shared interfaces in M7–M12 once merged |
+| [#353](https://github.com/PharmaPy-org/PharmaPy/issues/353) (Property / density interface for multi-stream mixing and reference-state validation) | `BulkLiquidDensity` ([#571](https://github.com/PharmaPy-org/PharmaPy/pull/571)) closes initial single-solvent charges (`BatchReactor`, `SemibatchReactor` charge, and completed `LiquidStream` feed) without per-species `rho_liq` or `t_crit`, but `Mixer` and other ideal-mixing multi-stream paths reconstruct outlets from mass fractions and still require pure-component `rho_liq` $[\text{kg/m}^3]$ for every nonzero species (reproduced in `tests/test_bioconjugation_case_selection.py`, raising `MissingPropertyError`). In addition, `BulkLiquidDensity` stores free-text `source` provenance rather than structured `temperature`/`pressure` range checks against `LiquidPhase.temp`/`pres` | Blocks continuous `Mixer` + `PlugFlowReactor` inline dilution/mixing on `BIOCONJUGATION_DATABASE` without imposing unmeasured per-species `rho_liq` placeholders, and leaves charge reference-state temperature/pressure compatibility as a caller check | Use `BulkLiquidDensity` (`#571`) for single-liquid batch and fed-batch charges while keeping `BIOCONJUGATION_DATABASE` free of artificial per-species `rho_liq` entries; resolve `#353` before running continuous `Mixer` + `PlugFlowReactor` flowsheets or automated reference-state checks in `#356` |
+| [#352](https://github.com/PharmaPy-org/PharmaPy/issues/352), [#354](https://github.com/PharmaPy-org/PharmaPy/issues/354), [#355](https://github.com/PharmaPy-org/PharmaPy/issues/355) | `[WP1.3/WP1.4][M6] Validate shared calibration, sensitivities and uncertainty` (`#352`), `[WP1.3] Flowsheet-aware calibration and identifiability demonstration` (`#354`), and `[WP1.3][M6] Shared model-based experiment-design interface` (`#355`) | Shared calibration/uncertainty (`#352`), flowsheet identifiability (`#354`), and MBDoE (`D`/`A`/`E`-optimality ranking across candidate feed durations $t_{\text{add}}$ and initial payload excesses, `#355`) will be consumed by `#356` | Weighted sensitivity Jacobians $\mathbf{J}$ and Fisher Information Matrix $\mathbf{F} = \mathbf{J}\mathbf{J}^\top$ are already computable from `ParameterEstimation.get_gradient(params, out_array=True)` on `master`; adopt the remaining shared interfaces in M7–M12 once merged |
 | [#486](https://github.com/PharmaPy-org/PharmaPy/issues/486) (`SemibatchReactor` forward sensitivities `eval_sens=True`) | `BatchReactor.solve_unit(eval_sens=True)` supports forward CVode sensitivity integration (`#55`), whereas `SemibatchReactor.solve_unit(eval_sens=True)` raises `NotImplementedError` (`PharmaPy/Reactors.py:3064`, reproduced in `tests/test_bioconjugation_case_selection.py` and `tests/test_reactor_modes.py`) | Fed-batch parameter estimation (`Weggen et al., 2024`, $10\text{–}30\text{ min}$ syringe-pump feed runs) cannot use `eval_sens=True` on `SemibatchReactor` | Run `SemibatchReactor` with `eval_sens=False` so `ParameterEstimation` uses finite-difference sensitivities (`dx_finitediff`), or land `#486` during M7–M8 (`#356`) |
 | [#531](https://github.com/PharmaPy-org/PharmaPy/issues/531) (Micromolar CVode `atol` scaling on `BatchReactor` / `SemibatchReactor`) | Assimulo CVode's default absolute tolerance is `atol = 1e-6` $[\text{mol/L}]$, which is $3\%$ of a $3.33 \times 10^{-5}\text{ mol/L}$ ($5\text{ g/L}$) antibody concentration and produces $-1.25 \times 10^{-5}\text{ mol/L}$ ($38\%$ of $c_{\text{mAb},0}$) negative-concentration undershoot on $\text{mAb}_0/\text{mAb}_1$ and unphysical $\text{DAR}(300\text{ s}) = 2.57 > 2.0$ overshoot (reproduced in `tests/test_bioconjugation_case_selection.py` and tracked in [#531](https://github.com/PharmaPy-org/PharmaPy/issues/531)) | Directly affects all micromolar $[\text{mol/L}]$ bioconjugation reactor solves and parameter estimation wrappers | Always pass `sundials_opts={'rtol': 1e-8, 'atol': 1e-11}` (or `atol <= 1e-10` $[\text{mol/L}]$) to `solve_unit` and `run_args={'sundials_opts': {'rtol': 1e-8, 'atol': 1e-11}}` in `Experiment` / `SetParamEstimation` until `#531` is fixed |
 
@@ -936,7 +954,8 @@ concentrations $[\text{mol/L}]$.
    - Assemble the four-step bioconjugation manufacturing sequence
      (Reduction/Activation $\to$ Conjugation $\to$ Desalting/UF-DF $\to$
      Purification), evaluate continuous-flow `Mixer` + `PlugFlowReactor`
-     alternatives alongside WP1.2/WP1.3 (`#353`, `#354`), and export the STN/RTN
+     alternatives once WP1.2 (`#353`) closes the multi-stream `rho_liq`
+     property gap alongside WP1.3 (`#354`), and export the STN/RTN
      scheduling representation for WP4 (`#366`, `#367`).
    - Author the self-contained Sphinx/Jupyter tutorial notebook for deliverable
      D3b (`#356`).

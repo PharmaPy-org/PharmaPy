@@ -7,9 +7,10 @@ Damkohler timescale scaling, dual-wavelength UV-Vis and multivariate spectral
 PAT contracts, multi-experiment (batch and fed-batch) parameter estimation,
 ``CalibrationRecord`` provenance round-trip, WP4 four-step STN/RTN process
 sequence balances (both the 4-task Tier 2 baseline and the 3-sub-task Tier 1
-UF/DF-exchange + DHAA-reoxidation expansion), and native ``BatchReactor`` /
-``SemibatchReactor`` execution plus blocker reproducers (#486, #531) documented
-in ``doc/review_notes/bioconjugation_case_selection.md``.
+UF/DF-exchange + DHAA-reoxidation expansion), the core-lane ``Mixer``
+``rho_liq`` property blocker (#353), and native ``BatchReactor`` /
+``SemibatchReactor`` execution plus solver/sensitivity blocker reproducers
+(#486, #531) documented in ``doc/review_notes/bioconjugation_case_selection.md``.
 
 Data provenance:
 - ``origin='literature'``: kinetic rate constants, standard deviations, 95%
@@ -36,8 +37,9 @@ Data provenance:
   design. These verify the model, PAT, and scheduling interfaces and are not
   an empirical dataset.
 
-Core unit tests run in under three seconds without Assimulo; the final
-integration test uses ``pytest.importorskip("assimulo")`` to exercise native
+Core unit tests (including the provisional ``Mixer`` ``rho_liq`` blocker check
+for #353) run in under three seconds without Assimulo; the final integration
+test uses ``pytest.importorskip("assimulo")`` to exercise native
 ``BatchReactor`` and ``SemibatchReactor`` integration and reproduce the
 demonstrated solver/sensitivity blockers (#486, #531).
 """
@@ -54,6 +56,7 @@ from scipy.integrate import solve_ivp
 from scipy.stats import t as student_t
 
 from PharmaPy.Calibration import PCR_calibration
+from PharmaPy.Containers import Mixer
 from PharmaPy.Kinetics import RxnKinetics
 from PharmaPy.ParamEstim import (
     Experiment,
@@ -70,6 +73,7 @@ from PharmaPy.Records import (
     Transformation,
 )
 from PharmaPy.Streams import LiquidStream
+from PharmaPy.ThermoModule import MissingPropertyError
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -1726,6 +1730,83 @@ def test_wp4_four_step_sequence_mass_balance_and_storage_contract():
         assert (REPO_ROOT / rel_test_path).is_file(), (
             f"Non-existent test path {rel_test_path!r} cited in {REVIEW_NOTE}"
         )
+
+
+@pytest.mark.unit
+def test_mixer_requires_species_rho_liq_without_per_species_density(tmp_path):
+    """Reproduce the Section 7.2 #353 blocker for Mixer without per-species rho_liq.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary directory for the case component-property database.
+
+    Notes
+    -----
+    Provisional blocker assertion while issue #353 is open. ``BulkLiquidDensity``
+    (#571) closes single-solvent initial charges and completed inlet streams,
+    but ``Mixer.solve_unit`` reconstructs its outlet from mass fractions and
+    currently requires pure-component ``rho_liq`` [kg/m**3] for every nonzero
+    species. Once #353 supplies a multi-stream or bulk-density property path
+    for ``Mixer``, replace this ``pytest.raises(MissingPropertyError, ...)``
+    check with outlet mass-flow and moiety-balance conservation assertions
+    against ``mab_stream.mass_flow + drug_stream.mass_flow``.
+    """
+    db_path = _write_bioconjugation_db(tmp_path)
+    buffer_bulk_density = BulkLiquidDensity(
+        mass_density=BUFFER_DENSITY,
+        source=(
+            "Weggen et al. (2023), Sec. 2.2.2, "
+            "assigned CFD water/10% DMSO density"
+        ),
+    )
+    # Build two real concentration-basis LiquidStream inlets using synthetic
+    # positive volumetric flows in a 60:1 ratio (matching the 300 mL batch
+    # charge to 5 mL 10 mM stock volume ratio for a 5x molar payload excess).
+    reference_vol_m3 = 1.0e-3  # [m**3], 1 L reference state for stream completion
+    mab_flow_m3_s = 6.0e-7  # [m**3/s], synthetic positive antibody stream flow
+    drug_flow_m3_s = 1.0e-8  # [m**3/s], synthetic 1/60th payload stock flow
+
+    mab_ref = LiquidPhase(
+        db_path,
+        temp=REACTION_TEMP,
+        vol=reference_vol_m3,
+        mole_conc=[C_MAB_STD, 0.0, 0.0, 0.0, 0.0, 0.0],
+        name_solv="buffer",
+        bulk_density=buffer_bulk_density,
+    )
+    drug_ref = LiquidPhase(
+        db_path,
+        temp=REACTION_TEMP,
+        vol=reference_vol_m3,
+        mole_conc=[0.0, 0.0, 0.0, C_DRUG_FEED_PLUME, 0.0, 0.0],
+        name_solv="buffer",
+        bulk_density=buffer_bulk_density,
+    )
+    mab_stream = LiquidStream(
+        db_path,
+        temp=REACTION_TEMP,
+        vol_flow=mab_flow_m3_s,
+        mole_conc=mab_ref.mole_conc,
+    )
+    drug_stream = LiquidStream(
+        db_path,
+        temp=REACTION_TEMP,
+        vol_flow=drug_flow_m3_s,
+        mole_conc=drug_ref.mole_conc,
+    )
+    assert mab_stream.concentration_basis and drug_stream.concentration_basis
+    assert mab_stream.mass_flow == pytest.approx(
+        BUFFER_DENSITY * mab_flow_m3_s, rel=CLOSED_FORM_RTOL
+    )
+    assert drug_stream.mass_flow == pytest.approx(
+        BUFFER_DENSITY * drug_flow_m3_s, rel=CLOSED_FORM_RTOL
+    )
+
+    mixer = Mixer()
+    mixer.Inlets = [mab_stream, drug_stream]
+    with pytest.raises(MissingPropertyError, match=r"'rho_liq'"):
+        mixer.solve_unit()
 
 
 @pytest.mark.assimulo
