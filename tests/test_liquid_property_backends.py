@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from PharmaPy.Phases import LiquidPhase
+from PharmaPy.Phases import BulkLiquidDensity, LiquidPhase
 from PharmaPy.ThermoModule import MissingPropertyError
 
 
@@ -92,8 +92,6 @@ def test_batch_reactor_conserves_density_closed_charge(thermo_path, measured):
 
     options = {}
     if measured:
-        from PharmaPy._liquid_properties import BulkLiquidDensity
-
         options['bulk_density'] = BulkLiquidDensity(mass_density=BULK_DENSITY,
                                                     source=SOURCE)
 
@@ -188,8 +186,6 @@ def test_bulk_density_closes_molar_and_mass_charges(thermo_path, basis, carrier_
     carrier_conc : float
         Expected carrier concentration from the bulk density [mol/L].
     """
-    from PharmaPy._liquid_properties import BulkLiquidDensity
-
     carrier_mass_conc = carrier_conc * MOLAR_MASS['carrier']  # [kg/m**3]
     bulk_mass_density = SOLUTE_DENSITY + carrier_mass_conc  # [kg/m**3]
     bulk = BulkLiquidDensity(mass_density=bulk_mass_density, source=SOURCE)
@@ -229,8 +225,6 @@ def test_bulk_density_matching_native_charge_is_equivalent(thermo_path):
     thermo_path : str
         Synthetic species file with every pure density set to 800 kg/m³.
     """
-    from PharmaPy._liquid_properties import BulkLiquidDensity
-
     options = {'vol': VOLUME, 'mole_conc': SOLUTES, 'name_solv': 'carrier'}
     native = LiquidPhase(thermo_path, **options)
     measured = LiquidPhase(thermo_path, **options, bulk_density=BulkLiquidDensity(
@@ -253,8 +247,6 @@ def test_bulk_density_is_only_an_initial_charge_property(thermo_path):
     thermo_path : str
         Synthetic pure-species JSON path in the default fixture order.
     """
-    from PharmaPy._liquid_properties import BulkLiquidDensity
-
     bulk = BulkLiquidDensity(mass_density=BULK_DENSITY, source=SOURCE)
     phase = LiquidPhase(thermo_path, vol=VOLUME, name_solv='carrier',
                         mole_conc=SOLUTES, bulk_density=bulk)
@@ -281,8 +273,6 @@ def test_bulk_charge_without_pure_solvent_density(thermo_path):
     thermo_path : str
         Test-owned synthetic property file edited to omit the carrier density.
     """
-    from PharmaPy._liquid_properties import BulkLiquidDensity
-
     path = Path(thermo_path)
     data = json.loads(path.read_text(encoding='utf-8'))
     del data['carrier']['rho_liq']
@@ -300,8 +290,6 @@ def test_bulk_charge_without_pure_solvent_density(thermo_path):
 @pytest.mark.unit
 def test_bulk_charge_allows_exhaustion_at_binary_roundoff(thermo_path):
     """Allow a zero solvent residual when decimal inputs exactly close."""
-    from PharmaPy.Phases import BulkLiquidDensity
-
     # The second solute weighs twice the first. Their decimal mass
     # concentrations add to the bulk density, subject to binary rounding.
     solutes = {'A': 300.1, 'B': 600.2}  # [kg/m**3]
@@ -327,8 +315,6 @@ def test_bulk_charge_exhaustion_agrees_in_mass_and_mole_bases(thermo_path, basis
     basis : {'mass_conc', 'mole_conc'}
         Whether the test supplies solutes in [kg/m**3] or [mol/L].
     """
-    from PharmaPy.Phases import BulkLiquidDensity
-
     path = Path(thermo_path)
     data = json.loads(path.read_text(encoding='utf-8'))
     # The decimal factors yield 79.94 and 713.36 kg/m**3 exactly. Their
@@ -367,8 +353,6 @@ def test_bulk_charge_rejects_excess_beyond_roundoff(thermo_path, basis, excess_s
     excess_steps : int
         Representable float64 spacing steps [-] past the supplied bulk density.
     """
-    from PharmaPy.Phases import BulkLiquidDensity
-
     path = Path(thermo_path)
     data = json.loads(path.read_text(encoding='utf-8'))
     molar_mass = 64.0  # [g/mol], power of two so conversion is exact in binary
@@ -389,8 +373,6 @@ def test_bulk_charge_rejects_excess_beyond_roundoff(thermo_path, basis, excess_s
 @pytest.mark.unit
 def test_bulk_charge_rejects_masked_density():
     """A masked density contains no measured value."""
-    from PharmaPy.Phases import BulkLiquidDensity
-
     density = np.ma.array(BULK_DENSITY, mask=True)  # [kg/m**3]
     with pytest.raises(ValueError, match='mass_density.*masked'):
         BulkLiquidDensity(density, SOURCE)
@@ -408,8 +390,6 @@ def test_bulk_charge_rejects_masked_solutes(thermo_path, kind):
     kind : {'array', 'mapping', 'masked-constant'}
         Container of masked mass concentration data [kg/m**3].
     """
-    from PharmaPy.Phases import BulkLiquidDensity
-
     mass_conc = SOLUTES['A'] * MOLAR_MASS['A']  # [kg/m**3]
     if kind == 'array':
         supplied = np.ma.array([0, 0, mass_conc, 0],
@@ -437,8 +417,6 @@ def test_bulk_charge_replaces_a_masked_solvent_placeholder(thermo_path, kind):
     kind : {'array', 'mapping'}
         Container of measured molar concentrations [mol/L].
     """
-    from PharmaPy.Phases import BulkLiquidDensity
-
     if kind == 'array':
         supplied = np.ma.array([SOLUTES['C'], 0, SOLUTES['A'], SOLUTES['B']],
                                mask=[False, True, False, False])  # [mol/L]
@@ -472,8 +450,6 @@ def test_bulk_charge_rejects_profile_mapping_entries(thermo_path, supplied):
     supplied : dict[str, list[float]]
         Species-keyed one-point concentration profiles [mol/L].
     """
-    from PharmaPy.Phases import BulkLiquidDensity
-
     with pytest.raises(ValueError, match='mole_conc mapping entries must be scalar'):
         LiquidPhase(thermo_path, vol=VOLUME, name_solv='carrier',
                     mole_conc=supplied,
@@ -484,8 +460,6 @@ def test_bulk_charge_rejects_profile_mapping_entries(thermo_path, supplied):
 @pytest.mark.parametrize('as_mapping', [False, True])
 def test_bulk_density_rejects_complex_solute_concentrations(thermo_path, as_mapping):
     """Reject loss of the imaginary part in either composition format."""
-    from PharmaPy.Phases import BulkLiquidDensity
-
     # A nonzero imaginary component makes this value an invalid concentration.
     concentration = np.complex128(SOLUTES['A'] * (1 + 1j))  # [mol/L]
     input_concentrations = {'A': concentration} if as_mapping else np.array([
@@ -502,8 +476,6 @@ def test_bulk_density_rejects_complex_solute_concentrations(thermo_path, as_mapp
 @pytest.mark.parametrize('density', [0.0, -BULK_DENSITY, np.nan, np.inf])  # [kg/m**3]
 def test_bulk_density_rejects_nonpositive_or_nonfinite_density(density):
     """Reject a density [kg/m**3] that cannot specify an initial liquid."""
-    from PharmaPy._liquid_properties import BulkLiquidDensity
-
     with pytest.raises(ValueError, match='mass_density.*finite positive scalar'):
         BulkLiquidDensity(mass_density=density, source=SOURCE)
 
@@ -512,17 +484,32 @@ def test_bulk_density_rejects_nonpositive_or_nonfinite_density(density):
 @pytest.mark.parametrize('source', [None, '  '])
 def test_bulk_density_requires_a_source(source):
     """Reject an absent or blank bulk-density source description."""
-    from PharmaPy._liquid_properties import BulkLiquidDensity
-
     with pytest.raises(ValueError, match='source.*nonempty string'):
         BulkLiquidDensity(mass_density=BULK_DENSITY, source=source)
+
+
+@pytest.mark.unit
+def test_bulk_charge_rejects_non_bulk_density_type(thermo_path):
+    """Reject a bare numeric bulk density lacking a BulkLiquidDensity record."""
+    with pytest.raises(TypeError, match='bulk_density must be a BulkLiquidDensity'):
+        LiquidPhase(thermo_path, vol=VOLUME, name_solv='carrier',
+                    mole_conc=SOLUTES, bulk_density=BULK_DENSITY)
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize('overrides, message', [
     ({'name_solv': None}, 'requires one named solvent'),
     ({'name_solv': 'unknown'}, 'Unknown solvent species'),
-    ({'mole_conc': None}, 'requires exactly one of mole_conc or mass_conc'),
+    ({'mole_conc': None},
+     'requires exactly one of mole_conc or mass_conc without fraction inputs'),
+    ({'mass_conc': {'A': SOLUTES['A'] * MOLAR_MASS['A']}},
+     'requires exactly one of mole_conc or mass_conc without fraction inputs'),  # [kg/m**3]
+    ({'mole_frac': [0.25, 0.25, 0.25, 0.25]},
+     'requires exactly one of mole_conc or mass_conc without fraction inputs'),  # [-], equal split
+    ({'mole_conc': None, 'mole_frac': [0.25, 0.25, 0.25, 0.25]},
+     'requires exactly one of mole_conc or mass_conc without fraction inputs'),  # [-], fraction only
+    ({'mass_frac': {'carrier': 1.0}},
+     'requires exactly one of mole_conc or mass_conc without fraction inputs'),  # [-], solvent blend
     ({'mole_conc': {'unknown': SOLUTES['A']}}, 'Unknown species.*unknown'),
     ({'mole_conc': [[SOLUTES.get(name, 0.0) for name in SPECIES_ORDERS[0]]]},
      'must have shape'),  # [mol/L], correct species axis with an extra time axis
@@ -533,8 +520,9 @@ def test_bulk_density_requires_a_source(source):
     ({'mass_conc': {'A': SOLUTE_DENSITY, 'B': 0.0}, 'mole_conc': None},
      'exceed the bulk liquid mass density'),  # [kg/m**3], A alone exceeds total
 ], ids=['omitted-solvent', 'unknown-solvent', 'missing-concentration',
-        'unknown-species', 'profile', 'negative-solute', 'nonfinite-solute',
-        'infeasible-mass'])
+        'both-concentrations', 'mole-frac-with-conc', 'mole-frac-only',
+        'solvent-blend-mass-frac', 'unknown-species', 'profile',
+        'negative-solute', 'nonfinite-solute', 'infeasible-mass'])
 def test_bulk_charge_rejects_invalid_state(thermo_path, overrides, message):
     """Reject malformed charges or a negative residual for the named solvent.
 
@@ -548,8 +536,6 @@ def test_bulk_charge_rejects_invalid_state(thermo_path, overrides, message):
     message : str
         Regex for the corresponding public diagnostic.
     """
-    from PharmaPy._liquid_properties import BulkLiquidDensity
-
     # 125 kg/m**3 can hold a pure A charge at its initial 1.25 mol/L,
     # but cannot hold 170 kg/m**3 of A. Other cases fail input validation.
     density = SOLUTES['A'] * MOLAR_MASS['A']  # [kg/m**3]
