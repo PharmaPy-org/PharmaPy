@@ -1859,8 +1859,9 @@ def test_model_revision_detects_the_installed_version_by_default():
 FOREIGN_VERSION = '9.9.9'  # version label of the synthetic distribution
 
 
-def run_with_foreign_distribution(tmp_path: Path, editable_directory: Path,
-                                  source_tree: Path):
+def run_with_foreign_distribution(
+        tmp_path: Path, editable_directory: Path,
+        source_tree: Path) -> tuple[str, str, str]:
     """Report the detected version beside a foreign editable distribution.
 
     A child process puts a synthetic ``pharmapy_sim-9.9.9.dist-info``
@@ -1931,7 +1932,9 @@ def spaced_source_tree(tmp_path_factory: pytest.TempPathFactory) -> Path:
     pathlib.Path
         Source directory for importing the real package in subprocesses.
     """
-    source_tree = tmp_path_factory.mktemp('calibration') / 'checkout with spaces'
+    source_tree = (
+        tmp_path_factory.mktemp('calibration') / 'checkout with spaces'
+    )
     copytree(ROOT / 'PharmaPy', source_tree / 'PharmaPy',
              ignore=ignore_patterns('__pycache__'))
     return source_tree
@@ -1944,12 +1947,13 @@ def spaced_source_tree(tmp_path_factory: pytest.TempPathFactory) -> Path:
 ])
 def test_installed_version_requires_the_distribution_of_this_tree(
         tmp_path, editable, expected, spaced_source_tree):
-    """Check exact editable-install identity even when the path contains spaces."""
+    """Check editable-install identity when the source path has spaces."""
     directory = {'parent': spaced_source_tree.parent, 'unrelated': tmp_path,
                  'tree': spaced_source_tree}[editable]
     version, recorded, package = run_with_foreign_distribution(
         tmp_path, directory, spaced_source_tree)
-    assert Path(package).resolve() == (spaced_source_tree / 'PharmaPy').resolve()
+    assert Path(package).resolve() == (
+        spaced_source_tree / 'PharmaPy').resolve()
     assert version == FOREIGN_VERSION
     assert recorded == expected
 
