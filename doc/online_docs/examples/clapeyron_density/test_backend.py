@@ -1,4 +1,10 @@
-"""Manual parity and property-reference checks using the real Julia backend."""
+"""Manual parity and property-reference checks using the real Julia backend.
+
+This example suite lives outside ``pytest.ini`` ``testpaths`` and is manual-only:
+no CI lane installs Julia/Clapeyron or executes this file. Follow ``README.md``
+to run it together with ``tests/test_clapeyron_density.py`` in an isolated
+Python/Julia environment.
+"""
 
 from importlib.metadata import version
 import os
@@ -12,8 +18,6 @@ import pytest
 
 from PharmaPy._clapeyron_density import Density, single_phase_density
 
-
-pytestmark = pytest.mark.integration
 
 if not (os.environ.get("PYTHON_JULIACALL_EXE")
         and os.environ.get("PYTHON_JULIACALL_PROJECT")):
@@ -120,11 +124,37 @@ def test_explicit_water_roots(phase, published_mass_density, table_rounding, jul
 
 
 def test_unavailable_vapor_root_at_liquid_reference_state():
+    """Verify IAPWS-95 raises RuntimeError when its vapor branch returns NaN.
+
+    Notes
+    -----
+    This error behavior is specific to iterative branch searches such as
+    subcritical ``IAPWS95``. Single-root cubic or supercritical states return
+    the sole root for either ``phase`` value instead of raising.
+    """
     with pytest.raises(RuntimeError, match="IAPWS95 returned an invalid density for the vapor root"):
         single_phase_density(
             "IAPWS95", ("water",), WATER_TEMPERATURE, WATER_PRESSURE, PURE_WATER,
             phase="vapor",
         )
+
+
+def test_peng_robinson_single_root_returns_same_density_for_either_phase(julia_densities):
+    """Pin that single-root PR returns the sole vapor root for phase='liquid'.
+
+    Parameters
+    ----------
+    julia_densities : dict of str to Density
+        Direct Julia reference for the binary in [kg/m³] and [mol/m³].
+    """
+    state = ("PR", BINARY_COMPONENTS, BINARY_TEMPERATURE, BINARY_PRESSURE)
+    vapor = single_phase_density(*state, BINARY_FRACTIONS, phase="vapor")  # [kg/m³], [mol/m³]
+    liquid = single_phase_density(*state, BINARY_FRACTIONS, phase="liquid")  # [kg/m³], [mol/m³]
+    np.testing.assert_allclose(liquid, vapor, rtol=PARITY_RTOL, atol=0)
+    np.testing.assert_allclose(liquid, julia_densities["binary_liquid"], rtol=PARITY_RTOL, atol=0)
+    assert liquid.molar_density == pytest.approx(
+        BINARY_REFERENCE_MOLAR_DENSITY, rel=0, abs=BINARY_REFERENCE_ATOL,
+    )
 
 
 def test_peng_robinson_binary_preserves_component_order_and_basis(julia_densities):

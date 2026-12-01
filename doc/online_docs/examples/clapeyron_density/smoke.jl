@@ -28,3 +28,4 @@ binary_temperature = 300.0 # [K], near ambient
 binary_fractions = [0.2, 0.8] # [-], methane-lean orientation
 binary = PR(["methane", "ethane"])
 print_densities("binary", binary, binary_pressure, binary_temperature, binary_fractions, :vapor)
+print_densities("binary_liquid", binary, binary_pressure, binary_temperature, binary_fractions, :liquid)

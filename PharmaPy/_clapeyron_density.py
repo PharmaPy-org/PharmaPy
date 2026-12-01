@@ -76,7 +76,7 @@ def single_phase_density(
     *,
     phase: Literal["liquid", "vapor"],
 ) -> Density:
-    """Evaluate the mass and molar density of one specified fluid phase.
+    """Evaluate mass and molar density from one Clapeyron volume-root branch.
 
     Parameters
     ----------
@@ -96,13 +96,20 @@ def single_phase_density(
         machine epsilon of the input precision (at least float64 epsilon).
         Fractions are passed in the supplied order without normalization.
     phase : {"liquid", "vapor"}
-        Root requested from Clapeyron, which uses the specified phase to
-        initialize or select the volume root.
+        Volume-root branch requested from Clapeyron (``:liquid`` or
+        ``:vapor``). Selects Clapeyron's root-finding branch rather than
+        certifying phase identity, thermodynamic stability, or an equilibrium
+        split. When a model has only one real root (for example, Peng–Robinson
+        methane/ethane at 300 K and 1e5 Pa, or supercritical IAPWS-95),
+        Clapeyron returns that sole root for either ``phase`` value;
+        iterative searches such as subcritical ``IAPWS95`` may return NaN
+        (raising ``RuntimeError``) when the requested branch has no root.
 
     Returns
     -------
     Density
-        Two Python floats on the mass [kg/m³] and molar [mol/m³] bases.
+        Two Python floats on the mass [kg/m³] and molar [mol/m³] bases,
+        computed from a single Clapeyron volume solve.
 
     Raises
     ------
@@ -112,7 +119,9 @@ def single_phase_density(
     ImportError
         If the optional Python wrapper is absent.
     RuntimeError
-        If Clapeyron returns a non-finite or non-positive density.
+        If Clapeyron returns a non-finite or non-positive volume or density
+        for the requested root branch. Absence of ``RuntimeError`` does not
+        certify that the requested phase exists or is thermodynamically stable.
 
     Notes
     -----
@@ -120,10 +129,21 @@ def single_phase_density(
     interface: ``molar_density`` is returned in Clapeyron's native ``mol/m³``
     rather than PharmaPy's ``kmol/m³`` (``getDensity(basis="mole")``), only
     scalar states (excluding 0-d NumPy arrays) are accepted, and callers should
-    not depend on this signature as a stable public API. Use the model within
-    its physical domain and supply a homogeneous phase composition. A
-    successful volume calculation alone cannot establish phase stability or the
-    composition of a phase in a multiphase system. Missing nested backend
+    not depend on this signature as a stable public API. The wrapper solves
+    ``volume`` once for the requested root branch and derives both densities
+    on Clapeyron's total-amount basis (``sum(z) / V`` and
+    ``Clapeyron.molecular_weight(model, z) / V``) so both values share the
+    same root by construction.
+
+    Use the model within its physical domain and supply a homogeneous phase
+    composition. Because ``phase`` only guides Clapeyron's volume-root
+    branch, single-root cubic or supercritical states (such as ``PR``
+    methane/ethane at 300 K and 1e5 Pa, or ``IAPWS95`` at 1000 K) return the
+    sole root for both ``phase="liquid"`` and ``phase="vapor"``, whereas
+    ``IAPWS95`` at 300 K, 99.24 kPa raises ``RuntimeError`` for
+    ``phase="vapor"`` when no vapor root exists. A successful volume
+    calculation alone cannot establish phase identity, phase stability, or
+    the composition of a phase in a multiphase system. Missing nested backend
     dependencies (such as ``juliacall`` when ``pyclapeyron`` is installed),
     Julia initialization errors, and backend errors propagate to the caller.
     """
@@ -182,8 +202,18 @@ def single_phase_density(
         equation = pyclapeyron.PR([str(component) for component in component_order])
     root = pyclapeyron.jl.Symbol(str(phase))
     state = (equation, pressure_pascal, temperature_kelvin, fractions_float64)
-    mass_density = float(pyclapeyron.mass_density(*state, phase=root))  # [kg/m³]
-    molar_density = float(pyclapeyron.molar_density(*state, phase=root))  # [mol/m³]
+    # Solve the volume root once and compute both densities on Clapeyron's
+    # total-amount basis (sum(z) mol) so float32-rounded mole fractions retain
+    # exact parity with Clapeyron.mass_density and Clapeyron.molar_density.
+    total_volume = float(pyclapeyron.volume(*state, phase=root))  # [m³] for sum(z) mol
+    if not isfinite(total_volume) or total_volume <= 0:
+        raise RuntimeError(f"{model} returned an invalid density for the {phase} root.")
+    total_moles = float(fsum(fractions_float64))  # [mol]
+    mixture_mass = float(
+        pyclapeyron.jl.Clapeyron.molecular_weight(equation, fractions_float64)
+    )  # [kg] for sum(z) mol
+    mass_density = mixture_mass / total_volume  # [kg/m³]
+    molar_density = total_moles / total_volume  # [mol/m³]
     if not all(isfinite(value) and value > 0 for value in (mass_density, molar_density)):
         raise RuntimeError(f"{model} returned an invalid density for the {phase} root.")
     return Density(mass_density, molar_density)
