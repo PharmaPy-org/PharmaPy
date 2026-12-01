@@ -1,4 +1,13 @@
-"""Provisional single-phase density queries for two Clapeyron models."""
+"""Exploratory single-phase density prototype for two Clapeyron models (#353).
+
+This private module is an exploratory interface for evaluating Clapeyron.jl
+from Python rather than the finalized #353 public property contract. It uses
+Clapeyron's native SI units (``kg/m³`` and ``mol/m³``) and evaluates one
+Python/NumPy scalar state at a time (rejecting 0-d arrays). Convergence with
+PharmaPy's ``kmol/m³`` molar-density convention, composition-profile array
+shapes, and shared scalar validation (such as ``BulkLiquidDensity`` in #571)
+remains tracked under issue #353, so this signature may change.
+"""
 
 from __future__ import annotations
 
@@ -107,10 +116,16 @@ def single_phase_density(
 
     Notes
     -----
-    Use the model within its physical domain and supply a homogeneous phase
-    composition. A successful volume calculation alone cannot establish
-    phase stability or the composition of a phase in a multiphase system.
-    Julia initialization and backend errors propagate to the caller.
+    This private helper is exploratory and not yet the unified #353 property
+    interface: ``molar_density`` is returned in Clapeyron's native ``mol/m³``
+    rather than PharmaPy's ``kmol/m³`` (``getDensity(basis="mole")``), only
+    scalar states (excluding 0-d NumPy arrays) are accepted, and callers should
+    not depend on this signature as a stable public API. Use the model within
+    its physical domain and supply a homogeneous phase composition. A
+    successful volume calculation alone cannot establish phase stability or the
+    composition of a phase in a multiphase system. Missing nested backend
+    dependencies (such as ``juliacall`` when ``pyclapeyron`` is installed),
+    Julia initialization errors, and backend errors propagate to the caller.
     """
     if not isinstance(model, str) or model not in ("IAPWS95", "PR"):
         raise ValueError("model must be 'IAPWS95' or 'PR'.")
@@ -155,8 +170,10 @@ def single_phase_density(
         if error.name != "pyclapeyron":
             raise
         raise ImportError(
-            "Clapeyron density requires pyclapeyron and a configured Julia "
-            "runtime. See doc/online_docs/examples/clapeyron_density/README.md."
+            "Clapeyron density requires optional pyclapeyron, JuliaCall, and "
+            "a configured Julia runtime (see DEPENDENCIES.md and "
+            "https://github.com/PharmaPy-org/PharmaPy/blob/master/"
+            "doc/online_docs/examples/clapeyron_density/README.md)."
         ) from error
 
     if model == "IAPWS95":

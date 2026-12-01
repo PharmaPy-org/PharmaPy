@@ -1,8 +1,14 @@
-"""Backend-free validation of the provisional Clapeyron density query."""
+"""Backend-free validation of the exploratory Clapeyron density query.
+
+Covers scalar and composition validation, lazy import behavior, and isolated
+subprocess verification of the missing-wrapper ``ImportError`` guidance.
+"""
 
 from importlib.util import find_spec
+import re
 import subprocess
 import sys
+import textwrap
 
 import numpy as np
 import pytest
@@ -15,6 +21,10 @@ pytestmark = pytest.mark.unit
 # IAPWS R6-95(2018), Table 7, first liquid water condition. Convert MPa to Pa.
 WATER_TEMPERATURE = 300.0  # [K]
 WATER_PRESSURE = 99_241.8352  # [Pa]
+SETUP_GUIDE_URL = (
+    "https://github.com/PharmaPy-org/PharmaPy/blob/master/"
+    "doc/online_docs/examples/clapeyron_density/README.md"
+)
 
 
 @pytest.mark.parametrize(
@@ -58,7 +68,9 @@ def test_density_rejects_masked_composition():
 
 
 @pytest.mark.parametrize("quantity", ["temperature", "pressure"])
-@pytest.mark.parametrize("invalid", [0.0, -1.0, np.nan, np.inf, [300.0], True])
+@pytest.mark.parametrize(
+    "invalid", [0.0, -1.0, np.nan, np.inf, [300.0], np.array(300.0), True],
+)
 def test_state_requires_finite_positive_scalars(quantity, invalid):
     """Reject nonphysical, profile-shaped and boolean states at the boundary."""
     state = {"temperature": WATER_TEMPERATURE, "pressure": WATER_PRESSURE}  # [K], [Pa]
@@ -119,8 +131,74 @@ def test_density_module_import_is_lazy():
 
 @pytest.mark.skipif(find_spec("pyclapeyron") is not None, reason="requires a backend-free environment")
 def test_missing_wrapper_reports_how_to_configure_backend():
-    with pytest.raises(ImportError, match="requires pyclapeyron and a configured Julia"):
+    """Verify the ImportError points installed users to DEPENDENCIES.md and GitHub."""
+    expected = (
+        r"requires optional pyclapeyron, JuliaCall, and a configured Julia "
+        r"runtime \(see DEPENDENCIES\.md and " + re.escape(SETUP_GUIDE_URL) + r"\)\."
+    )
+    with pytest.raises(ImportError, match=expected):
         single_phase_density(
             "IAPWS95", ("water",), WATER_TEMPERATURE, WATER_PRESSURE, [1.0],
             phase="liquid",
         )
+
+
+def test_missing_wrapper_fallback_in_isolated_subprocess():
+    """Exercise the missing-pyclapeyron error even if pyclapeyron is installed."""
+    script = textwrap.dedent(
+        """
+        import sys
+        from PharmaPy._clapeyron_density import single_phase_density
+
+        class _BlockPyClapeyron:
+            '''Block pyclapeyron imports inside this isolated subprocess.'''
+
+            @staticmethod
+            def find_spec(fullname, path=None, target=None):
+                '''Raise ModuleNotFoundError when importing pyclapeyron.
+
+                Parameters
+                ----------
+                fullname : str
+                    Fully qualified module name requested by import machinery.
+                path : sequence of str or None, optional
+                    Parent package search path, unused by this hook.
+                target : module or None, optional
+                    Existing module object during reload, unused by this hook.
+
+                Returns
+                -------
+                None
+                    Delegates all other module lookups to subsequent finders.
+
+                Raises
+                ------
+                ModuleNotFoundError
+                    Always raised when ``fullname == "pyclapeyron"``.
+                '''
+                if fullname == "pyclapeyron":
+                    raise ModuleNotFoundError("pyclapeyron blocked", name=fullname)
+                return None
+
+        sys.meta_path.insert(0, _BlockPyClapeyron())
+        expected_url = sys.argv[1]
+        temperature, pressure = map(float, sys.argv[2:4])  # [K], [Pa]
+        try:
+            single_phase_density(
+                "IAPWS95", ("water",), temperature, pressure, [1.0], phase="liquid",
+            )
+        except ImportError as error:
+            message = str(error)
+            assert "DEPENDENCIES.md" in message
+            assert expected_url in message
+        else:
+            raise AssertionError("single_phase_density succeeded without pyclapeyron")
+        """
+    )
+    subprocess.run(
+        [
+            sys.executable, "-c", script, SETUP_GUIDE_URL,
+            str(WATER_TEMPERATURE), str(WATER_PRESSURE),
+        ],
+        check=True,
+    )
