@@ -1,0 +1,83 @@
+{
+  "description": "Seeded cooling crystallization of ortho-aminobenzoic acid (OABA) from 10 % w/w isopropanol in water, four runs, 2 x 2 in seed load and final cooling rate (Nagy group, Purdue, October 2026).",
+  "charge": {
+    "solute": "ortho_aminobenzoic_acid",
+    "solvent": "isopropanol_water_10_percent_w_w",
+    "solvent_mass_g": 350.0,
+    "solvent_composition_g": {"water": 315.0, "isopropanol": 35.0},
+    "solute_mass_g": 4.3503,
+    "theoretical_yield_g": 2.8431,
+    "basis": "Targets from the lab's planning sheet for this campaign, not weighed masses, and the lab has not confirmed that the runs followed the sheet. The load is the amount of form I that saturates 350 g of the solvent at 40 C by the sheet's correlation, 7.70e-10 exp(0.053 T) g per g of solvent with T in kelvin. The yield is that load minus 1.5072 g, the same correlation at 20 C. The sheet takes the correlation from an article it names by title, 'A study on the effect of the polymeric additive HPMC on morphology and polymorphism of ortho-aminobenzoic acid crystals'; it was not checked against that article here. In the other campaigns the lab reuses the batch from one run to the next and adjusts it in between; whether it did so here is not recorded."
+  },
+  "seeding": {
+    "temperature_C": 37.0,
+    "basis": "Seed masses are 1 % and 5 % of the theoretical yield, as the planning sheet computes them. The seed was added during the hold at 37 C. Its size distribution and its crystal form were not reported."
+  },
+  "temperature_program": "20 C for 30 min, heat to 45 C in 50 min, hold 30 min, cool to 37 C in 16 min, hold 30 min, cool to 20 C at the final ramp rate, hold.",
+  "temperature_log": {
+    "file": "expttsd1.csv",
+    "layout": "huber_log.layout.json",
+    "block_samples": 15,
+    "basis": "The log has one row every 2 s. Reduced temperatures are means of 15 consecutive rows (30 s). The fastest ramp is 0.5 C/min, so a block spans at most 0.25 C, and the mean of a linear ramp equals its value at the mean time."
+  },
+  "fbrm": {
+    "sample_interval_s": 10.0,
+    "band_edges_um": [1.0, 10.0, 100.0, 1000.0],
+    "basis": "Measurement interval set in iC FBRM. The count bands are the ones the vendor software reports, split at exactly 10 and 100 um."
+  },
+  "ir_band": {
+    "peak_cm-1": 1236.0,
+    "baseline_cm-1": [1264.0, 1192.0],
+    "solvent_position_cm-1": 1640.0,
+    "solvent_basis": "The absorbance at the water bending band is written beside the band height as a contact check. It reads 0.70 to 0.79 during the temperature programs of the four runs. The solute adds to it: with solvent alone it reads 0.69 (the spectra of high_seed_slow_cool taken before the solid was charged), so it is not a solvent reference.",
+    "basis": "The peak at 1236 cm-1 of the dissolved-minus-solvent spectrum of high_seed_slow_cool, with the minima on each side as baseline anchors; the solvent leaves this band free. PharmaPy.PATSignals.band_candidates ranks it first on that run, and ir_signals.ipynb shows the choice and its checks: noise of 0.7 % of the slurry-to-dissolved step, and a change of 3.6 % of that step over 7.7 K with everything dissolved. The vibration was not assigned. Solvent alone reads -0.004 with this definition (the first five spectra of high_seed_slow_cool), so a calibration must carry an intercept."
+  },
+  "seeding_basis": "seeding_time_s of a run is the time on the run clock of the first FBRM sample from which the counts above 10 um (the two upper bands together) stay above twice their clear-solution level for five consecutive samples. That level is their median while the solution cools from 45 to 37 C (7000 to 7600 s on the run clock): 8 to 11 counts. The factor of two and the five samples are choices that give the visible start of the rise in all four runs. The seed is 0.03 to 0.14 g in 350 g of solvent. It raises those counts to about 80 and 120 in the high-seed runs and to about 37 in the low-seed runs, so the low-seed times rest on a step of some 25 counts. The counts below 10 um do not show the addition. No process note records it.",
+  "clock_basis": "The temperature log has relative time only. temperature_log_start_local of each run is the modification time of the log file minus its last time value, in local time; treat it as good to about one minute. FBRM stamps are local time of the acquisition computer; IR stamps are UTC.",
+  "runs": [
+    {
+      "id": "high_seed_slow_cool",
+      "seeding_time_s": 8422.0,
+      "folder": "2021029 OABA Slow Cool High Seed",
+      "seed_percent_of_yield": 5.0,
+      "seed_mass_g": 0.1422,
+      "final_ramp_rate_C_per_min": 0.1,
+      "temperature_log_start_local": "2026-10-28T23:41:15",
+      "fbrm_local_time_utc_offset_h": -4.0,
+      "notes": "First run of the campaign. The IR was started before the solid was charged: the band is absent in its first five spectra, which are taken as solvent only (inferred from the spectra; no process note records it). The IR and FBRM records end about two hours before the thermostat log does."
+    },
+    {
+      "id": "low_seed_slow_cool",
+      "seeding_time_s": 9089.0,
+      "folder": "2021030 OABA Slow Cool Low Seed",
+      "seed_percent_of_yield": 1.0,
+      "seed_mass_g": 0.0284,
+      "final_ramp_rate_C_per_min": 0.1,
+      "temperature_log_start_local": "2026-10-29T16:37:11",
+      "fbrm_local_time_utc_offset_h": -4.0,
+      "notes": "The FBRM record continues for 45 minutes after the thermostat log ends; the IR record ends 2.4 hours before it."
+    },
+    {
+      "id": "low_seed_fast_cool",
+      "seeding_time_s": 8186.0,
+      "folder": "2021030 OABA Fast Cool Low Seed",
+      "seed_percent_of_yield": 1.0,
+      "seed_mass_g": 0.0284,
+      "final_ramp_rate_C_per_min": 0.5,
+      "temperature_log_start_local": "2026-10-30T11:09:19",
+      "fbrm_local_time_utc_offset_h": -4.0,
+      "notes": "The seed went in as the liquid arrived at 37 C (37.2 C at the seeding time). The IR and FBRM records continue for 47 minutes after the thermostat log ends; those rows are in the reduced tables and have no logged temperature."
+    },
+    {
+      "id": "high_seed_fast_cool",
+      "seeding_time_s": 8404.0,
+      "folder": "2021029 OABA Fast Cool High Seed",
+      "seed_percent_of_yield": 5.0,
+      "seed_mass_g": 0.1422,
+      "final_ramp_rate_C_per_min": 0.5,
+      "temperature_log_start_local": "2026-10-30T16:29:22",
+      "fbrm_local_time_utc_offset_h": -4.0,
+      "notes": "Last run of the campaign; the folder carries the date of the day before. During the heating the band height stays near 0.008 although the FBRM counts above 10 um are already at their clear-solution level, and then rises to 0.016 between 4983 and 5234 s. The step is not explained."
+    }
+  ]
+}

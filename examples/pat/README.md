@@ -77,7 +77,8 @@ figures of the paper and are in the folder with the scripts that read them; see
 `hexamine/README.md`.
 
 A new dataset needs a layout description per text-file kind and a dataset
-description; `caffeine/` and `azithromycin/` are the examples. Someone, or an assistant, writes the
+description; `caffeine/`, `azithromycin/` and `oaba/` are the examples, each with
+its reduced tables. Someone, or an assistant, writes the
 layout once by looking at the file; from then on reading is deterministic.
 
 ## Native-file readers
