@@ -1,7 +1,7 @@
 """Native records preserve source identity, unfitted state and relocated replay.
 
 Original E. coli observations test archival fidelity; short runs and a generic
-analytical process test numerical replay, not external scientific acceptance.
+analytical process test numerical replay.
 """
 from copy import deepcopy
 import json
@@ -151,7 +151,8 @@ def test_generic_prediction_and_native_fields_replay_from_native_record(tmp_path
         'event_side': 'pre', 'time_key': 't', 'value_key': 'y'}}}
     data = {'nutrient': {'t': [.05, 1.234, 2.71], 'y': [1., .9, .8]}}  # [h], [mmol/L]
     metadata = {'rates.uptake.nutrient': {'unit': 'mol/(kgDW h)', 'basis': 'dry biomass', 'bounds': None, 'bounds_status': 'forward seed; no fit performed'},
-        }
+        'corrections.theta': {'unit': '-', 'basis': 'log multiplier', 'bounds': None, 'bounds_status': 'forward seed; no fit performed'},
+        'corrections.reference_concentration': {'unit': 'mmol/L', 'basis': 'liquid', 'bounds': None, 'bounds_status': 'forward seed; no fit performed'}}
     observations = read_observations(declaration, data)
     assembly = build_bioreactor(case, thermo_path=folder/'thermo.json')
     histories = assembly.solve(report_times=sampling_times(observations))
