@@ -486,6 +486,69 @@ is missing) and :code:`identifiable` and :code:`covariance_diagnostic` in
     print(report.summary())
     table = report.to_frame()
 
+Profiling one parameter
+-----------------------
+
+The report above linearizes the model at the accepted parameters. For a
+parameter the data limit on one side only, for example a rate that stops
+mattering once it is small, a standard error says little.
+:code:`ParameterEstimation.profile_parameter(parameter, values)` fixes one
+optimized parameter at each of :code:`values`, fits the other optimized
+parameters again with the method and options of the fit, and returns an
+immutable :code:`StatsModule.ParameterProfile`: the objective
+:code:`1/2 * r @ r` of each refit, the refitted parameters and whether each
+refit converged. The estimator keeps its fit. The same scan shows whether a
+conclusion depends on a parameter that was held at an assumed value.
+
+.. code-block:: python
+
+    profile = estimator.profile_parameter('k_nucleation', [2.0, 3.0, 4.0, 5.0])
+    print(profile.to_frame())
+    lower, upper = profile.interval(alpha=0.95, include_mse=False)
+
+:code:`interval` returns the values the data do not rule out. With
+:code:`include_mse=False` the declared uncertainties are absolute, and a
+value is kept while twice the rise of the objective is below the chi-square
+quantile with one degree of freedom (a rise of 1.92 at 95 %); with the
+default :code:`include_mse=True` the error scale comes from the residuals,
+as in :code:`get_covariance`. A limit of :code:`-inf` or :code:`inf` means
+that no fixed value on that side is ruled out, so the data set no limit
+within the scanned range. The limits assume independent Gaussian errors and
+are as fine as the spacing of the values, except for a model linear in its
+parameters, where they are exact. Fits made with IPOPT or a custom
+optimizer, spectral fits, and fits that combine fixed parameters with
+sensitivities from the model or :code:`jac_fun` are refused.
+
+Bands on predictions
+--------------------
+
+:code:`StatsModule.prediction_band(predict, parameter_sets, alpha=0.95)`
+carries a set of parameter vectors through any prediction of the model, a
+curve at times of interest, a product size or a yield, fitted or not, and
+returns the range that holds the central fraction :code:`alpha` of the
+results at each point (:code:`lower`, :code:`median`, :code:`upper` and all
+:code:`predictions`). What the band means follows from the vectors:
+
+* Draws from the linearized covariance,
+  :code:`StatisticsClass.draw_parameters(num_samples, covar_params=None)`,
+  or the refits of :code:`StatisticsClass.bootstrap_params` give a
+  confidence band of the model prediction. It holds point by point, and it
+  includes neither the measurement error of a new observation nor any error
+  of the model itself.
+* Vectors that are not a random sample, such as the rows of a
+  :code:`ParameterProfile` inside its limits, give an envelope with
+  :code:`alpha=1`.
+
+.. code-block:: python
+
+    statistics = StatisticsClass(estimator)
+    draws = statistics.draw_parameters(200)
+    band = prediction_band(lambda theta: product_size(theta), draws)
+
+    inside = profile.rise <= 1.92
+    envelope = prediction_band(lambda theta: product_size(theta),
+                               profile.parameters[inside], alpha=1)
+
 Verifying derivatives
 ---------------------
 
