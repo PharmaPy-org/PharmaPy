@@ -1,7 +1,8 @@
-# Bioreactor input and kinetic contracts
+# Direct native batch assembly
 
-The combined schema-3 declaration keeps model choices, physical inputs and
-numerical settings separate. `normalize_forward_inputs` validates it without
-mutating its input; rule-graph providers evaluate named rates with explicit
-output units. The synthetic batch declaration illustrates these inputs;
-native assembly follows in a later increment.
+`build_bioreactor(document, thermo_path=...)` constructs a native batch
+reactor from the canonical schema-3 declaration. This increment requires
+an empty recipe; unsupported flow modes and scheduled operations fail
+explicitly. `assembly.solve()` returns native histories. The synthetic
+`examples/bioreactors/direct_kinetics/batch.json` has independently verified
+one-per-hour first-order decay and a conserved one-kilogram charge.
