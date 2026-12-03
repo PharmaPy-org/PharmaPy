@@ -8,6 +8,10 @@ from PharmaPy.Commons import TerminateSimulation
 from PharmaPy.DataClasses import *
 
 
+
+
+
+
 def attach_assimulo_events(problem, unit, implicit=False):
     """
     Give an Assimulo problem the vessel's switching surfaces.
@@ -263,6 +267,8 @@ class _AssimuloOptions:
 
         if self._solver is not None and 'maxh' not in self._caller_options:
             self._solver.maxh = self.max_step_request  # [s]
+
+
 
 
 class AssimuloBackend(_AssimuloOptions, IntegratorBackend):
@@ -1288,6 +1294,178 @@ class DiffeqpyBackend(IntegratorBackend):
         return out
 
 
+def _compile_ode_backend(backend, unit, eval_sens, jac_v_prod, name):
+    """Initialize a sequential ODE backend without changing validation or reset order.
+
+    Parameters
+    ----------
+    backend : IntegratorBackend
+        ``FixedStepBackend`` being compiled.
+    unit : MultiPhaseVessel
+        Unit to integrate.
+    eval_sens, jac_v_prod : bool
+        Must be False; neither backend provides sensitivities.
+    name : str
+        Backend name for error messages.
+
+    Returns
+    -------
+    ndarray
+        Packed initial solver states [native state units].
+
+    Raises
+    ------
+    NotImplementedError
+        Sensitivities or Jacobian-vector products are requested.
+    """
+    if eval_sens or jac_v_prod:
+        raise NotImplementedError(f"{name} does not expose sensitivities")
+    backend.check_algebraic_support(unit)
+    unit.reset()
+    states = unit.create_solver_init_states()
+    unit.save_initial_solver_state(states, unit.elapsed_time)
+    backend._unit = unit
+    backend._compiled = True
+    return states
+
+
+
+
+
+
+
+
+class FixedStepBackend(IntegratorBackend):
+    """Deterministic sequential propagation on a user-supplied native time grid.
+
+    Each step calls every mechanism's ``prepare_step(dt)``, evaluates the
+    unit with ``limiter_dt = dt``, applies an explicit Euler update, accepts
+    the completed state and updates the phases. Mechanisms such as
+    ``RateReconciledCulture`` use ``prepare_step`` to propagate populations
+    exactly over the step, so this is the numerical method those mechanisms
+    declare, not a generic explicit integrator.
+    """
+
+    def __init__(self):
+        """Create an uncompiled backend."""
+        super().__init__()
+        self._unit = None
+
+    def compile_integrator(self, unit, eval_sens=False, jac_v_prod=False,
+                           options=None, verbose=True, any_event=True):
+        """Reset the unit and record its initial solver state.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel
+            Unit to propagate.
+        eval_sens, jac_v_prod : bool, optional
+            Not supported; must be False.
+        options, verbose, any_event : object, optional
+            Accepted for interface compatibility; unused.
+
+        Returns
+        -------
+        ndarray
+            Packed initial states.
+        """
+        return _compile_ode_backend(self, unit, eval_sens, jac_v_prod, "FixedStepBackend")
+
+    def solve(self, unit, runtime=None, time_grid=None, eval_sens=False,
+              jac_v_prod=False, verbose=True, options=None, any_event=True):
+        """Propagate the unit and store native results.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel
+            Unit to propagate.
+        runtime : float, optional
+            Unused; a time grid is required.
+        time_grid : array_like
+            Strictly increasing absolute times [s].
+        eval_sens, jac_v_prod : bool, optional
+            Not supported.
+        verbose, options, any_event : object, optional
+            Unused.
+
+        Returns
+        -------
+        tuple of ndarray
+            ``(time, states)``.
+        """
+        if not self._compiled or self._unit is not unit:
+            self.compile_integrator(unit, eval_sens, jac_v_prod, options,
+                                    verbose, any_event)
+        time, states = self.fast_solve(unit, runtime, time_grid, verbose)
+        unit.retrieve_results(time, states)
+        return time, states
+
+    def fast_solve(self, unit, runtime=None, time_grid=None, verbose=True):
+        """Propagate on the supplied grid.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel
+            Compiled unit.
+        runtime : float, optional
+            Unused.
+        time_grid : array_like
+            Strictly increasing absolute times [s].
+        verbose : bool, optional
+            Unused.
+
+        Returns
+        -------
+        tuple of ndarray
+            ``(times, states)`` on the grid.
+
+        Raises
+        ------
+        ValueError
+            The grid is missing, has fewer than two points or is not increasing.
+        RuntimeError
+            A constrained state falls below the legacy -1e-12 cutoff
+            [corresponding state units].
+
+        Notes
+        -----
+        Values in [-1e-12, 0) are set to zero [corresponding state units].
+        This retained absolute cutoff is not a proven roundoff bound.
+        """
+        if time_grid is None:
+            raise ValueError("FixedStepBackend requires an explicit time_grid")
+        times = np.asarray(time_grid, dtype=float)
+        if times.ndim != 1 or len(times) < 2 or np.any(np.diff(times) <= 0):
+            raise ValueError("time_grid must be a strictly increasing vector")
+        states = np.empty((len(times), unit.solver_state_collection.dim))
+        states[0] = unit.create_solver_init_states()
+        constrained = []
+        for key, state_slice in unit.solver_state_collection.slices.items():
+            if unit.solver_state_collection.states[key].limit_negative_inventory:
+                constrained.extend(range(state_slice.start, state_slice.stop))
+        for index, step in enumerate(np.diff(times)):
+            for process in unit.intraphase_processes:
+                prepare = getattr(process.mechanism, "prepare_step", None)
+                if prepare is not None:
+                    prepare(step)
+            rates = unit.unit_model(times[index], states[index], limiter_dt=step)
+            states[index + 1] = states[index] + step * rates
+            if constrained and np.any(states[index + 1, constrained] < -1e-12):
+                raise RuntimeError(
+                    "fixed-step propagation violated a nonnegative inventory constraint"
+                )
+            states[index + 1, constrained] = np.maximum(
+                states[index + 1, constrained], 0.0
+            )
+            # Fixed-step propagation accepts this state before the next closure.
+            completed = unit.complete_state(
+                unit.solver_state_collection.unpack(states[index + 1]),
+                times[index + 1],
+            )
+            unit.update_phases_from_state(completed)
+        return times, states
+
+
 class _ScipyStateEvent:
     """
     One of the vessel's switching surfaces, in the shape solve_ivp wants.
@@ -1326,6 +1504,8 @@ class _ScipyStateEvent:
             return value * value - self.band * self.band
 
         return value
+
+
 
 
 class ScipyBackend(IntegratorBackend):
