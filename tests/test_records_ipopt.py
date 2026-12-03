@@ -1,7 +1,7 @@
 """Capturing and rerunning an IPOPT fit in a calibration record (#351).
 
 Scope: ``CalibrationRecord.from_estimation`` for ``method='IPOPT'``, which
-requires explicit ``bounds`` because ``optimize_fn`` does not store them,
+retains its explicit ``bounds`` declaration contract,
 records the effective options that cyipopt leaves in the copy of the
 options that ``optimize_fn`` passes to it and stores (bytes entries
 decoded, ``print_level`` injected by ``optimize_fn`` omitted; issue #476)
