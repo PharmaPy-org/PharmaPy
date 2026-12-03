@@ -1,6 +1,13 @@
+"""Native bioreactor construction, inventory feasibility and network audits.
+
+Real vessel/phase collaborators exercise pathway kinetics and an analytical
+dimensionless algebraic constraint; no substitute solver is used.
+"""
+
 from functools import partial
 
 from .input_helpers import canonical_input, read_input_json
+
 import copy
 import json
 from pathlib import Path
@@ -23,16 +30,19 @@ from PharmaPy.Metabolic import MetabolicNetworkDefinition, ReactionDefinition
 
 # Real fixture construction and independent qualification helpers.
 class _AlgebraicTestMechanism(Mechanism):
+    """Add the constant algebraic constraint z=2 without material production."""
+
     def __init__(self):
         """Initialize the real analytical fixture and its declared native state contract.
 
         """
         super().__init__()
-        self.constraint = 2.0
+        self.constraint = 2.0  # [-]; synthetic algebraic state z=2, independent of liquid masses.
         self.solver_states = (
             StateVariable("constraint", 1, "-", state_type="alg"),
         )
-        self._update_exposed_attributes(); self._timers = {}
+        self._update_exposed_attributes()
+        self._timers = {}
 
     def get_overrides(self, name=None):
         """Preserve the native no-property-override contract.
@@ -70,7 +80,7 @@ class _AlgebraicTestMechanism(Mechanism):
                                np.zeros(phase.num_species)}, {}, 0.0)
 
     def get_solver_state_residuals(self, completed_state, **kwargs):
-        """Evaluate the analytical algebraic mass constraint.
+        """Evaluate the analytical dimensionless algebraic constraint.
 
         Parameters
         ----------
@@ -82,10 +92,12 @@ class _AlgebraicTestMechanism(Mechanism):
         Returns
         -------
         dict
-            Named algebraic residuals [kg], in the native constraint order.
+            Named algebraic residuals [-], in the native constraint order.
         """
         key = self.solver_state_keys[0]
-        return {key: completed_state[key] - 2.0}
+        return {key: completed_state[key] - 2.0}  # [-]; residual z-2 for the declared fixture.
+
+
 def _conservation_network(stoichiometry, exchanges=()):
     """Construct the real two-species conservation-audit network.
 
@@ -193,14 +205,35 @@ def test_pathway_mechanism_is_dimension_independent():
     assert mechanism.model.pathway_ids == ("growth",)
 
 
+def test_flagship_inputs_construct_native_reactor_specializations():
+    root = Path(__file__).parents[2] / "examples/bioreactors"
+    expected = {
+        "batch_ecoli_dfba": BatchReactor,
+        "synthetic_culture": SemiBatchReactor,
+    }
+    for folder_name, reactor_type in expected.items():
+        folder = (Path(__file__).parent / 'fixtures' if folder_name == 'synthetic_culture' else root) / folder_name
+        case = read_input_json(folder / "inputs/case.json")
+        definition = read_input_json(folder / "inputs/mechanism.json")
+        assembly = build_bioreactor(canonical_input(case, definition), thermo_path=folder / "inputs/thermo.json")
+        assert type(assembly.unit) is reactor_type
+        assert assembly.unit.Phases.Liquids[0] is assembly.phase
+        assert assembly.unit.intraphase_processes[0].mechanism is assembly.mechanism
 
 
+def test_inactive_biology_metadata_is_rejected():
+    """Reject descriptive metadata where active operation declarations are required."""
+    folder = Path(__file__).parents[2] / "examples/bioreactors/batch_ecoli_dfba"
+    document = json.loads((folder / "inputs/mechanism.json").read_text())
+    document["operation"]["system"] = {"organism": "descriptive metadata only"}
+    with np.testing.assert_raises_regex(ValueError, "unsupported.*system"):
+        build_bioreactor(document, thermo_path=folder / "inputs/thermo.json")
 
 
 def test_pathway_mechanism_runs_inside_native_multiphase_vessel():
     thermo = (
         Path(__file__).parents[2]
-        / "tests/fixtures/native_four_species.json"
+        / "examples/bioreactors/batch_ecoli_dfba/inputs/thermo.json"
     )
     molecular_weights = np.array([180.156, 60.052, 31.998])
     species_moles = np.array([0.0108, 0.0004, 0.00021])
@@ -228,7 +261,7 @@ def test_pathway_mechanism_runs_inside_native_multiphase_vessel():
 
 
 def test_adaptive_backend_enforces_depletion_as_a_hard_boundary():
-    thermo = Path(__file__).parents[2] / "tests/fixtures/native_four_species.json"
+    thermo = Path(__file__).parents[2] / "examples/bioreactors/batch_ecoli_dfba/inputs/thermo.json"
     payload = _definition()
     payload["pathway_ids"] = ["growth"]
     payload["exchange_matrix"] = [[-1.0], [0.0], [0.0]]
@@ -263,9 +296,10 @@ def test_adaptive_backend_enforces_depletion_as_a_hard_boundary():
 
 
 def test_native_vessel_assembles_differential_algebraic_residual():
-    thermo = Path(__file__).parents[2] / "tests/fixtures/native_four_species.json"
+    thermo = Path(__file__).parents[2] / "examples/bioreactors/batch_ecoli_dfba/inputs/thermo.json"
     phase = LiquidPhase(thermo, mass=1.0, mass_frac=np.full(4, 0.25), verbose=False)
-    mechanism = _AlgebraicTestMechanism(); phase.mechanisms = mechanism
+    mechanism = _AlgebraicTestMechanism()
+    phase.mechanisms = mechanism
     unit = MultiPhaseVessel(isothermal=True)
     unit.Phases = phase
     ref = PhaseRef("liquid", 0)
