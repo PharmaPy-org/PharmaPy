@@ -1,0 +1,371 @@
+"""Declared bioreactor units and conversions into native PharmaPy source bases.
+
+This module converts quantities, not scientific interpretations. Network columns
+and kinetic targets must already use compatible reaction bases. Molecular weights
+and densities remain supplied by native phases; no chemical data are inferred.
+"""
+
+import json
+import re
+from collections.abc import Mapping
+from pathlib import Path
+
+import numpy as np
+
+
+# Centralize declared mass, molar, population, time, and rate-basis conversions.
+class BioreactorUnitConverter:
+    """Compile biological rate mappings and convert supported physical quantities.
+
+    Class tables give the factor from each unit to the family reference:
+    ``TIME`` to [s], ``VOLUME`` to [L], ``MASS`` to [g], ``MOLAR`` to [mol] and
+    ``CELLS`` to [cell]. Every factor is an exact SI prefix or calendar
+    definition.
+
+    Additional mechanism-specific rate mappings are introduced with their mechanisms.
+    """
+
+    TIME = {"s": 1., "min": 60., "h": 3600., "day": 86400.}  # [s per declared time unit]
+    VOLUME = {"m3": 1000., "L": 1., "mL": 1e-3, "uL": 1e-6}  # [L per declared volume unit]
+    MASS = {"kg": 1000., "g": 1., "mg": 1e-3, "ug": 1e-6, "ng": 1e-9, "pg": 1e-12}  # [g per declared mass unit]
+    MOLAR = {"mol": 1., "mmol": 1e-3, "umol": 1e-6, "nmol": 1e-9, "pmol": 1e-12, "fmol": 1e-15}  # [mol per declared amount unit]
+    CELLS = {"cell": 1., "10^6 cell": 1e6}  # [cell per declared population unit]
+
+
+    # Read and validate declared input units.
+    @classmethod
+    def from_inputs(cls, case, mechanism=None) -> 'BioreactorUnitConverter':
+        """Read mappings or JSON paths using the same adapter as build_bioreactor.
+
+        Parameters
+        ----------
+        case : Mapping or path-like
+            Canonical combined declaration mapping or JSON path.
+        mechanism : Mapping or path-like, optional
+            Reserved to diagnose removed separate-input calls; must be None.
+
+        Returns
+        -------
+        BioreactorUnitConverter
+            Converter configured for the declared mechanism.
+
+        Raises
+        ------
+        ValueError
+            Case and mechanism disagree, or the mechanism is unsupported.
+        """
+        from .input_format import normalize_forward_inputs
+        case = dict(case) if isinstance(case, Mapping) else json.loads(Path(case).read_text())
+        if mechanism is not None:
+            mechanism = dict(mechanism) if isinstance(mechanism, Mapping) else json.loads(Path(mechanism).read_text())
+        case, mechanism = normalize_forward_inputs(case, mechanism)
+        if case['biology']['mechanism'] != mechanism['mechanism']:
+            raise ValueError("case and mechanism declarations do not agree")
+        return cls()
+
+    # Convert physical source rates and declared rate quantities.
+    @classmethod
+    def mass_rates(cls, amount_rates, molecular_weights, *, amount_unit, time_unit):
+        """Map accepted molecular sources to native kg/s, with no change to fluxes.
+
+        Parameters
+        ----------
+        amount_rates : array_like
+            Species amount rates [amount_unit/time_unit].
+        molecular_weights : array_like
+            Molecular weights aligned with ``amount_rates`` [g/mol].
+        amount_unit : str
+            Key of ``MOLAR``, such as ``'mmol'``.
+        time_unit : str
+            Key of ``TIME``, such as ``'s'``.
+
+        Returns
+        -------
+        ndarray
+            Species mass rates [kg/s].
+
+        Raises
+        ------
+        ValueError
+            Units are unsupported, or rates and weights are nonfinite or misaligned.
+        """
+        if amount_unit not in cls.MOLAR or time_unit not in cls.TIME:
+            raise ValueError('source rates require molecular amount and time units')
+        rates = np.asarray(amount_rates, dtype=float)  # [amount_unit/time_unit]
+        weights = cls._property(molecular_weights, 'molecular_weights')  # [g/mol]
+        if rates.shape != weights.shape or not np.isfinite(rates).all():
+            raise ValueError('source rates and molecular weights must be finite and aligned')
+        return rates * weights * (cls.MOLAR[amount_unit] / 1000.) / cls.TIME[time_unit]
+
+    @classmethod
+    def rate_basis(cls, declaration, *, growth=False, normalization='10^6 cell', time_unit='day'):
+        """Convert a rate denominator; default target is per-million-cell, per-day.
+
+        Parameters
+        ----------
+        declaration : Mapping
+            Basis with ``amount_unit``, ``normalization`` (``cell``, ``10^6 cell``,
+            ``gDW`` or ``kgDW``) and ``time_unit``. Optional
+            ``biomass_g_per_million_cells`` [g/10^6 cell] converts between cell and
+            mass normalizations; ``amount_per_million_cells`` [amount_unit/10^6 cell]
+            converts an amount-based growth flux to specific growth.
+        growth : bool, optional
+            Treat the declaration as growth. Default False.
+        normalization : str, optional
+            Target normalization. Default ``'10^6 cell'``.
+        time_unit : str, optional
+            Target time unit. Default ``'day'``.
+
+        Returns
+        -------
+        tuple
+            ``(factor, unit)``: multiplier from the declared to the target
+            denominator [-], and the declared unit string.
+
+        Raises
+        ------
+        ValueError
+            A field or unit is unsupported, a required property is missing, or the
+            factor is not finite and positive.
+        """
+        required = {"amount_unit", "normalization", "time_unit"}
+        optional = {"biomass_g_per_million_cells", "amount_per_million_cells"}
+        if (not isinstance(declaration, Mapping) or not required <= set(declaration)
+                or set(declaration) - required - optional):
+            raise ValueError("rate basis requires amount_unit, normalization and time_unit")
+        unit = declaration["amount_unit"]
+        if time_unit not in cls.TIME:
+            raise ValueError('unsupported target time unit')
+        times = {unit: cls.TIME[time_unit] / scale for unit, scale in cls.TIME.items()}  # [target time unit / declared time unit]
+        if declaration["time_unit"] not in times:
+            raise ValueError("rate time_unit must be s, min, h, or day")
+        factor = times[declaration["time_unit"]]  # [target time unit / declared time unit]
+        target = normalization
+        normalization = declaration["normalization"]
+        if growth and unit == "1":
+            if normalization != "none" or set(declaration) != required:
+                raise ValueError("specific growth requires normalization none and no content conversion")
+            return factor, "1/" + declaration["time_unit"]
+        if unit not in (set(cls.MOLAR) | {unit + "-C" for unit in cls.MOLAR} | set(cls.MASS)):
+            raise ValueError("unsupported rate amount_unit")
+        mass = {'gDW': 1., 'kgDW': 1000.}  # [gDW per declared biomass unit]
+        cells = cls.CELLS  # [cell per declared population unit]
+        if normalization not in mass.keys() | cells.keys() or target not in mass.keys() | cells.keys():
+            raise ValueError("rate normalization must be cell, 10^6 cell, gDW, or kgDW")
+        if normalization in mass and target in mass:
+            factor *= mass[target] / mass[normalization]
+        elif normalization in cells and target in cells:
+            factor *= cells[target] / cells[normalization]
+        else:
+            content = float(cls._property(declaration.get('biomass_g_per_million_cells'),  # [gDW/(10^6 cell)]
+                                          'biomass_g_per_million_cells'))
+            factor *= (cells[target] / 1e6 * content / mass[normalization]
+                       if normalization in mass else mass[target] * 1e6 / cells[normalization] / content)
+        if 'biomass_g_per_million_cells' in declaration:
+            cls._property(declaration['biomass_g_per_million_cells'], 'biomass_g_per_million_cells')
+        if growth:
+            if target != '10^6 cell':
+                raise ValueError('amount-based growth requires the per-million-cell target basis')
+            content = float(declaration.get("amount_per_million_cells", 0.))  # [amount_unit/(10^6 cell)]
+            if not np.isfinite(content) or content <= 0.:
+                raise ValueError("biomass growth flux requires positive amount_per_million_cells in amount_unit")
+            factor /= content
+        elif "amount_per_million_cells" in declaration:
+            raise ValueError("amount_per_million_cells is only used for growth")
+        if not np.isfinite(factor) or factor <= 0.:
+            raise ValueError("rate basis conversion must be finite and positive")
+        return factor, f"{unit}/({normalization} {declaration['time_unit']})"
+
+    @classmethod
+    def rate_quantity(cls, quantity, target_basis, **properties):
+        """Convert a positive policy scale into declared network coordinates.
+
+        Parameters
+        ----------
+        quantity : Mapping
+            ``{'value': float, 'basis': Mapping or None}``; a null basis means the
+            value is already in network coordinates.
+        target_basis : Mapping
+            Declared network flux basis for the reaction group.
+        **properties
+            Molecular properties forwarded to ``convert``, such as
+            ``molecular_weight_g_mol`` [g/mol].
+
+        Returns
+        -------
+        float
+            Positive scale in network flux coordinates.
+
+        Raises
+        ------
+        ValueError
+            The quantity is malformed or nonpositive, the target basis is missing,
+            or specific growth and amount fluxes are mixed.
+        """
+        if not isinstance(quantity, Mapping) or set(quantity) != {'value', 'basis'}:
+            raise ValueError("rate scale requires value and basis (null means source coordinates)")
+        value = float(quantity['value'])  # [declared quantity unit]
+        if not np.isfinite(value) or value <= 0.:
+            raise ValueError("rate scale must be finite and positive")
+        source = quantity['basis']
+        if source is None:
+            return value
+        if not target_basis:
+            raise ValueError("unit-bearing scales require a declared network flux basis")
+        source, target = dict(source), dict(target_basis)
+        # A flux scale measures the declared amount, not the growth it produces.
+        source.pop('amount_per_million_cells', None)
+        target.pop('amount_per_million_cells', None)
+        specific = source.get('amount_unit') == target.get('amount_unit') == '1'
+        if (source.get('amount_unit') == '1' or target.get('amount_unit') == '1') and not specific:
+            raise ValueError("specific growth and amount flux scales are not interchangeable")
+        normalization = target['normalization']
+        if 'biomass_g_per_million_cells' not in source and 'biomass_g_per_million_cells' in target:
+            source['biomass_g_per_million_cells'] = target['biomass_g_per_million_cells']
+        left, _ = cls.rate_basis(source, growth=specific, normalization=normalization,
+                                 time_unit=target['time_unit'])
+        right, _ = cls.rate_basis(target, growth=specific, normalization=normalization,
+                                  time_unit=target['time_unit'])
+        amount = 1. if specific else cls.convert(1., source['amount_unit'], target['amount_unit'], **properties)  # [target amount unit / source amount unit]
+        converted = value * left / right * amount  # [target flux-basis unit]
+        if not np.isfinite(converted) or converted <= 0.:
+            raise ValueError("converted rate scale must be finite and positive")
+        return converted
+
+    # Resolve physical flux bases before external property conversion.
+
+    @staticmethod
+    def _property(value, name):
+        """Validate one positive physical property used in a conversion.
+
+        Parameters
+        ----------
+        value : float or array_like or None
+            Property value, such as molecular weight [g/mol].
+        name : str
+            Property name for error messages.
+
+        Returns
+        -------
+        ndarray
+            Property as a float array.
+
+        Raises
+        ------
+        ValueError
+            The value is missing, nonfinite or not positive.
+        """
+        if value is None:
+            raise ValueError(f"conversion requires {name}")
+        value = np.asarray(value, dtype=float)  # [property unit specified by name]
+        if not np.isfinite(value).all() or np.any(value <= 0.):
+            raise ValueError(f"{name} must be finite and positive")
+        return value
+
+    # Expose the shared observation and quantity conversion boundary.
+    @classmethod
+    def convert(cls, value, source, target, *, molecular_weight_g_mol=None,
+                mass_per_cmol_g=None, carbon_atoms=None,
+                biomass_g_per_million_cells=None):
+        """Convert scalars/arrays in supported units, without inferring properties.
+
+        Supports time, volume, mass, molecular/carbon amount, cell count,
+        temperature, concentrations, volume flows and amount-per-volume rates.
+        Compound biological rates use ``rate_basis`` and the configured source
+        mappings instead.
+
+        Parameters
+        ----------
+        value : float or array_like
+            Quantity in ``source`` units.
+        source, target : str
+            Unit strings, such as ``'mmol/L'``, ``'kg/m3'``, ``'L/h'`` or
+            ``'mmol/(L h)'``. ``M``, ``mM``, ``uM`` and ``nM`` are aliases.
+        molecular_weight_g_mol : float or array_like, optional
+            Molecular weight [g/mol] for amount-mass conversions.
+        mass_per_cmol_g : float or array_like, optional
+            Mass per carbon mole [g/C-mol] for carbon-amount conversions.
+        carbon_atoms : float or array_like, optional
+            Carbon atoms per molecule [-].
+        biomass_g_per_million_cells : float, optional
+            Dry mass per million cells [g/10^6 cell].
+
+        Returns
+        -------
+        float or ndarray
+            Converted quantity: a float for scalar input, otherwise a new array.
+
+        Raises
+        ------
+        ValueError
+            Units are unsupported, a required property is missing, a temperature is
+            below absolute zero, or the input or result is nonfinite.
+        """
+        if not isinstance(source, str) or not isinstance(target, str):
+            raise ValueError("source and target units must be strings")
+        value = np.asarray(value, dtype=float)  # [source unit]
+        if not np.isfinite(value).all():
+            raise ValueError("converted quantities must be finite")
+        properties = dict(molecular_weight_g_mol=molecular_weight_g_mol,
+                          mass_per_cmol_g=mass_per_cmol_g, carbon_atoms=carbon_atoms,
+                          biomass_g_per_million_cells=biomass_g_per_million_cells)
+        aliases = {"M": "mol/L", "mM": "mmol/L", "uM": "umol/L", "nM": "nmol/L"}
+        source, target = aliases.get(source, source), aliases.get(target, target)
+        rate_pattern = r'([^/]+)/\(([^ ]+) ([^ ]+)\)'
+        source_rate, target_rate = re.fullmatch(rate_pattern, source), re.fullmatch(rate_pattern, target)
+        temperatures = {"K", "degC", "degF"}
+        if source_rate and target_rate:
+            amount_s, volume_s, time_s = source_rate.groups()
+            amount_t, volume_t, time_t = target_rate.groups()
+            if time_s not in cls.TIME or time_t not in cls.TIME:
+                raise ValueError('unsupported rate time units')
+            result = cls.convert(value, amount_s + '/' + volume_s,
+                                 amount_t + '/' + volume_t, **properties)
+            result *= cls.TIME[time_t] / cls.TIME[time_s]
+        elif source in temperatures and target in temperatures:
+            kelvin = value if source == "K" else (
+                value + 273.15 if source == "degC" else (value - 32.) * 5. / 9. + 273.15)
+            if np.any(kelvin < 0.):
+                raise ValueError("temperature cannot be below absolute zero")
+            result = kelvin if target == "K" else (
+                kelvin - 273.15 if target == "degC" else (kelvin - 273.15) * 9. / 5. + 32.)
+        elif "/" in source and "/" in target:
+            left, right = source.split("/"), target.split("/")
+            amounts = set(cls.MASS) | set(cls.MOLAR) | set(cls.CELLS) | {unit + '-C' for unit in cls.MOLAR}
+            if (len(left) == len(right) == 2 and left[0] in cls.VOLUME and right[0] in cls.VOLUME
+                    and left[1] in cls.TIME and right[1] in cls.TIME):
+                result = cls.convert(value, left[0], right[0]) * cls.TIME[right[1]] / cls.TIME[left[1]]  # [target unit]
+            elif (len(left) != 2 or len(right) != 2 or left[0] not in amounts or right[0] not in amounts
+                    or left[1] not in cls.VOLUME or right[1] not in cls.VOLUME):
+                raise ValueError("unsupported concentration units")
+            else:
+                result = cls.convert(value, left[0], right[0], **properties) * cls.VOLUME[right[1]] / cls.VOLUME[left[1]]  # [target unit]
+        else:
+            carbon = {unit + '-C': scale for unit, scale in cls.MOLAR.items()}
+            families = (cls.TIME, cls.VOLUME, cls.MASS, cls.MOLAR, carbon, cls.CELLS)
+            common = next((units for units in families if source in units and target in units), None)
+            if common is not None:
+                result = value * (common[source] / common[target])  # [target unit]
+            elif ((source in cls.MOLAR and target in carbon)
+                  or (source in carbon and target in cls.MOLAR)):
+                count = (cls._property(carbon_atoms, 'carbon_atoms') if carbon_atoms is not None else
+                         cls._property(molecular_weight_g_mol, 'molecular_weight_g_mol') /
+                         cls._property(mass_per_cmol_g, 'mass_per_cmol_g'))
+                result = (value * cls.MOLAR[source] * count / carbon[target] if source in cls.MOLAR else
+                          value * carbon[source] / count / cls.MOLAR[target])
+            elif source in cls.MASS or target in cls.MASS:
+                amount, to_mass = (source, True) if target in cls.MASS else (target, False)
+                if amount in cls.MOLAR:
+                    grams = cls.MOLAR[amount] * cls._property(molecular_weight_g_mol, 'molecular_weight_g_mol')  # [g per declared amount unit]
+                elif amount in carbon:
+                    grams = carbon[amount] * cls._property(mass_per_cmol_g, 'mass_per_cmol_g')  # [g per declared carbon-amount unit]
+                elif amount in cls.CELLS:
+                    grams = cls.CELLS[amount] / 1e6 * cls._property(biomass_g_per_million_cells, 'biomass_g_per_million_cells')  # [gDW per declared population unit]
+                else:
+                    raise ValueError(f"unsupported conversion from {source} to {target}")
+                result = value * grams / cls.MASS[target] if to_mass else value * cls.MASS[source] / grams
+            else:
+                raise ValueError(f"unsupported conversion from {source} to {target}")
+        if not np.isfinite(result).all():
+            raise ValueError("unit conversion produced a nonfinite result")
+        return float(result) if np.ndim(result) == 0 else np.array(result, copy=True)
