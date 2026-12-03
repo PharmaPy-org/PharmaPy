@@ -1611,7 +1611,6 @@ def test_experiment_sets_are_validated_as_parameter_estimation_does():
     ({'sources': ['guide']}, TypeError,
      "sources entries must be DataSource; got str"),
     ({'sources': SOURCES * 2}, ValueError, "DataSource names must be unique"),
-    ({'parameters': []}, ValueError, "parameters must hold at least one"),
     ({'parameters': [{'name': 'k'}]}, TypeError,
      "parameters entries must be ParameterRecord; got dict"),
     ({'parameters': [ParameterRecord('k', '1/s', 0.1),
@@ -2323,3 +2322,47 @@ def test_records_compare_by_exact_json(first, second):
     assert one != other
     assert CalibrationRecord.from_json(one.to_json()) == one
     assert CalibrationRecord.from_json(other.to_json()) == other
+
+
+# Parameter-free forward records retain provenance without inventing a fit.
+def test_parameter_free_forward_record_round_trip(tmp_path):
+    """Round-trip a forward record without inventing estimation parameters.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Isolated directory for the serialized native record.
+    """
+    record = CalibrationRecord(**record_arguments(parameters=[]))
+    path = tmp_path / "forward.json"
+    record.save(path)
+    restored = CalibrationRecord.load(path)
+    assert restored.to_dict() == record.to_dict()
+    assert restored.parameters == ()
+    assert restored.fitted_values is None
+    assert restored.solver is None
+    np.testing.assert_array_equal(
+        restored.experiments["hot"].measurements["c_A"].values, HOT_CA)
+    with pytest.raises(ValueError, match="parameter-free forward record"):
+        restored.estimation_inputs()
+    with pytest.raises(ValueError, match="has no solver settings"):
+        restored.optimizer_inputs()
+    with pytest.raises(ValueError, match="has no solver settings"):
+        restored.rerun(decay, rtol=REPLAY_RTOL, atol=REPLAY_ATOL)
+
+
+@pytest.mark.parametrize("claims", [
+    {"solver": SolverSettings("LM")},
+    {"covariance": [], "covariance_include_mse": True},
+    {"covariance_include_mse": False},
+])
+def test_parameter_free_record_rejects_fit_claims(claims):
+    """Reject optimizer or parameter-covariance claims without parameters.
+
+    Parameters
+    ----------
+    claims : dict
+        Native solver settings or parameter covariance metadata to reject.
+    """
+    with pytest.raises(ValueError, match="parameter-free forward record"):
+        CalibrationRecord(**record_arguments(parameters=[], **claims))

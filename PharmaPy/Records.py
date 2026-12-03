@@ -2461,7 +2461,8 @@ def _encode_experiment(name: str, experiment: Experiment) -> dict:
         Experiment name.
     experiment : Experiment
         Experiment to serialize. Every measurement must declare ``units``
-        and ``x_units``.
+        and ``x_units``. Optional event-side metadata is retained; omitted
+        metadata keeps the legacy serialized representation unchanged.
 
     Returns
     -------
@@ -2504,6 +2505,8 @@ def _encode_experiment(name: str, experiment: Experiment) -> dict:
             'uncertainty': (None if uncertainty is None else
                             _float_list(uncertainty,
                                         f'{label}.uncertainty'))})
+        if measurement.event_side is not None:
+            measurements[-1]['event_side'] = measurement.event_side
     return {'name': name,
             'args': [_encode_value(value, f'{path}.args[{index}]')
                      for index, value in enumerate(experiment.args)],
@@ -2517,7 +2520,8 @@ def _decode_experiment(data: dict) -> Experiment:
     Parameters
     ----------
     data : dict
-        JSON object of one experiment, without its ``name`` key.
+        JSON object of one experiment, without its ``name`` key. Missing
+        measurement ``event_side`` means the existing undeclared convention.
 
     Returns
     -------
@@ -2535,7 +2539,7 @@ def _decode_experiment(data: dict) -> Experiment:
     measurements = {}
     for item in data['measurements']:
         _check_keys(item, ('name', 'field', 'units', 'x_units', 'x',
-                           'values'), ('basis', 'uncertainty'), 'Measurement')
+                           'values'), ('basis', 'uncertainty', 'event_side'), 'Measurement')
         name = _text(item['name'], 'Measurement name')
         if name in measurements:
             raise ValueError(f"Measurement name {name!r} is repeated")
@@ -2547,7 +2551,7 @@ def _decode_experiment(data: dict) -> Experiment:
             uncertainty=(None if uncertainty is None else
                          _float_array(uncertainty, f'{label} uncertainty')),
             units=item['units'], basis=item.get('basis'),
-            x_units=item['x_units'])
+            x_units=item['x_units'], event_side=item.get('event_side'))
     if type(data['args']) is not list:
         raise TypeError("Experiment args must be a JSON array")
     args = tuple(_decode_value(value, f'args[{index}]')
@@ -3465,8 +3469,10 @@ class CalibrationRecord(_ImmutableRecord):
         inconsistent ``x_units``, uncertainties declared by only some
         measurements and unresolvable fields are rejected.
     parameters : sequence of ParameterRecord
-        At least one parameter, in model-callback order, with distinct
-        names.
+        Parameters in model-callback order, with distinct names. An empty
+        sequence represents a parameter-free forward record and requires
+        no solver settings or parameter covariance; it cannot rebuild or
+        rerun an estimation.
     sources : sequence of DataSource
         At least one source, with distinct names.
     model : ModelRevision
@@ -3522,9 +3528,10 @@ class CalibrationRecord(_ImmutableRecord):
         If an entry has the wrong type, values are complex or non-numeric,
         or an entry cannot be serialized.
     ValueError
-        If ``experiments``, ``parameters`` or ``sources`` is empty, names
-        repeat, the experiments are inconsistent, a cross-reference is
-        dangling, fitted values are given for only some optimized
+        If ``experiments`` or ``sources`` is empty, a parameter-free record
+        claims solver settings or covariance, names repeat, the experiments
+        are inconsistent, a cross-reference is dangling, fitted values are
+        given for only some optimized
         parameters, or a matrix has the wrong labels, shape or values.
 
     Notes
@@ -3588,9 +3595,11 @@ covariance_include_mse
         measurement_names = compiled.measurement_names
 
         parameters = _sequence(parameters, 'parameters')
-        if not parameters:
-            raise ValueError("parameters must hold at least one "
-                             "ParameterRecord")
+        if not parameters and (solver is not None or covariance is not None
+                               or covariance_include_mse is not None):
+            raise ValueError(
+                "A parameter-free forward record cannot declare solver "
+                "settings or parameter covariance")
         for item in parameters:
             if not isinstance(item, ParameterRecord):
                 raise TypeError("parameters entries must be ParameterRecord; "
@@ -4213,7 +4222,17 @@ covariance_include_mse
             adding a ``jac_fun`` or callable ``dx_finitediff`` that the
             original fit used (see ``SolverSettings.derivatives``); they
             are callables and cannot be recorded.
+
+        Raises
+        ------
+        ValueError
+            If this is a parameter-free forward record; use its experiments
+            and stored fields directly instead of constructing an estimator.
         """
+        if not self._parameters:
+            raise ValueError(
+                "A parameter-free forward record has no estimation inputs; "
+                "use its experiments and stored fields directly")
         inputs = {
             'param_seed': np.array([item.seed for item in self._parameters],
                                    dtype=np.float64),  # [parameter units]

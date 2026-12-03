@@ -811,6 +811,11 @@ class Measurement:
     unit_x : str or None, optional
         Keyword alias for ``x_units``; normalized to ``x_units``. Cannot be
         combined with ``x_units``.
+    event_side : {'pre', 'post', None}, optional
+        Side of a scheduled discontinuity represented by every sample of this
+        field. None preserves the existing undeclared convention. This is
+        metadata: the model callback must select the corresponding state;
+        the estimator does not interpolate or reinterpret solver output.
 
     Raises
     ------
@@ -842,12 +847,13 @@ class Measurement:
                  std: Optional[Union[float, Sequence[float],
                                      np.ndarray]] = _MISSING,
                  units=_MISSING, unit_y=_MISSING, basis=None,
-                 x_units=_MISSING, unit_x=_MISSING) -> None:
+                 x_units=_MISSING, unit_x=_MISSING,
+                 event_side: Optional[str] = None) -> None:
         """Validate and store a private copy of one measurement.
 
         Parameters
         ----------
-        field, x, values, y, uncertainty, std, units, unit_y, basis, x_units, unit_x
+        field, x, values, y, uncertainty, std, units, unit_y, basis, x_units, unit_x, event_side
             See the class docstring.
 
         Raises
@@ -855,6 +861,10 @@ class Measurement:
         TypeError, ValueError
             See the class docstring.
         """
+        if event_side is not None and (not isinstance(event_side, str)
+                                       or event_side not in ('pre', 'post')):
+            raise ValueError("Measurement event_side must be None, pre or post")
+        self._event_side = event_side
         self._field = None if field is None else _validate_field(field)
 
         if x is _MISSING:
@@ -982,6 +992,7 @@ class Measurement:
         """
         clone = object.__new__(Measurement)
         clone._field = _validate_field(field)
+        clone._event_side = self._event_side
         clone._x = self._x
         clone._values = self._values
         clone._uncertainty = self._uncertainty
@@ -989,6 +1000,18 @@ class Measurement:
         clone._basis = self._basis
         clone._x_units = self._x_units
         return clone
+
+    @property
+    def event_side(self) -> Optional[str]:
+        """Side of a discontinuity represented by each sample.
+
+        Returns
+        -------
+        str or None
+            ``'pre'`` or ``'post'``; None leaves event selection undeclared.
+            Model callbacks must implement the declared selection.
+        """
+        return self._event_side
 
     @property
     def field(self):
