@@ -3493,10 +3493,11 @@ class ParameterProfile:
         TypeError
             If ``alpha`` is not a real number.
         ValueError
-            If ``alpha`` is not strictly between 0 and 1; if an objective
-            is not finite; or if, with ``include_mse``, the observed entries
-            do not exceed the optimized parameters or ``minimum_objective``
-            is zero, so the error scale cannot be estimated.
+            If ``alpha`` is not strictly between 0 and 1; if an objective,
+            of a refit or of the accepted fit, is not finite; or if, with
+            ``include_mse``, the observed entries do not exceed the
+            optimized parameters or ``minimum_objective`` is zero, so the
+            error scale cannot be estimated.
 
         Warns
         -----
@@ -3519,6 +3520,11 @@ class ParameterProfile:
                 f"The objective is not finite at {self.parameter} = "
                 f"{self.values[~np.isfinite(self.objective)].tolist()}; no "
                 "limit can be read from this profile")
+        if not np.isfinite(self.fit_objective):
+            raise ValueError(
+                "The objective of the accepted fit is not finite "
+                f"({self.fit_objective}); no limit can be read from this "
+                "profile")
         minimum = self.minimum_objective  # [objective unit]
         if include_mse:
             dof = self.num_data - len(self.parameter_names)  # [-]

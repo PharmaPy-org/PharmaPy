@@ -364,6 +364,15 @@ def test_limits_that_cannot_be_read_are_refused():
     assert exact.interval(include_mse=False)[0] == pytest.approx(2.0 - np.sqrt(CHI_SQUARE_95 / 4), rel=1e-12)
     with pytest.raises(ValueError, match=r"objective is not finite at rate = \[3.0\]"):
         hand_built([1.0, 3.0], [11.0, np.nan]).interval(include_mse=False)
+    # A fit whose own objective is lost has no rise to measure from: with refits at 4, 0 and 4 around it, both
+    # sides would otherwise come back open.
+    for lost in (np.nan, np.inf):
+        unknown = ParameterProfile("rate", ("rate",), np.array([1.0, 2.5, 4.0]), np.array([4.0, 0.0, 4.0]),
+                                   np.array([[1.0], [2.5], [4.0]]), np.ones(3, dtype=bool), ("",) * 3, np.array([2.0]),
+                                   lost, 31)
+        for include_mse in (False, True):
+            with pytest.raises(ValueError, match=r"objective of the accepted fit is not finite \((nan|inf)\)"):
+                unknown.interval(include_mse=include_mse)
 
 
 def test_scans_that_cannot_be_run_are_refused():
