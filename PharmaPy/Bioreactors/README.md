@@ -124,6 +124,9 @@ parameter recovery, reviewer approval or completion of hosted compatibility gate
   [fed-batch](../../examples/bioreactors/generic_fed_batch/README.md) and
   [chemostat](../../examples/bioreactors/generic_chemostat/README.md) demonstrate
   a reduced exchange/growth optimization map.
+- [Reconciled culture](../../examples/bioreactors/reconciled_culture/README.md)
+  runs the derived synthetic population/product chain using the real constrained
+  reconciliation closure. Its coefficients are explicit test assumptions.
 
 The current increment remains isothermal. A numerical feasibility budget emitted
 through `TransferResult.aux['material_rate_error_budget']` preserves the native

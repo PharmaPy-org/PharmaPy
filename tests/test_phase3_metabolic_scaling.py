@@ -1,8 +1,12 @@
-"""Independent tests for the capabilities introduced at this stack head."""
+"""Real HiGHS unit-covariance and primary-face identifiability regressions.
 
+Synthetic resource allocations have algebraic optima; no biological calibration
+or solver-generated expected values enter these checks.
+"""
 import numpy as np
 import pytest
 from PharmaPy.Metabolic.pathways import ConfiguredPathwayModel, PathwayModelDefinition
+
 pytestmark = pytest.mark.unit
 
 
@@ -59,6 +63,27 @@ def test_default_reports_biological_output_ambiguity_under_renaming():
     np.testing.assert_allclose(outputs, [[0., 1.], [1., 0.]], atol=1e-8)
 
 
+@pytest.mark.parametrize('scale', [1e-12, 1e-8, 1., 1e8, 1e12])
+@pytest.mark.parametrize('row_scale', [1e-12, 1., 1e12])
+def test_reconciliation_respects_flux_and_balance_row_units(scale, row_scale):
+    from PharmaPy.Metabolic.network import MetabolicNetworkDefinition, ReactionDefinition
+    from PharmaPy.Metabolic.closures.reconciled import RateReconciledMFAClosure, ReconciliationTarget
+    from PharmaPy.Metabolic.closures.base import MetabolicEnvironment
+    network = MetabolicNetworkDefinition('unit-chain', '1', ('S',), (
+        ReactionDefinition('up', {'S': row_scale}, 0., 10.*scale),
+        ReactionDefinition('use', {'S': -row_scale}, 0., 10.*scale)), {'use': 1.})
+    closure = RateReconciledMFAClosure(network, ())
+    targets = (ReconciliationTarget('up', 2.*scale, scale),
+               ReconciliationTarget('use', 3.*scale, scale))
+    result = closure.solve(MetabolicEnvironment({}, {}), targets=targets, internal_scale=scale)
+    assert not result.active_lower and not result.active_upper
+    # Minimize (v/q-2)^2+(v/q-3)^2: v=2.5q.
+    np.testing.assert_allclose(result.fluxes/scale, [2.5, 2.5], rtol=1e-8, atol=0.)
+    lower, upper = network.bounds({})
+    # A 10% imbalance is materially wrong at every flux/stoichiometric unit.
+    assert not closure._acceptable(np.array([2.5, 2.75])*scale, lower, upper, None)
+
+
 @pytest.mark.parametrize('scale', [1e-12, 1e-9, 1e-8, 1., 1e7, 1e12])
 @pytest.mark.parametrize('source_ranges', [False, True])
 def test_asymmetric_six_path_lp_has_the_same_unique_vertex(scale, source_ranges):
@@ -92,6 +117,25 @@ def test_solution_replay_copies_arrays_and_readonly_mappings():
     assert replay.source_intervals is not original.source_intervals
     with pytest.raises(TypeError):
         replay.constraint_limits['A'] = 0.
+
+
+@pytest.mark.parametrize('first,second', [(1e-12,1e12), (1e12,1e-12), (1.,1.)])
+def test_reconciliation_independent_coordinate_units_and_zero_row_guard(first, second):
+    from PharmaPy.Metabolic.network import MetabolicNetworkDefinition, ReactionDefinition
+    from PharmaPy.Metabolic.closures.reconciled import RateReconciledMFAClosure, ReconciliationTarget
+    from PharmaPy.Metabolic.closures.base import MetabolicEnvironment
+    network = MetabolicNetworkDefinition('mixed-units', '1', ('S',), (
+        ReactionDefinition('up', {'S': 1./first}, 0., 10.*first),
+        ReactionDefinition('use', {'S': -1./second}, 0., 10.*second)), {'use': 1.})
+    closure = RateReconciledMFAClosure(network, ())
+    result = closure.solve(MetabolicEnvironment({}), targets=(
+        ReconciliationTarget('up', 2.*first, first),
+        ReconciliationTarget('use', 3.*second, second)), internal_scale=1.)
+    np.testing.assert_allclose(result.fluxes/[first,second], [2.5,2.5], rtol=1e-8)
+    lower, upper = network.bounds({})
+    # This zero-pool defect exceeds gamma_3*(10+10) (~1.3e-14) by >70x,
+    # while remaining far below the old one-unit absolute tolerance floor.
+    assert not closure._acceptable(np.array([1e-12*first,0.]), lower, upper, None)
 
 
 @pytest.mark.parametrize('scale', [1e-12, 1e-8, 1., 1e12])

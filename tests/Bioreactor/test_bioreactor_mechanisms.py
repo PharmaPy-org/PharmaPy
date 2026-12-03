@@ -1,13 +1,132 @@
-"""Independent tests for the capabilities introduced at this stack head."""
+from functools import partial
 
+from .input_helpers import canonical_input, read_input_json
+import copy
+import json
 from pathlib import Path
+
 import numpy as np
-from PharmaPy.Bioreactors import PathwayMetabolism
+
+from PharmaPy.Bioreactors import PathwayMetabolism, build_bioreactor
 from PharmaPy.Bioreactors.mechanisms import WorkingVolume
-from PharmaPy.DataClasses import IntraPhaseProcess, PhaseRef, StateKey
+from PharmaPy.DataClasses import (IntraPhaseProcess, PhaseRef, StateKey,
+                                  StateVariable, TransferResult)
 from PharmaPy.IntegratorBackends import AssimuloBackend, ScipyBackend
+from PharmaPy.Mechanisms import Mechanism
 from PharmaPy.MultiPhaseVessel import MultiPhaseVessel
 from PharmaPy.Phases_Refactored import LiquidPhase
+from PharmaPy.Reactors_Refactored import BatchReactor, SemiBatchReactor
+
+
+from PharmaPy.Metabolic import MetabolicNetworkDefinition, ReactionDefinition
+
+
+# Real fixture construction and independent qualification helpers.
+class _AlgebraicTestMechanism(Mechanism):
+    def __init__(self):
+        """Initialize the real analytical fixture and its declared native state contract.
+
+        """
+        super().__init__()
+        self.constraint = 2.0
+        self.solver_states = (
+            StateVariable("constraint", 1, "-", state_type="alg"),
+        )
+        self._update_exposed_attributes(); self._timers = {}
+
+    def get_overrides(self, name=None):
+        """Preserve the native no-property-override contract.
+
+        Parameters
+        ----------
+        name : str or None
+            Requested native property; None enumerates overrides.
+
+        Returns
+        -------
+        dict or None
+            Empty mapping for enumeration, otherwise no named override.
+        """
+        return {} if name is None else None
+
+    def get_solver_state_rates(self, process, phase, **kwargs):
+        """Evaluate the analytical fixture's actual material-rate equations.
+
+        Parameters
+        ----------
+        process : IntraPhaseProcess
+            Native process and phase reference for returned species rates [kg/s].
+        phase : LiquidPhase
+            Real liquid phase carrying component masses [kg] and temperature [K].
+        **kwargs : dict
+            Additional native call options; unused options do not alter this analytical fixture.
+
+        Returns
+        -------
+        TransferResult
+            Species mass rates [kg/s], native auxiliary handoff, and net mass rate [kg/s].
+        """
+        return TransferResult({StateKey("mass_j", process.phaseref):
+                               np.zeros(phase.num_species)}, {}, 0.0)
+
+    def get_solver_state_residuals(self, completed_state, **kwargs):
+        """Evaluate the analytical algebraic mass constraint.
+
+        Parameters
+        ----------
+        completed_state : dict
+            Native named state mapping; species masses [kg], temperature [K], and auxiliary states in their declared units.
+        **kwargs : dict
+            Additional native call options; unused options do not alter this analytical fixture.
+
+        Returns
+        -------
+        dict
+            Named algebraic residuals [kg], in the native constraint order.
+        """
+        key = self.solver_state_keys[0]
+        return {key: completed_state[key] - 2.0}
+def _conservation_network(stoichiometry, exchanges=()):
+    """Construct the real two-species conservation-audit network.
+
+    Parameters
+    ----------
+    stoichiometry : dict
+        Species-to-stoichiometric-coefficient mapping [-].
+    exchanges : sequence of str
+        Reaction identifiers declared as boundary exchanges.
+
+    Returns
+    -------
+    MetabolicNetworkDefinition
+        Synthetic network with bounds in its declared model flux unit.
+    """
+    return MetabolicNetworkDefinition(
+        'audit', '1', ('A', 'B'),
+        [ReactionDefinition('convert', stoichiometry, 0., 10.),
+         ReactionDefinition('feed', {'A': 1.}, 0., 10.)],
+        {'convert': 1.}, exchanges)
+
+
+def _closed_uptake_network(reactions, **kwargs):
+    """Construct the real network for resource-free-production checks.
+
+    Parameters
+    ----------
+    reactions : sequence of ReactionDefinition
+        Real native metabolic-network reaction declarations and flux bounds.
+    **kwargs : dict
+        Additional native call options; unused options do not alter this analytical fixture.
+
+    Returns
+    -------
+    MetabolicNetworkDefinition
+        Synthetic network preserving the supplied reaction and boundary declarations.
+    """
+    return MetabolicNetworkDefinition('test', '1', ('A', 'B'), reactions,
+                                      {'export': 1.}, ('feed', 'export'), **kwargs)
+
+
 def _definition():
     """Declare the synthetic model used by this module's real collaborators.
 
@@ -62,6 +181,7 @@ def _definition():
     }
 
 
+# Public-path regressions, independent balances, and failure qualification.
 def test_pathway_mechanism_is_dimension_independent():
     payload = _definition()
     payload["pathway_ids"] = ["growth"]
@@ -71,6 +191,10 @@ def test_pathway_mechanism_is_dimension_independent():
     payload["pathway_bound_rules"] = []
     mechanism = PathwayMetabolism(payload, 1e-6)
     assert mechanism.model.pathway_ids == ("growth",)
+
+
+
+
 
 
 def test_pathway_mechanism_runs_inside_native_multiphase_vessel():
@@ -136,6 +260,124 @@ def test_adaptive_backend_enforces_depletion_as_a_hard_boundary():
     glucose = np.asarray(unit.result.mass_j_liquid0)[:, 0]
     assert np.all(glucose >= 0.0)
     assert glucose[-1] == 0.0
+
+
+def test_native_vessel_assembles_differential_algebraic_residual():
+    thermo = Path(__file__).parents[2] / "tests/fixtures/native_four_species.json"
+    phase = LiquidPhase(thermo, mass=1.0, mass_frac=np.full(4, 0.25), verbose=False)
+    mechanism = _AlgebraicTestMechanism(); phase.mechanisms = mechanism
+    unit = MultiPhaseVessel(isothermal=True)
+    unit.Phases = phase
+    ref = PhaseRef("liquid", 0)
+    unit.intraphase_processes = [IntraPhaseProcess(ref, mechanism)]
+    unit.compile_structure()
+    states = unit.create_solver_init_states()
+    derivatives = unit.create_solver_init_derivatives(states)
+    assert unit.solver_state_collection.differential_mask.tolist() == [True] * 4 + [False]
+    assert np.allclose(unit.dae_residual(0.0, states, derivatives), 0.0)
+
+
+def test_network_conservation_audit_distinguishes_internal_and_boundary_reactions():
+    from PharmaPy.Metabolic import MetabolicNetworkDefinition, ReactionDefinition
+
+    network = _conservation_network
+
+    balanced = network({'A': -1., 'B': 2.}, ('feed',))
+    before = balanced.stoichiometric_matrix.copy()
+    assert balanced.audit_conservation() == {
+        'stoichiometric_consistency': 'PASS', 'elemental_balance': 'NOT_ASSESSED'}
+    np.testing.assert_array_equal(before, balanced.stoichiometric_matrix)
+    # A source disguised as an internal reaction cannot conserve positive mass.
+    assert network({'A': -1., 'B': 2.}).audit_conservation()[
+        'stoichiometric_consistency'] == 'FAIL'
+    for scale in (1., 1e-12, 1e12):
+        assert network({'A': scale, 'B': scale}, ('feed',)).audit_conservation()[
+            'stoichiometric_consistency'] == 'FAIL'
+    assert network({'A': -1., 'B': 2.}, ('feed', 'convert')).audit_conservation()[
+        'stoichiometric_consistency'] == 'NOT_ASSESSED'
+
+
+def test_culture_audit_exposes_untracked_exchanges_without_changing_bounds():
+    folder = Path(__file__).parents[2] / 'tests/Bioreactor/fixtures/synthetic_culture'
+    case = read_input_json((folder / 'inputs/case.json'))
+    definition = read_input_json((folder / 'inputs/mechanism.json'))
+    # An explicit untracked drain makes the audit limitation independently visible.
+    definition['network']['reactions'].append(dict(identifier='untracked',
+        stoichiometry={'S': -1.}, lower=0., upper=1.))  # [mmol/(million cells day)]
+    definition['network']['exchange_reactions'].append('untracked')
+    definition['network']['exchange_roles']['untracked'] = 'untracked-exchange'
+    mechanism = build_bioreactor(canonical_input(case, definition), thermo_path=folder / 'inputs/thermo.json').mechanism
+    lower, upper = mechanism.network.bounds()
+    report = mechanism.audit_conservation()
+    assert {item['reaction'] for item in report['untracked_exchanges']} == {
+        'untracked'}
+    assert report['elemental_balance'] == 'NOT_ASSESSED'
+    assert report['growth_coupled_to_flux'] is True
+    assert report['inventory_constraints'] == 'BOUNDARY'
+    mechanism.prepare_step(60.)
+    assert mechanism.audit_conservation()['inventory_constraints'] == 'FIXED_STEP'
+    np.testing.assert_array_equal(mechanism.network.lower_bounds, lower)
+    np.testing.assert_array_equal(mechanism.network.upper_bounds, upper)
+    for field, value in [('species', 'missing'), ('reaction', 'missing'),
+                         ('internal_coefficient', float('nan'))]:
+        invalid = copy.deepcopy(definition)
+        invalid['model']['kinetics']['exchange_mappings'][0][field] = value
+        with np.testing.assert_raises(ValueError):
+            build_bioreactor(canonical_input(case, invalid), thermo_path=folder / 'inputs/thermo.json')
+
+
+def test_inventory_constraint_couples_growth_to_resource_exposure():
+    from PharmaPy.Bioreactors.inventory import InventoryAvailability
+
+    availability = InventoryAvailability(
+        [1.], [[-1., 0.]], [0.], viable=1., step_day=1.,
+        cell_flux_scale=1., growth=0., death=0., growth_index=1)
+    # The same uptake becomes infeasible when a larger population consumes it.
+    assert availability.residual(np.array([0.75, 0.]))[0] > 0.
+    assert availability.residual(np.array([0.75, 1.]))[0] < 0.
+    flux = np.array([0.75, 0.4])
+    delta = np.eye(2) * 1e-6
+    numerical = np.column_stack([
+        (availability.residual(flux + step) - availability.residual(flux - step)) / 2e-6
+        for step in delta])
+    np.testing.assert_allclose(availability.jacobian(flux), numerical, rtol=1e-8)
+
+
+def test_closed_uptake_audit_detects_resource_free_production():
+    from PharmaPy.Metabolic import MetabolicNetworkDefinition, ReactionDefinition
+    feed = ReactionDefinition('feed', {'A': 1.}, 0., 10.)
+    export = ReactionDefinition('export', {'B': -1.}, 0., 10.)
+    balanced = ReactionDefinition('convert', {'A': -1., 'B': 1.}, 0., 10.)
+    source = ReactionDefinition('source', {'B': 1.}, 0., 10.)
+    network = _closed_uptake_network
+    assert network([feed, export, balanced]).audit_closed_uptake()['status'] == 'PASS'
+    audit = network([feed, export, balanced, source]).audit_closed_uptake()
+    assert audit['status'] == 'FAIL'
+    assert audit['maximum_exports']['export'] == 10.
+    for roles in ({'missing': 'tracked'}, {'feed': 'invented'}):
+        with np.testing.assert_raises(ValueError):
+            network([feed, export, balanced], exchange_roles=roles)
+    with np.testing.assert_raises(ValueError):
+        network([feed, export, balanced], representation='invented')
+
+
+def test_exchange_role_must_agree_with_inventory_mapping():
+    folder = Path(__file__).parents[2] / 'tests/Bioreactor/fixtures/synthetic_culture/inputs'
+    case = read_input_json((folder / 'case.json'))
+    definition = read_input_json((folder / 'mechanism.json'))
+    definition['network']['exchange_roles']['conversion'] = 'tracked'
+    definition['network']['exchange_reactions'].append('conversion')
+    with np.testing.assert_raises_regex(ValueError, 'inventory mapping'):
+        build_bioreactor(canonical_input(case, definition), thermo_path=folder / 'thermo.json')
+
+
+def test_closed_uptake_audit_does_not_pass_an_infeasible_closed_model():
+    from PharmaPy.Metabolic import MetabolicNetworkDefinition, ReactionDefinition
+    n = MetabolicNetworkDefinition('test', '1', ('A',), [
+        ReactionDefinition('feed', {'A': 1.}, 1., 10.),
+        ReactionDefinition('export', {'A': -1.}, 0., 10.)],
+        {'export': 1.}, ('feed', 'export'))
+    assert n.audit_closed_uptake()['status'] == 'NOT_ASSESSED'
 
 
 def test_pathway_policy_annotation_resolves_on_supported_python():

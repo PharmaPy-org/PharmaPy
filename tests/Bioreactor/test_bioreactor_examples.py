@@ -26,7 +26,7 @@ def test_bioreactor_package_exposes_only_forward_workflows():
 def test_only_declared_examples_are_present():
     """Keep only the documented forward examples, including the chemostat."""
     folders = sorted(path.name for path in EXAMPLES.iterdir() if path.is_dir() and not path.name.startswith("__"))
-    assert folders == ["direct_kinetics", "ecoli_ye_fed_batch", "generic_batch", "generic_chemostat", "generic_fed_batch"]
+    assert folders == ["direct_kinetics", "ecoli_ye_fed_batch", "generic_batch", "generic_chemostat", "generic_fed_batch", "reconciled_culture"]
 
 
 @pytest.mark.parametrize('name', ['generic_batch', 'generic_chemostat', 'generic_fed_batch'])

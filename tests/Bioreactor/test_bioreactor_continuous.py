@@ -1,21 +1,28 @@
-"""Independent tests for the capabilities introduced at this stack head."""
+"""Native chemostat balances, with analytical washout and Monod equilibria.
+
+Synthetic 1 L culture: mu_max=0.4/h, Ks=1 mmol/L, yield=0.1 kgDW/mol,
+sterile feed=10 mmol/L. No maintenance, death, gas transfer or retention.
+Core uses SciPy; generated thermo inputs and records stay in tmp_path.
+"""
 
 from .input_helpers import canonical_input, read_input_json
+import json
 from pathlib import Path
+
 import numpy as np
 import pytest
+
 from PharmaPy.Bioreactors import build_bioreactor
 from PharmaPy.Reactors_Refactored import ContinuousReactor
 from .test_bioreactor_mechanism_interchange import _configured, _trajectory
+
 pytestmark = pytest.mark.integration
 
-
 ROOT = Path(__file__).parents[2]
-
-
 INPUTS = ROOT / 'examples/bioreactors/generic_batch/inputs'
 
 
+# Real fixture construction and independent qualification helpers.
 def continuous_inputs(tmp_path, dilution=0.1, closure='pathway-lp', growth=True):
     """Construct matched synthetic continuous cases through existing input forms.
 
@@ -61,6 +68,7 @@ def continuous_inputs(tmp_path, dilution=0.1, closure='pathway-lp', growth=True)
     return case, model, path
 
 
+# Public-path regressions, independent balances, and failure qualification.
 @pytest.mark.parametrize('closure', ['pathway-lp', 'configured-kinetics'])
 def test_continuous_sterile_feed_washes_out_biomass(tmp_path, closure):
     """Each representation obeys X=X0 exp(-Dt), with fixed liquid volume.
@@ -225,6 +233,8 @@ def test_native_rhs_callback_does_not_alias_previous_derivative(tmp_path):
     assert second[2] != first[2]
 
 
+
+
 @pytest.mark.assimulo
 def test_continuous_native_assimulo_preserves_dilution(tmp_path):
     """Exercise the existing optional native backend on the same public model.
@@ -368,3 +378,62 @@ def test_fixed_step_dilution_converges_with_step_refinement(tmp_path):
         assert final == pytest.approx(1e-4*(1.-.1*step)**round(4./step), rel=1e-9)
         errors.append(abs(final-1e-4*np.exp(-.4)))
     assert errors[1] < .51*errors[0]  # [-]; first-order Euler convergence
+
+
+def test_reconciliation_reserves_outlet_before_inventory_projection():
+    """One finite step reserves 10% of a limiting nutrient for withdrawal.
+
+    The synthetic network has excess kinetic demand for nutrient A. With no A
+    in the inlet, 0.0001 mmol initially and D dt=0.1, precisely 0.00009 mmol
+    remains available to metabolism. Cell growth is zero in this fixture.
+    """
+    folder = Path(__file__).parent/'fixtures/reconciliation/operating_transitions/inputs/single'
+    case, model = [read_input_json((folder/f'{name}.json')) for name in ('case', 'mechanism')]
+    case['operation'].update(mode='continuous', material_limiter='hard', runtime={'unit':'day','value':.001})
+    model['state']['species']['amounts']['nutrient_a'] = .0001  # [mmol]
+    model['recipes']['benchmark'] = [{'event_type':'flow','time':{'unit':'day','value':0.},
+        'volume_flow':{'unit':'L/day','value':100.}, 'concentrations':{'unit':'mmol/L','values':{}},
+        'density':{'unit':'kg/L','value':1.}, 'composition':'nutrient-free'}]
+    a = build_bioreactor(canonical_input(case, model), thermo_path=folder/'thermo.json')
+    a._set_inlet(a.events[0])
+    a.unit.compile_structure()
+    states = a.unit.create_solver_init_states()
+    a.mechanism.prepare_step(86.4)  # [s]; 0.001 day
+    rates = a.unit.unit_model(0., states, limiter_dt=86.4).copy()
+    fluxes = dict(zip(a.mechanism.last_solution.reaction_ids, a.mechanism.last_solution.fluxes))
+    assert fluxes['ua'] == pytest.approx(.09, rel=1e-7, abs=1e-10)  # [mmol/(10^6 cell day)]
+    key = next(key for key in a.unit.solver_state_collection.material_slices if key.name == 'mass_j')
+    index = a.unit.solver_state_collection.material_slices[key].start+a.phase.name_species.index('nutrient_a')
+    assert states[index]+86.4*rates[index] == pytest.approx(0., abs=1e-12)  # [kg]
+    volume_key = next(key for key in a.unit.solver_state_collection.material_slices if key.name == 'working_volume')
+    assert rates[a.unit.solver_state_collection.material_slices[volume_key]].item() == pytest.approx(0., abs=1e-15)
+
+
+def test_reconciliation_continuous_inventory_and_product_solution():
+    """A constant-flux synthetic culture follows exact dilution/source balances.
+
+    The fixture's compatible targets give ua=1.5, ub=0.5, p=q=1 mmol per
+    million cells per day and zero growth. With D=2.4/day, cell inventory is
+    exp(-Dt), product is 0.1 t exp(-Dt) g and A is (10-1.5 t) exp(-Dt) mmol.
+    """
+    folder = Path(__file__).parent/'fixtures/reconciliation/operating_transitions/inputs/single'
+    case, model = [read_input_json((folder/f'{name}.json')) for name in ('case', 'mechanism')]
+    case['operation'].update(mode='continuous', material_limiter='hard', runtime={'unit':'h','value':2.})
+    case['numerics'].update(backend='scipy', relative_tolerance=1e-9, absolute_tolerance=1e-12,
+                           maximum_step={'unit':'s','value':300.})
+    model['state']['species']['amounts'].update(nutrient_a=10., nutrient_b=20.)  # [mmol]
+    model['recipes']['benchmark'] = [{'event_type':'flow','time':{'unit':'h','value':0.},
+        'volume_flow':{'unit':'L/h','value':.1}, 'concentrations':{'unit':'mmol/L','values':{}},
+        'density':{'unit':'kg/L','value':1.}, 'composition':'nutrient-free'}]
+    a = build_bioreactor(canonical_input(case, model), thermo_path=folder/'thermo.json')
+    history = a.solve()[0]
+    time = history.time/86400.  # [day]
+    decay = np.exp(-2.4*time)  # [-]
+    np.testing.assert_allclose(np.asarray(history.viable_cells_million_liquid0).reshape(-1), decay,
+                               rtol=2e-6, atol=1e-10)
+    np.testing.assert_allclose(np.asarray(history.product_g_liquid0).reshape(-1), .1*time*decay,
+                               rtol=2e-6, atol=1e-10)
+    index = a.phase.name_species.index('nutrient_a')
+    amount = history.mass_j_liquid0[:,index]/a.phase.mw[index]*1e6  # [mmol]
+    np.testing.assert_allclose(amount, (10.-1.5*time)*decay, rtol=2e-6, atol=1e-9)
+    np.testing.assert_allclose(history.vessel_vol, .001, rtol=1e-9, atol=1e-14)
