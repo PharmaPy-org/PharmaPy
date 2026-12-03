@@ -100,3 +100,14 @@ ENV/
 *.rar
 
 source/crystallization/
+
+# Generated bioreactor artifacts
+__pycache__/
+/examples/bioreactors/**/outputs/
+
+# Local OS metadata, coverage reports, and analysis caches
+.DS_Store
+.coverage
+.coverage.*
+htmlcov/
+.mypy_cache/

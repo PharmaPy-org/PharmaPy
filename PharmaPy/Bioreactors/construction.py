@@ -833,6 +833,26 @@ class NativeBioreactorAssembly:
         return {"feed_composition": "INCOMPLETE" if incomplete else "COMPLETE",
                 "incomplete_additions": incomplete, 'construction': deepcopy(self.construction)}
 
+    def balance_report(self, histories, **evidence) -> dict:
+        """Apply the existing inventory ledger audit to this assembly.
+
+        Parameters
+        ----------
+        histories : sequence
+            Accepted native histories, masses [kg] and times [s].
+        **evidence : dict
+            Independently supplied ledger [kg/s], jumps [kg], integration-error
+            bounds [kg], budgets [kg], and optional invariant coefficients and
+            budgets in the units documented by ``diagnostics.inventory_report``.
+
+        Returns
+        -------
+        dict
+            Existing passed/failed/unresolved/not-assessable accounting report.
+            Missing sources or composition are never inferred from endpoints.
+        """
+        from .diagnostics import inventory_report
+        return inventory_report(self, histories, **evidence)
 
     def _apply_event(self, event: Mapping) -> None:
         """Apply one operation in declared order using existing material tools.
@@ -853,6 +873,61 @@ class NativeBioreactorAssembly:
             _apply_material_event(self.phase, event, self.carrier_density_kg_l,
                                   self.carrier_species)
 
+    def diagnostics(self, histories, *, depletion_tolerance_mmol=1e-9):
+        """Inspect saved inventories; no additional reactor solves or rate changes.
+
+        Parameters
+        ----------
+        histories : Iterable
+            Native results returned by ``solve``.
+        depletion_tolerance_mmol : float, optional
+            Amount at or below which a previously positive species counts as
+            depleted [mmol]. Default 1e-9 mmol. This is a reporting threshold
+            only; it changes no rate or constraint, so set it below the
+            smallest inventory considered physically meaningful.
+
+        Returns
+        -------
+        dict
+            Input audit, conservation audit, volume basis and first depletion
+            of each species, plus optimization diagnostics when available.
+
+        Raises
+        ------
+        ValueError
+            The tolerance is invalid or a history contains nonfinite inventories.
+        """
+        if not np.isfinite(depletion_tolerance_mmol) or depletion_tolerance_mmol < 0.:
+            raise ValueError("depletion tolerance must be finite and nonnegative")
+        report = self.input_audit()
+        names = tuple(self.phase.name_species)
+        seen_positive, depleted = set(), {}
+        for history in histories:
+            amounts = BioreactorUnitConverter.convert(  # [mmol]
+                history.mass_j_liquid0, 'kg', 'mmol', molecular_weight_g_mol=self.phase.mw)
+            for time, row in zip(history.time, amounts):
+                if not np.isfinite(row).all():
+                    raise ValueError("cannot audit nonfinite inventory history")
+                for name, amount in zip(names, row):
+                    if name == self.carrier_species:
+                        continue
+                    if amount > depletion_tolerance_mmol:
+                        seen_positive.add(name)
+                    elif name in seen_positive and name not in depleted:
+                        depleted[name] = dict(species=name, first_depletion_time_s=float(time),
+                                              amount_mmol=float(amount))
+        report["conservation"] = self.mechanism.audit_conservation()
+        solution = self.mechanism.last_solution
+        report['optimization'] = None if solution is None else solution.diagnostics()
+        report['optimization_scope'] = 'Last evaluated closure only; not a trajectory-wide feasibility audit.'
+        report['volume_basis'] = ('Working volume: declared inlet flows and scheduled material operations.'
+                                  if self.phase.get_mechanism(WorkingVolume) is not None else
+                                  'Native phase mass and density; biological state inventories are separate.')
+        report["depletions"] = list(depleted.values())
+        report["depletion_scope"] = (
+            "First recorded depletion after a positive inventory; times have output-grid resolution. "
+            "Reaction dependencies are structural possibilities, not proof of active flux limitation.")
+        return report
 
     def solve(self, *, verbose=False, report_times=None):
         """Execute scheduled operations between native reactor solves.

@@ -12,6 +12,7 @@ import pytest
 
 from PharmaPy.Bioreactors import build_bioreactor
 from tests.Bioreactor.test_bioreactor_adaptive_inventory import configured_case, EXAMPLE
+from tests.Bioreactor.direct_helpers import native_case
 
 
 # Explicit synthetic compositions isolate property and event contracts.
@@ -191,6 +192,25 @@ def test_event_one_representable_step_beyond_runtime_is_rejected():
         build_bioreactor(document, thermo_path=EXAMPLE/'thermo.json')
 
 
+@pytest.mark.integration
+def test_public_balance_report_requires_independent_sources_and_jumps():
+    assembly = native_case(flow=True)
+    histories = assembly.solve()
+    names = list(assembly.phase.name_species)
+    feed = np.array([.0001 if name == 'nutrient' else .0999 for name in names])/3600.  # [kg/s]; declared 0.1 L/h, 1 g/L nutrient
+    initial = np.array([.001 if name == 'nutrient' else .999 for name in names])  # [kg]; declared 1 L charge
+    jump = -(initial + feed*900.)*(.05/1.025)  # [kg]; sample after 0.25 h, before continuing flow
+    ledger = {kind: [np.zeros_like(h.mass_j_liquid0) for h in histories]
+              for kind in ('inlet', 'outlet', 'transfer', 'biological')}
+    ledger['inlet'] = [np.tile(feed, (len(h.time), 1)) for h in histories]
+    budget = np.full(len(names), 1e-10)  # [kg]; explicit budget above ODE roundoff, far below fixture inventories
+    evidence = dict(ledger=ledger, jumps_kg=[jump], budget_kg=budget,
+        quadrature_error_kg=np.zeros(len(names)), invariants={'mass': dict.fromkeys(names, 1.)},
+        invariant_budget={'mass': 1e-10})  # [kg]; constant-rate quadrature is exact
+    assert assembly.balance_report(histories, **evidence)['status'] == 'passed'
+    evidence['jumps_kg'] = [np.zeros_like(jump)]
+    assert assembly.balance_report(histories, **evidence)['status'] == 'failed'
+    assert assembly.balance_report(histories)['status'] == 'not_assessable'
 
 
 @pytest.mark.unit
