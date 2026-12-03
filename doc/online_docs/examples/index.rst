@@ -14,3 +14,4 @@ Examples
    stn_batch_export
    PFR_Batch_solved
    PharmaPy_guide
+   lomustine_superstructure
