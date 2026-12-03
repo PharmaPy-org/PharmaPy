@@ -69,6 +69,22 @@ def test_band_keeps_the_shape_of_a_prediction():
     assert (single.lower, single.median, single.upper) == (10.0, 10.0, 10.0)
 
 
+def test_a_model_that_reuses_its_output_array_keeps_every_prediction():
+    points = np.array([1.0, 2.0])
+    work = np.empty(2)  # written anew by every call, as a solver that reuses its output buffer does
+
+    def reusing(theta):
+        np.multiply(theta[0], points, out=work)
+        return work
+
+    band = prediction_band(reusing, [[1.0], [3.0], [2.0]], alpha=1)
+
+    np.testing.assert_array_equal(band.predictions, [[1.0, 2.0], [3.0, 6.0], [2.0, 4.0]])
+    np.testing.assert_array_equal(band.lower, [1.0, 2.0])
+    np.testing.assert_array_equal(band.median, [2.0, 4.0])
+    np.testing.assert_array_equal(band.upper, [3.0, 6.0])
+
+
 def test_draws_follow_the_given_covariance():
     statistics = StatisticsClass(line_case.fitted())
     # [[4, 2], [2, 5]] is L @ L.T with L = [[2, 0], [1, 2]].

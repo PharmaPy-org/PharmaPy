@@ -3674,9 +3674,11 @@ def prediction_band(predict: Callable, parameter_sets: npt.ArrayLike,
     use ``alpha=1`` for their envelope.
 
     Quantiles are interpolated linearly between the sorted predictions
-    (``numpy.quantile``). With ``m`` vectors the outermost quantile that is
-    not the extreme prediction itself is ``1 / (m - 1)``, so a narrow tail
-    needs many vectors.
+    (``numpy.quantile``): quantile ``q`` of ``m`` predictions lies at
+    position ``q * (m - 1)`` in the sorted list, so ``1 / (m - 1)`` is the
+    second lowest prediction. A band edge ``(1 - alpha) / 2`` below that is
+    interpolated between the two outermost predictions alone, which is the
+    case for fewer than 41 vectors at ``alpha = 0.95``.
     """
     if isinstance(alpha, bool) or not isinstance(alpha, numbers.Real):
         raise TypeError(
@@ -3698,7 +3700,8 @@ def prediction_band(predict: Callable, parameter_sets: npt.ArrayLike,
 
     predictions = []  # [prediction units], one array per vector
     for index, parameters in enumerate(sets):
-        prediction = np.asarray(predict(parameters.copy()), dtype=float)
+        # A copy: `predict` may return the same array on every call.
+        prediction = np.array(predict(parameters.copy()), dtype=float)
         if predictions and prediction.shape != predictions[0].shape:
             raise ValueError(
                 f"The prediction of parameter set {index} has shape "
