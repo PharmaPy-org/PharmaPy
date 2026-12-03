@@ -13,6 +13,7 @@ from PharmaPy.ThermoModule import (MissingPropertyError,
                                   validate_activity_model)
 from PharmaPy.Commons import trapezoidal_rule
 from PharmaPy.Errors import PharmaPyValueError
+from PharmaPy._liquid_properties import BulkLiquidDensity
 from scipy.optimize import newton
 
 import warnings
@@ -234,7 +235,8 @@ class LiquidPhase(ThermoPhysicalManager):
 
     * Fractions carry no absolute packing, so the ideal-mixing density
       relates mass, volume and moles.
-    * Concentrations with ``name_solv``: the solvent concentration is
+    * Concentrations with ``name_solv`` and no ``bulk_density``: the solvent
+      concentration is
       completed so that ``sum_i c_i v_i = 1``, with ``v_i = MW_i / rho_i``
       the pure molar volume [L/mol]. The concentrations then close ideal
       mixing, and the ideal-mixing density applies as for fractions.
@@ -244,6 +246,16 @@ class LiquidPhase(ThermoPhysicalManager):
       ``sum_i mass_conc_i`` [kg/m**3] and the ideal-mixing model is not
       used for the amounts. The supplied concentrations need not close
       ideal mixing; when they do, both rules agree to rounding.
+
+    An explicit ``bulk_density`` with solute concentrations and a single
+    named solvent completes the solvent concentration by mass balance at
+    the initial reference state. The resulting complete concentrations
+    are authoritative, the declared solvent identity is retained in
+    ``ind_solv``, and the density is retained as provenance. Later
+    concentration updates do not re-complete the solvent from ideal mixing
+    or ``bulk_density``: mapping updates must include the declared solvent
+    explicitly (omitting it raises ``ValueError``), and positional arrays
+    must supply all species without using a zero solvent placeholder.
 
     In every case the stored state satisfies
     ``mole_conc * vol * 1000 == mole_frac * moles`` and
@@ -264,7 +276,8 @@ class LiquidPhase(ThermoPhysicalManager):
                  mole_frac: Optional[ArrayLike] = None,
                  mass_conc: Optional[ArrayLike] = None,
                  mole_conc: Optional[ArrayLike] = None,
-                 name_solv=None, verbose=True, check_input=True) -> None:
+                 name_solv=None, verbose=True, check_input=True, *,
+                 bulk_density: Optional[BulkLiquidDensity] = None) -> None:
 
         """Initialize liquid composition and reconcile its supplied amount.
 
@@ -304,18 +317,38 @@ class LiquidPhase(ThermoPhysicalManager):
             authoritative: fractions are normalized from them and the amounts
             follow ``sum(mole_conc) * vol * 1000`` [mol] and
             ``sum(mass_conc) * vol`` [kg] (see the class Notes). Ignored for
-            full-mixture fraction inputs.
+            full-mixture fraction inputs. With ``bulk_density``, names the
+            sole solvent for the initial bulk mass balance.
         verbose : bool, optional
             Print diagnostics for fractions summing below the legacy 0.99
             threshold [-]. Defaults to True.
         check_input : bool, optional
             Warn if all amounts are zero, subject to the caller's warning
             filters. Defaults to True.
+        bulk_density : BulkLiquidDensity, optional
+            Sourced bulk solution density [kg/m**3] at the initial liquid
+            reference state. Requires ``name_solv`` and exactly one of
+            ``mole_conc`` or ``mass_conc`` as a species-ordered vector or a
+            mapping of species to scalars. At construction only, use a numeric
+            placeholder such as zero in a vector's solvent position or omit
+            the solvent from a mapping; the solvent entry is overwritten and
+            may be masked, whereas solute data must be unmasked. Subsequent
+            ``updatePhase`` concentration calls treat every supplied value as
+            authoritative and require the declared solvent key in mappings.
+            The supplied density applies at the construction state. The default
+            uses the existing ideal-mixing or complete-concentration
+            inventory rules.
 
         Raises
         ------
         ValueError
-            If no composition measure is supplied.
+            If no composition measure is supplied. With ``bulk_density``,
+            if the solvent, concentration input, or molecular weights are
+            invalid, if the solute mass exceeds the bulk mass per volume,
+            or if the resulting concentration totals are nonfinite or zero.
+        TypeError
+            If ``bulk_density`` is supplied as something other than a
+            ``BulkLiquidDensity``.
         PharmaPyValueError
             A subclass of ``ValueError``. If a positive ``mass``, ``vol``
             or ``moles`` is supplied with authoritative concentrations (no
@@ -324,9 +357,8 @@ class LiquidPhase(ThermoPhysicalManager):
         MissingPropertyError
             A subclass of ``AttributeError`` and ``ValueError``. If a species
             with a nonzero fraction or concentration has no ``rho_liq``
-            [kg/m**3], which the ideal-mixing volume and concentrations
-            need; with ``name_solv``, the solvent always needs it. Absent
-            species need none.
+            [kg/m**3] when ideal mixing applies. The ideal-mixing solvent
+            closure also requires a solvent density.
         RuntimeWarning
             If more than one composition measure is supplied.
 
@@ -348,8 +380,8 @@ class LiquidPhase(ThermoPhysicalManager):
         before conversion. Derived concentrations retain the liquid volume
         basis. No physical basis changes during coercion.
         Amounts are reconciled on the concentration basis when ``mole_conc``
-        or ``mass_conc`` is supplied without ``name_solv`` or a solvent-blend
-        ``mass_frac`` mapping, and on the ideal-mixing basis otherwise;
+        or ``mass_conc`` is complete or completed using ``bulk_density``, and
+        on the ideal-mixing basis otherwise;
         :attr:`concentration_basis` records the choice. Earlier releases
         always used ideal mixing, so for concentrations that do not close
         ``sum_i c_i v_i = 1`` the mass, moles and fractions-times-amount now
@@ -357,6 +389,27 @@ class LiquidPhase(ThermoPhysicalManager):
         """
 
         super().__init__(path_thermo)
+
+        self._bulk_density = bulk_density
+        if bulk_density is not None:
+            if not isinstance(bulk_density, BulkLiquidDensity):
+                raise TypeError("bulk_density must be a BulkLiquidDensity.")
+            if (mass_frac is not None or mole_frac is not None
+                    or (mole_conc is None) == (mass_conc is None)):
+                raise ValueError(
+                    "bulk_density requires exactly one of mole_conc or mass_conc "
+                    "without fraction inputs."
+                )
+            if mole_conc is not None:
+                mole_conc = self._complete_bulk_density_concentrations(
+                    mole_conc, 'mole_conc', name_solv, bulk_density
+                )  # [mol/L]
+            else:
+                mass_conc = self._complete_bulk_density_concentrations(
+                    mass_conc, 'mass_conc', name_solv, bulk_density
+                )  # [kg/m**3]
+            # Keep name_solv so ind_solv retains the declared solvent identity.
+            # Ideal-mixing solvent completion is bypassed via _ideal_solvent_index().
 
         if name_solv is None:
             ind_solv = name_solv
@@ -501,6 +554,188 @@ class LiquidPhase(ThermoPhysicalManager):
         self._name = name
 
     @property
+    def bulk_density(self) -> Optional[BulkLiquidDensity]:
+        """Return the source of the initial bulk-density closure, if used.
+
+        Returns
+        -------
+        BulkLiquidDensity or None
+            The initial reference density [kg/m**3] and its provenance, or
+            None if the phase was constructed without it. Use
+            :meth:`getInventoryDensity` for the current inventory density.
+        """
+        return getattr(self, '_bulk_density', None)
+
+    def _ideal_solvent_index(self) -> Optional[int]:
+        """Return the solvent index for ideal-mixing completion, or ``None``.
+
+        Returns
+        -------
+        int or None
+            Species index of the declared solvent when ideal-mixing volume
+            completion applies, or ``None`` when no solvent is declared or
+            when the phase was constructed with ``bulk_density``.
+        """
+        if getattr(self, '_bulk_density', None) is not None:
+            return None
+        return self.ind_solv
+
+    def _validate_bulk_density_concentration_update(
+            self, concentrations: ArrayLike, name: str) -> None:
+        """Validate an authoritative concentration update on a bulk-density phase.
+
+        Parameters
+        ----------
+        concentrations : array-like or mapping of str to float or array-like
+            Updated molar [mol/L] or mass [kg/m**3] concentrations.
+        name : {'mole_conc', 'mass_conc'}
+            Name of the concentration argument being validated.
+
+        Raises
+        ------
+        ValueError
+            If a mapping omits the declared solvent, if any supplied value is
+            masked, if a positional array does not have shape
+            ``(num_species,)`` or ``(num_points, num_species)``, or if a
+            positional array contains non-real entries.
+        """
+        if isinstance(concentrations, Mapping):
+            if self.ind_solv is not None:
+                solvent_name = self.name_species[self.ind_solv]
+                if solvent_name not in concentrations:
+                    raise ValueError(
+                        f"Bulk-density phase does not automatically re-complete "
+                        f"declared solvent {solvent_name!r} on updatePhase; "
+                        f"include {solvent_name!r} in {name} or construct a new "
+                        f"LiquidPhase with bulk_density."
+                    )
+            if any(np.ma.is_masked(value) for value in concentrations.values()):
+                raise ValueError(
+                    f"{name} updates on a bulk-density phase cannot contain "
+                    "masked values."
+                )
+            return
+
+        if np.ma.is_masked(concentrations):
+            raise ValueError(
+                f"{name} updates on a bulk-density phase cannot contain "
+                "masked values."
+            )
+        supplied = np.asanyarray(concentrations)  # [mol/L] or [kg/m**3]
+        if supplied.ndim not in (1, 2) or supplied.shape[-1] != self.num_species:
+            raise ValueError(
+                f"{name} on a bulk-density phase must have shape "
+                f"({self.num_species},) or (num_points, {self.num_species}) "
+                f"in database species order; got {supplied.shape}."
+            )
+        if supplied.dtype.kind not in 'fiu':
+            raise ValueError(
+                f"{name} on a bulk-density phase must contain real numbers."
+            )
+
+    def _complete_bulk_density_concentrations(
+            self, concentrations: ArrayLike, name: str, name_solv: Optional[str],
+            bulk_density: BulkLiquidDensity) -> np.ndarray:
+        """Complete same-basis concentrations using the reference mass balance.
+
+        Parameters
+        ----------
+        concentrations : array-like or mapping of str to float
+            Species concentrations in [mol/L] or [kg/m**3] according to
+            ``name``, shape ``(num_species,)`` in database order or keyed by
+            species. Ordered vectors require a numeric solvent placeholder
+            such as zero. A mapping may omit the solvent. Any supplied
+            solvent placeholder is overwritten. Solute data must be unmasked.
+        name : {'mole_conc', 'mass_conc'}
+            Concentration basis.
+        name_solv : str
+            Sole solvent species in the property database.
+        bulk_density : BulkLiquidDensity
+            Solution mass density [kg/m**3] at the initial reference state.
+
+        Returns
+        -------
+        numpy.ndarray
+            Complete concentrations in input units and database order,
+            shape ``(num_species,)``. Solute entries retain their values.
+
+        Raises
+        ------
+        ValueError
+            If the solvent, concentration input, or molecular weights are
+            invalid, if the solute mass exceeds the bulk mass per volume,
+            or if the resulting concentration totals are nonfinite or zero.
+        """
+        if not isinstance(name_solv, str) or not name_solv:
+            raise ValueError(
+                "bulk_density requires one named solvent (name_solv)."
+            )
+        if name_solv not in self.name_species:
+            raise ValueError(
+                f"Unknown solvent species {name_solv!r} for bulk_density."
+            )
+        solvent_index = self.name_species.index(name_solv)
+
+        if isinstance(concentrations, Mapping):
+            concentrations = dict(concentrations)
+            if any(np.ndim(value) != 0 for value in concentrations.values()):
+                raise ValueError(f"{name} mapping entries must be scalar for bulk_density.")
+            concentrations[name_solv] = 0  # [mol/L] or [kg/m**3], placeholder
+            if any(np.ma.is_masked(value) for value in concentrations.values()):
+                raise ValueError(f"{name} with bulk_density cannot contain masked solute values.")
+            if any(np.asarray(value).dtype.kind not in 'fiu'
+                   for value in concentrations.values()):
+                raise ValueError(f"{name} with bulk_density must contain real numbers.")
+            concentrations = self._coerce_composition_mapping(concentrations, name)
+        supplied = np.asanyarray(concentrations)  # [mol/L] or [kg/m**3]
+        if supplied.shape != (self.num_species,):
+            raise ValueError(
+                f"{name} with bulk_density must have shape ({self.num_species},) "
+                f"in database species order; got {supplied.shape}."
+            )
+        if supplied.dtype.kind not in 'fiu':
+            raise ValueError(f"{name} with bulk_density must contain real numbers.")
+        solute_mask = np.arange(self.num_species) != solvent_index
+        if np.ma.is_masked(supplied[solute_mask]):
+            raise ValueError(f"{name} with bulk_density cannot contain masked solute values.")
+        # Any remaining mask belongs to the discarded solvent placeholder.
+        completed = np.array(supplied, dtype=float, copy=True)  # [mol/L] or [kg/m**3]
+
+        molar_masses = np.asarray(getattr(self, 'mw', None), dtype=float)  # [g/mol]
+        if (molar_masses.shape != completed.shape
+                or not np.all(np.isfinite(molar_masses))
+                or np.any(molar_masses <= 0)):
+            raise ValueError(
+                "bulk_density requires finite positive molecular weights [g/mol]."
+            )
+
+        with np.errstate(over='ignore'):
+            if name == 'mole_conc':
+                # [mol/L] * [g/mol] = [kg/m**3].
+                solute_mass_conc = (
+                    completed[solute_mask] * molar_masses[solute_mask]
+                )  # [kg/m**3]
+                solvent_mass_conc = bulk_density._solvent_mass_concentration(
+                    solute_mass_conc, from_molar=True
+                )  # [kg/m**3]
+                completed[solvent_index] = (
+                    solvent_mass_conc / molar_masses[solvent_index]
+                )  # [mol/L]
+                total_mole_conc = completed.sum()  # [mol/L]
+                total_mass_conc = np.sum(completed * molar_masses)  # [kg/m**3]
+            else:
+                completed[solvent_index] = bulk_density._solvent_mass_concentration(
+                    completed[solute_mask], from_molar=False
+                )  # [kg/m**3]
+                total_mole_conc = np.sum(completed / molar_masses)  # [mol/L]
+                total_mass_conc = completed.sum()  # [kg/m**3]
+        if not (0 < total_mole_conc < np.inf and 0 < total_mass_conc < np.inf):
+            raise ValueError(
+                "bulk_density requires finite positive total mass and molar concentrations."
+            )
+        return completed
+
+    @property
     def concentration_basis(self) -> bool:
         """Whether the amounts follow the stored concentrations (read-only).
 
@@ -508,18 +743,19 @@ class LiquidPhase(ThermoPhysicalManager):
         -------
         bool
             True when the current composition was supplied as ``mole_conc``
-            [mol/L] or ``mass_conc`` [kg/m**3] without a solvent
-            (``name_solv`` None). Mass [kg], volume [m**3] and moles [mol]
+            [mol/L] or ``mass_conc`` [kg/m**3] as complete concentrations
+            or with the initial solvent entry completed from ``bulk_density``.
+            Mass [kg], volume [m**3] and moles [mol]
             are then related by the inventory density
             ``sum(mass_conc)`` [kg/m**3] and ``sum(mole_conc)`` [mol/L]
             instead of ideal mixing (issue #439). False for fraction inputs
-            and for every ``name_solv`` input.
+            and for the ideal-mixing solvent closure.
 
         Notes
         -----
         The flag is set by the constructor and by :meth:`updatePhase`
-        composition updates: concentrations without a solvent switch it on,
-        fractions or a declared solvent switch it off, and amount-only or
+        composition updates: complete concentrations switch it on, fractions
+        or ideal-mixing solvent closure switch it off, and amount-only or
         intensive-state updates keep it. It is read-only so that it cannot
         disagree with the stored state; consumers that convert this phase's
         own amount to a volume use :meth:`getInventoryDensity`.
@@ -655,11 +891,13 @@ class LiquidPhase(ThermoPhysicalManager):
         -----
         Exactly one of ``mole_conc`` [mol/L], ``mass_conc`` [kg/m**3],
         ``mass_frac`` or ``mole_frac`` [-] is set on entry; the others are
-        derived from it, completing the solvent concentration when
-        ``ind_solv`` is set. The stored ``mass`` [kg], ``vol`` [m**3] and
+        derived from it, completing the solvent concentration only when an
+        ideal-mixing solvent closure applies (``_ideal_solvent_index()`` or
+        ``_solv_mass_frac``). The stored ``mass`` [kg], ``vol`` [m**3] and
         ``moles`` [mol] are then reconciled by ``__set_amounts`` on the
-        concentration basis for concentrations without a solvent, and on
-        the ideal-mixing basis otherwise.
+        concentration basis when concentrations have no ideal-mixing solvent
+        closure (including ``bulk_density`` charges), and on the ideal-mixing
+        basis otherwise.
 
         Raises
         ------
@@ -667,8 +905,9 @@ class LiquidPhase(ThermoPhysicalManager):
             If authoritative concentrations total zero with a positive
             amount; see ``__set_amounts``.
         """
+        ideal_solv_ind = self._ideal_solvent_index()
         has_solvent_closure = (
-            self.ind_solv is not None or self._solv_mass_frac is not None
+            ideal_solv_ind is not None or self._solv_mass_frac is not None
         )
         concentration_basis = (
             (self.mole_conc is not None or self.mass_conc is not None)
@@ -677,7 +916,7 @@ class LiquidPhase(ThermoPhysicalManager):
         if self.mole_conc is not None:
             frac_out = self.conc_to_frac(
                 self.mole_conc,
-                solvent_ind=self.ind_solv,
+                solvent_ind=ideal_solv_ind,
                 solv_mass_frac=self._solv_mass_frac,
             )
             if not has_solvent_closure:
@@ -691,7 +930,7 @@ class LiquidPhase(ThermoPhysicalManager):
         elif self.mass_conc is not None:
             frac_out = self.mass_conc_to_frac(
                 self.mass_conc,
-                solvent_ind=self.ind_solv,
+                solvent_ind=ideal_solv_ind,
                 solv_mass_frac=self._solv_mass_frac,
             )
 
@@ -731,14 +970,20 @@ class LiquidPhase(ThermoPhysicalManager):
 
         Parameters
         ----------
-        mole_conc : array-like, optional
+        mole_conc : array-like or mapping of str to float/array-like, optional
             Species molar concentrations with shape ``(num_species,)``
-            [mol/L]. When the phase declares a solvent, the solvent entry is
-            back-calculated from the mixture volume balance and any value
-            supplied at that index is ignored.
-        mass_conc : array-like, optional
+            [mol/L], or a species-keyed mapping. When the phase uses an
+            ideal-mixing solvent closure (``name_solv`` without
+            ``bulk_density``), the solvent entry is back-calculated from the
+            mixture volume balance and any value supplied at that index is
+            ignored. On a ``bulk_density`` phase, supplied concentrations are
+            authoritative: mappings must include the declared solvent key
+            explicitly and positional arrays must supply every species (zero
+            is treated as a literal zero concentration, not a placeholder).
+        mass_conc : array-like or mapping of str to float/array-like, optional
             Species mass concentrations with shape ``(num_species,)``
-            [kg/m**3], handled like ``mole_conc`` but on a mass basis.
+            [kg/m**3], or a species-keyed mapping, handled like ``mole_conc``
+            but on a mass basis.
         mass_frac : array-like, optional
             Species mass fractions with shape ``(num_species,)`` [-].
         mole_frac : array-like, optional
@@ -778,14 +1023,15 @@ class LiquidPhase(ThermoPhysicalManager):
 
         The amount is set from the first positive value among ``mass``,
         ``vol``, and ``moles``. On the concentration basis (``mole_conc``
-        or ``mass_conc`` without a declared solvent) the inventory densities
+        or ``mass_conc`` without an ideal-mixing solvent closure, including
+        ``bulk_density`` phases) the inventory densities
         ``sum(mass_conc)`` [kg/m**3] and ``sum(mole_conc)`` [mol/L] relate
         them, so ``mole_conc * vol * 1000 == mole_frac * moles``; otherwise
         the ideal-mixing mass density [kg/m**3] and the average molar mass
         [g/mol] do (issue #439). A fraction update switches the phase to the
-        ideal-mixing basis, a concentration update without a solvent to the
-        concentration basis, and an update without a composition keeps the
-        current basis (:attr:`concentration_basis`). Without a positive
+        ideal-mixing basis, a concentration update without an ideal-mixing
+        solvent closure to the concentration basis, and an update without a
+        composition keeps the current basis (:attr:`concentration_basis`). Without a positive
         explicit amount, composition or intensive-state changes conserve
         the stored mass [kg], the liquid inventory integrated by the mass
         balances, and recompute volume [m**3] and moles [mol] from the
@@ -807,27 +1053,40 @@ class LiquidPhase(ThermoPhysicalManager):
         zero points, which hold no material, keep zero mass, volume and
         moles (their fractions are undefined if their composition is zero).
 
-        Solvent handling matches the constructor: ``self.ind_solv`` is
-        compared with ``None`` rather than tested for truth, so a solvent
-        declared as the first species (index ``0``) is honored and the
-        concentration converters' three-value return is unpacked correctly.
+        For phases without ``bulk_density``, solvent handling matches the
+        constructor: ``self.ind_solv`` is compared with ``None`` rather than
+        tested for truth, so a solvent declared as the first species
+        (index ``0``) is honored and the concentration converters' three-value
+        return is unpacked correctly. For phases constructed with
+        ``bulk_density``, ``self.ind_solv`` records the declared solvent
+        without triggering ideal-mixing re-completion: a concentration
+        mapping that omits the declared solvent raises ``ValueError``,
+        combining concentrations with a solvent-blend ``mass_frac`` mapping
+        raises ``ValueError``, and complete positional arrays or mappings
+        including the solvent are applied on the concentration basis.
         A candidate solvent-blend mapping is retained only after composition
         and amount reconciliation succeeds. A rejected candidate leaves the
         previous blend available to later concentration-only updates.
 
         Raises
         ------
+        ValueError
+            On a ``bulk_density`` phase, if a concentration mapping omits the
+            declared solvent, if concentrations are combined with a
+            solvent-blend ``mass_frac`` mapping, if masked values are
+            supplied, or if a positional concentration array has invalid shape
+            or non-real entries.
         PharmaPyValueError
-            If concentrations without a solvent total zero while a positive
-            amount, explicit or retained, is reconciled; or if a per-point
-            amount, explicit or retained, does not have one entry per point
-            of a two-dimensional composition.
+            If concentrations without an ideal-mixing solvent closure total
+            zero while a positive amount, explicit or retained, is reconciled;
+            or if a per-point amount, explicit or retained, does not have one
+            entry per point of a two-dimensional composition.
         MissingPropertyError
             A subclass of ``AttributeError`` and ``ValueError``. As in the
             constructor: if a species with a nonzero fraction or
             concentration in the updated composition has no ``rho_liq``
-            [kg/m**3]; with a solvent closure, the solvent always needs it.
-            Absent species need none.
+            [kg/m**3] when ideal mixing applies; with an ideal-mixing solvent
+            closure, the solvent always needs it. Absent species need none.
         """
 
         explicit_amount = any(_amount_supplied(amount)
@@ -842,6 +1101,11 @@ class LiquidPhase(ThermoPhysicalManager):
         has_single_conc = (mole_conc is not None) ^ (mass_conc is not None)
         solv_mass_frac = None  # [-], candidate solute-free solvent mass fractions
         if has_single_conc and isinstance(mass_frac, Mapping) and mole_frac is None:
+            if getattr(self, '_bulk_density', None) is not None and self.ind_solv is not None:
+                raise ValueError(
+                    "Cannot combine a bulk-density phase's declared solvent "
+                    "with a solvent-blend 'mass_frac' mapping on updatePhase."
+                )
             conc_arg = mole_conc if mole_conc is not None else mass_conc
             if isinstance(conc_arg, Mapping):
                 overlap = set(conc_arg.keys()) & set(mass_frac.keys())
@@ -852,6 +1116,16 @@ class LiquidPhase(ThermoPhysicalManager):
                     )
             solv_mass_frac = dict(mass_frac)
             mass_frac = None
+
+        if getattr(self, '_bulk_density', None) is not None:
+            if mole_conc is not None:
+                self._validate_bulk_density_concentration_update(
+                    mole_conc, 'mole_conc'
+                )
+            elif mass_conc is not None:
+                self._validate_bulk_density_concentration_update(
+                    mass_conc, 'mass_conc'
+                )
 
         mole_conc = self._coerce_composition_mapping(mole_conc, 'mole_conc')
         mass_conc = self._coerce_composition_mapping(mass_conc, 'mass_conc')
@@ -879,17 +1153,19 @@ class LiquidPhase(ThermoPhysicalManager):
             ):
                 solv_mass_frac = self._solv_mass_frac
 
+        ideal_solv_ind = self._ideal_solvent_index()
         has_solvent_closure = (
-            self.ind_solv is not None or solv_mass_frac is not None
+            ideal_solv_ind is not None or solv_mass_frac is not None
         )
-        # Concentrations without a solvent are authoritative; fractions
-        # and solvent-completed concentrations close ideal mixing.
+        # Concentrations without an ideal-mixing solvent closure are
+        # authoritative; fractions and ideal-completed concentrations close
+        # ideal mixing.
         concentration_basis = not has_solvent_closure
         if mole_conc is not None:
             mole_conc = _as_float_array(mole_conc)  # [mol/L]
             frac_out = self.conc_to_frac(
                 mole_conc,
-                solvent_ind=self.ind_solv,
+                solvent_ind=ideal_solv_ind,
                 solv_mass_frac=solv_mass_frac,
             )
             if has_solvent_closure:
@@ -903,7 +1179,7 @@ class LiquidPhase(ThermoPhysicalManager):
             mass_conc = _as_float_array(mass_conc)  # [kg/m**3]
             frac_out = self.mass_conc_to_frac(
                 mass_conc,
-                solvent_ind=self.ind_solv,
+                solvent_ind=ideal_solv_ind,
                 solv_mass_frac=solv_mass_frac,
             )
 
