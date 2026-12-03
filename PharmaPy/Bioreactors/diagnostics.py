@@ -339,7 +339,7 @@ def observation_report(assembly, histories, declaration, observations, *, window
     reports = {}
     for name, field in fields.items():
         times = predicted.measurements[name].x  # [s]
-        measured = observations.measurements[name].values  # [field unit]
+        measured = np.asarray(observations.measurements[name].values, dtype=float)  # [field unit]
         if (measured.shape != times.shape or not np.isfinite(measured).all()
                 or observations.measurements[name].units != predicted.measurements[name].units):
             raise ValueError('observation values and units must match declared predictions')
