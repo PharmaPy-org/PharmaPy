@@ -1,0 +1,131 @@
+"""Independent tests for the capabilities introduced at this stack head."""
+
+from .input_helpers import canonical_input, read_input_json
+import json
+from pathlib import Path
+import numpy as np
+import pytest
+from PharmaPy.Bioreactors import BioreactorUnitConverter as Units, build_bioreactor
+EXAMPLES = Path(__file__).parents[2] / 'examples/bioreactors'
+
+
+def test_arrays_native_phase_properties_and_invalid_values():
+    p = EXAMPLES / 'generic_batch/inputs'
+    assembly = build_bioreactor(canonical_input(read_input_json((p/'case.json')), read_input_json((p/'mechanism.json'))), thermo_path=p/'thermo.json')
+    phase = assembly.phase
+    concentration = np.ones(len(phase.mw)) * .01
+    original = concentration.copy()
+    actual = Units.convert(concentration, 'mol/L', 'kg/m3', molecular_weight_g_mol=phase.mw)
+    np.testing.assert_allclose(actual, phase.conc_to_conc(mole_conc=concentration), rtol=1e-14)
+    np.testing.assert_array_equal(concentration, original)
+    result = Units.convert(concentration, 'mol', 'mol')
+    result[0] = 100.
+    np.testing.assert_array_equal(concentration, original)
+    for bad in (float('inf'), float('nan')):
+        with pytest.raises(ValueError):
+            Units.convert(bad, 'mol', 'mol')
+    with pytest.raises(ValueError):
+        Units.convert(-274., 'degC', 'K')
+
+
+@pytest.mark.parametrize('name', ['generic_batch', 'generic_fed_batch'])
+def test_json_paths_and_mappings_share_native_converter(name):
+    p = (Path(__file__).parent / 'fixtures' if name == 'synthetic_culture' else EXAMPLES) / name / 'inputs'
+    case, mechanism = [read_input_json((p/file)) for file in ('case.json', 'mechanism.json')]
+    before = json.dumps([case, mechanism], sort_keys=True)
+    paths = Units.from_inputs(p/'mechanism.json')
+    mappings = Units.from_inputs(canonical_input(case, mechanism))
+    native = build_bioreactor(canonical_input(case, mechanism), thermo_path=p/'thermo.json').mechanism.unit_converter
+    fields = ('exchange_scale', 'growth_scale', 'product_mass', 'product_scale') if name == 'synthetic_culture' else ('per_second',)
+    for field in fields:
+        assert getattr(paths, field) == getattr(mappings, field) == getattr(native, field)
+    assert json.dumps([case, mechanism], sort_keys=True) == before
+
+
+def test_additional_json_volume_and_amount_units_preserve_initial_state():
+    p = EXAMPLES / 'generic_batch/inputs'
+    case, definition = [read_input_json((p/file)) for file in ('case.json', 'mechanism.json')]
+    original = build_bioreactor(canonical_input(case, definition), thermo_path=p/'thermo.json')
+    case['operation']['initial_volume'] = {'unit': 'mL', 'value': 1000.}
+    definition['state']['species']['unit'] = 'umol'
+    definition['state']['species']['amounts'] = {key: val * 1e6 for key, val in definition['state']['species']['amounts'].items()}
+    converted = build_bioreactor(canonical_input(case, definition), thermo_path=p/'thermo.json')
+    np.testing.assert_allclose(converted.phase.mass_j, original.phase.mass_j, rtol=1e-14)
+    np.testing.assert_array_equal(converted.time_grid, original.time_grid)
+
+
+def test_rate_normalization_minutes_and_overflow():
+    basis = dict(amount_unit='pmol', normalization='gDW', time_unit='min',
+                 biomass_g_per_million_cells=.2)
+    factor, label = Units.rate_basis(basis)
+    assert factor == pytest.approx(288.)
+    assert label == 'pmol/(gDW min)'
+    basis['biomass_g_per_million_cells'] = 1e308  # [gDW/(10^6 cell)]
+    with pytest.raises(ValueError, match='finite'):
+        Units.rate_basis(basis)
+
+
+@pytest.mark.parametrize('amount, normalization, time, content, scale', [
+    ('mol', 'kgDW', 'h', None, 1.),
+    ('mmol', 'gDW', 'h', None, 1.),
+    ('umol', 'gDW', 'h', None, .001),
+    ('nmol', '10^6 cell', 'h', .2, 5e-6),
+    ('pmol', 'cell', 'h', .2, .005),
+    ('mmol', 'gDW', 'day', None, 1.),
+    ('mol', 'kgDW', 'min', None, 1.),
+])
+def test_equivalent_pathway_bases_preserve_native_simulation(amount, normalization, time, content, scale):
+    p = EXAMPLES / 'generic_batch/inputs'
+    case, definition = [read_input_json((p/file)) for file in ('case.json', 'mechanism.json')]
+    case['operation']['runtime']['value'] = .2
+    reference = build_bioreactor(canonical_input(case, definition), thermo_path=p/'thermo.json').solve(verbose=False)[0]
+    exchange = dict(amount_unit=amount, normalization=normalization, time_unit=time)
+    if content is not None:
+        exchange['biomass_g_per_million_cells'] = content
+    definition['model']['pathways']['flux_basis'] = {
+        'exchange': exchange, 'growth': dict(amount_unit='1', normalization='none', time_unit=time)}
+    definition['flux_time_unit'] = '1/' + time
+    definition['model']['pathways']['exchange_matrix'] = [[-10. / scale]]
+    definition['parameters']['rates']['uptake']['nutrient'] = 2. * Units.TIME[time] / 3600. / scale
+    assembly = build_bioreactor(canonical_input(case, definition), thermo_path=p/'thermo.json')
+    actual = assembly.solve(verbose=False)[0]
+    assert Units.from_inputs(canonical_input(case, definition)).exchange_scale == pytest.approx(scale)
+    assert assembly.mechanism.audit_conservation()['flux_basis'] == 'DECLARED'
+    for field in ('mass_j_liquid0', 'biomass_kg_liquid0'):
+        np.testing.assert_allclose(getattr(actual, field), getattr(reference, field), rtol=1e-9, atol=1e-13)
+
+
+def test_cell_and_dry_mass_bases_require_supplied_cell_mass_only_when_crossing():
+    basis = dict(amount_unit='mmol', normalization='gDW', time_unit='h')
+    assert Units.rate_basis(basis, normalization='kgDW', time_unit='h')[0] == 1000.
+    with pytest.raises(ValueError, match='biomass_g_per_million_cells'):
+        Units.rate_basis(basis)
+    basis = dict(amount_unit='nmol', normalization='cell', time_unit='h')
+    with pytest.raises(ValueError, match='biomass_g_per_million_cells'):
+        Units.rate_basis(basis, normalization='kgDW')
+    basis['biomass_g_per_million_cells'] = .2  # [gDW/(10^6 cell)]
+    assert Units.rate_basis(basis, normalization='kgDW', time_unit='h')[0] == pytest.approx(5e9)
+
+
+@pytest.mark.parametrize('exchange, growth', [
+    (dict(amount_unit='nmol', normalization='cell', time_unit='h'),
+     dict(amount_unit='1', normalization='none', time_unit='h')),
+    (dict(amount_unit='mol-C', normalization='kgDW', time_unit='h'),
+     dict(amount_unit='1', normalization='none', time_unit='h')),
+    (dict(amount_unit='mol', normalization='kgDW', time_unit='day'),
+     dict(amount_unit='1', normalization='none', time_unit='h')),
+    (dict(amount_unit='mol', normalization='kgDW', time_unit='h'),
+     dict(amount_unit='mol-C', normalization='kgDW', time_unit='h')),
+])
+def test_ambiguous_or_incompatible_pathway_bases_fail(exchange, growth):
+    with pytest.raises(ValueError):
+        Units(flux_time_unit='1/h', flux_basis=dict(exchange=exchange, growth=growth))
+
+
+def test_rate_scale_population_basis_requires_supplied_mass():
+    source = dict(amount_unit='mmol', normalization='gDW', time_unit='day')
+    target = dict(amount_unit='mmol', normalization='10^6 cell', time_unit='day')
+    with pytest.raises(ValueError, match='biomass_g_per_million_cells'):
+        Units.rate_quantity({'value': 1., 'basis': source}, target)
+    source['biomass_g_per_million_cells'] = .2  # [gDW/(10^6 cell)]
+    assert Units.rate_quantity({'value': 1., 'basis': source}, target) == pytest.approx(.2)

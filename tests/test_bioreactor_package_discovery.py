@@ -9,6 +9,7 @@ import pytest
 
 @pytest.mark.parametrize('module_name', [
     'PharmaPy.Bioreactors',
+    'PharmaPy.Metabolic.pathways',
 ])
 def test_bioreactor_subpackages_ship_with_the_native_package(module_name):
     """Resolve a biological module within the selected PharmaPy installation.

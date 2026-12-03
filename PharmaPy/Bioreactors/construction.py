@@ -22,7 +22,7 @@ from PharmaPy.Phases_Refactored import LiquidPhase
 from PharmaPy.Reactors_Refactored import BatchReactor, SemiBatchReactor, ContinuousReactor
 from PharmaPy.Streams_Refactored import LiquidStream
 
-from .mechanisms import ConfiguredRates, WorkingVolume, DeclaredStreamDensity
+from .mechanisms import ConfiguredRates, PathwayMetabolism, WorkingVolume, DeclaredStreamDensity
 from .input_format import normalize_forward_inputs
 from .numerical import inventory_limits
 from .construction_checks import consistent_quantity, density_contract, reaction_contract
@@ -216,6 +216,56 @@ def _phase(thermo_path, mass_kg, species_amounts, amount_scale, carrier_species,
     return phase
 
 
+def _pathway_mechanism(definition, phase, operation, conditions):
+    """Build a ``PathwayMetabolism`` mechanism from normalized inputs.
+
+    Parameters
+    ----------
+    definition : Mapping
+        Normalized pathway mechanism declaration.
+    phase : LiquidPhase
+        Native phase whose solutes must equal the pathway states.
+    operation : Mapping
+        Case operation section; supplies ``carrier_species``.
+    conditions : Mapping[str, float]
+        Declared operating conditions.
+
+    Returns
+    -------
+    PathwayMetabolism
+        Configured mechanism.
+
+    Raises
+    ------
+    ValueError
+        States do not match the phase, transport is incomplete, or the flux
+        time unit is missing.
+    """
+    model = dict(definition["model"])
+    flux_basis = model.pop('flux_basis', None)
+    rule_graph = model.pop('rule_graph', ())
+    constants = model.pop('constants', {})
+    state = definition["state"]
+    phase_species = set(phase.name_species) - {operation["carrier_species"]}
+    if set(model["state_ids"]) != phase_species:
+        raise ValueError("pathway state_ids must exactly match phase solutes")
+    transport = definition.get("transport")
+    transfers = ()
+    if transport is not None:
+        required = {"species", "kla_per_s", "saturation_mol_m3"}
+        if not required <= set(transport):
+            raise ValueError(f"transport must declare {sorted(required)}")
+        transfers = ({key: transport[key] for key in required},)
+    flux_unit = definition.get("flux_time_unit")
+    if flux_unit is None:
+        raise ValueError("pathway mechanism must explicitly declare flux_time_unit")
+    mechanism = PathwayMetabolism(
+        model, state["biomass_kg"], flux_time_unit=flux_unit,
+        mass_transfer=transfers, flux_basis=flux_basis,
+        rate_provider=definition.get('rate_provider'), rule_graph=rule_graph,
+        constants=constants, conditions=conditions,
+    )
+    return mechanism
 
 
 
@@ -1074,7 +1124,22 @@ def build_bioreactor(case: Mapping, definition: Optional[Mapping] = None,
     state = definition["state"]
     carrier_species = str(operation["carrier_species"])
     mechanism_name = definition["mechanism"]
-    if mechanism_name == 'configured-kinetics':
+    if mechanism_name == "pathway-lp":
+        _require_keys(
+            definition,
+            {"mechanism", "transport", "flux_time_unit", "model", "recipes",
+             "state"},
+            "pathway mechanism input",
+            {'rate_provider'},
+        )
+        if not consistent_quantity(BioreactorUnitConverter.convert(state['liquid_volume_m3'], 'm3', 'L'),
+                                   initial_volume_l):
+            raise ValueError("pathway state volume disagrees with case initial_volume")
+        phase = _phase(
+            thermo_path, mass_kg, state["species_mol"], None,
+            carrier_species, temperature_k, amount_unit="mol",
+        )
+    elif mechanism_name == 'configured-kinetics':
         _require_keys(definition, {'mechanism', 'model', 'parameters', 'recipes', 'state'},
                       'configured kinetic input', {'rate_provider'})
         _require_keys(definition['model'], {'rule_graph', 'species_mass_rates', 'rate_unit'},
@@ -1087,11 +1152,16 @@ def build_bioreactor(case: Mapping, definition: Optional[Mapping] = None,
     density_mechanism, density_report = density_contract(operation, phase)
     conservation_report = reaction_contract(operation.get('conservation'), phase)
     conditions = dict(case["biology"]["conditions"])
-    mechanism = ConfiguredRates(phase, definition['model'], definition['parameters'], conditions,
-                                rate_provider=definition.get('rate_provider'))
+    if mechanism_name == "pathway-lp":
+        mechanism = _pathway_mechanism(definition, phase, operation, conditions)
+    elif mechanism_name == 'configured-kinetics':
+        mechanism = ConfiguredRates(phase, definition['model'], definition['parameters'], conditions,
+                                    rate_provider=definition.get('rate_provider'))
     policy = operation.get("volume_policy", "native")
     if policy not in {"native", "working-volume"}:
         raise ValueError("volume_policy must be native or working-volume")
+    if isinstance(mechanism, PathwayMetabolism) and policy != "working-volume":
+        raise ValueError("auxiliary population/product inventories require volume_policy=working-volume")
     mechanisms = [mechanism]
     if density_mechanism is not None:
         mechanisms.append(density_mechanism)
