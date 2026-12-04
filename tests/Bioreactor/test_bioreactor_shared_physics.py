@@ -1,22 +1,33 @@
-"""Independent tests for the capabilities introduced at this stack head."""
+"""Coupled resource accounting across both biological optimization methods."""
 
 from .input_helpers import canonical_input, read_input_json
+
+import json
 from dataclasses import replace
 from pathlib import Path
+
 import numpy as np
 import pytest
+
 from PharmaPy.Bioreactors import PathwayMetabolism, build_bioreactor
 from PharmaPy.Bioreactors.mechanisms import WorkingVolume
 from PharmaPy.Bioreactors.inventory import LinearInventoryAvailability
 from PharmaPy.DataClasses import IntraPhaseProcess, PhaseRef
 from PharmaPy.IntegratorBackends import FixedStepBackend, ScipyBackend
-from PharmaPy.Metabolic.closures.base import FluxSolution, MetabolicInfeasibleError, MetabolicNumericalError
+from PharmaPy.Metabolic import MetabolicNetworkDefinition, ReactionDefinition
+from PharmaPy.Metabolic.closures.base import FluxSolution, MetabolicEnvironment, MetabolicInfeasibleError, MetabolicNumericalError
+from PharmaPy.Metabolic.closures.reconciled import RateReconciledMFAClosure, ReconciliationTarget
 from PharmaPy.Metabolic.pathways import ConfiguredPathwayModel, PathwayModelDefinition
 from PharmaPy.MultiPhaseVessel import MultiPhaseVessel
 from PharmaPy.Phases_Refactored import LiquidPhase
+
+
 EXAMPLES = Path(__file__).parents[2] / 'examples/bioreactors'
 
 
+
+
+# Real fixture construction and independent qualification helpers.
 def _model(matrix=((-1.,), (-1.,), (0.,))):
     """Construct the real synthetic resource-constrained pathway model.
 
@@ -36,8 +47,7 @@ def _model(matrix=((-1.,), (-1.,), (0.,))):
         parameters={'maximum': 1.}, uptake_constraints=(
             dict(identifier='glucose', type='constant', species='glucose',
                  maximum_parameter='maximum'),))
-
-
+# Public-path regressions, independent balances, and failure qualification.
 @pytest.mark.parametrize('coordinate_scale', [1., 1e10])
 def test_pathway_tie_break_preserves_small_physical_flux(coordinate_scale):
     """Rescaling a pathway coordinate must preserve its physical optimum.
@@ -107,10 +117,51 @@ def test_scheduled_feed_restarts_growth_after_depletion():
     assert after.biomass_kg_liquid0[-1] - 1e-4 == pytest.approx(consumed / 10., rel=1e-6)
 
 
+@pytest.mark.parametrize('scale', [1., 1e-12, 1e12])
+def test_both_closures_use_actual_supply_and_same_inventory_interface(scale):
+    available = LinearInventoryAvailability.boundary(
+        [0.], [[-scale]], [scale * .25])
+    pathway = ConfiguredPathwayModel(_model())
+    p = pathway.solve_fluxes([1., 1., 1.], 1., availability=available)
+    assert p.growth_rate == pytest.approx(.25)
+    network = MetabolicNetworkDefinition('test', '1', ('A',),
+        [ReactionDefinition('uptake', {'A': 1.}, 0., 10.),
+         ReactionDefinition('growth', {'A': -1.}, 0., 10.)], {'growth': 1.}, ('uptake', 'growth'))
+    closure = RateReconciledMFAClosure(network, ())
+    available = LinearInventoryAvailability.boundary([0.], [[-scale, 0.]], [scale * .25])
+    r = closure.solve(MetabolicEnvironment({}),
+        targets=[ReconciliationTarget('uptake', 1., 1.)], internal_scale=1., availability=available)
+    np.testing.assert_allclose(r.fluxes, [.25, .25], atol=1e-7)
+    assert p.diagnostics().keys() - {'source_intervals'} == r.diagnostics().keys()
+    np.testing.assert_allclose(p.diagnostics()['source_intervals']['growth'], [.25, .25], atol=1e-8)
+    assert p.mass_balance_residual_inf is None
+    assert r.mass_balance_residual_inf < 1e-7
+    assert r.inventory_violation_inf < 1e-7
+
+
 def test_impossible_external_drain_is_reported_as_infeasible():
     availability = LinearInventoryAvailability([0.], [[-1.]], [-1.])
     with pytest.raises(MetabolicInfeasibleError):
         ConfiguredPathwayModel(_model()).solve_fluxes([1., 1., 1.], 1., availability=availability)
+
+
+
+
+def test_culture_adaptive_boundary_constrains_growth_and_product_together():
+    p = Path(__file__).parent / 'fixtures/synthetic_culture/inputs'
+    case, definition = [read_input_json((p / name)) for name in ('case.json', 'mechanism.json')]
+    definition['state']['species']['amounts']['nutrient'] = 0.
+    assembly = build_bioreactor(canonical_input(case, definition), thermo_path=p / 'thermo.json')
+    unit = assembly.unit
+    unit.compile_structure()
+    unit.unit_model(0., unit.create_solver_init_states(), limiter_dt=0.)
+    mechanism = assembly.mechanism
+    solution = mechanism.last_solution
+    growth = mechanism.definition.kinetic_outputs['growth_reaction']
+    product = mechanism.definition.product_mapping['reaction']
+    for name in (growth, product):
+        assert abs(solution.fluxes[solution.reaction_ids.index(name)]) < 1e-7
+    assert solution.inventory_violation_inf < 1e-7
 
 
 def test_lexicographic_selection_is_invariant_to_pathway_column_order():
@@ -214,3 +265,63 @@ def test_closed_uptake_screen_flags_free_growth_without_claiming_elemental_balan
     report = mechanism.audit_conservation()
     assert report['closed_uptake']['status'] == 'FAIL'
     assert report['elemental_balance'] == 'NOT_ASSESSED'
+
+
+@pytest.mark.parametrize('capacity, expected', [(10., 5.), (3., 3.)])
+def test_unweighted_culture_matches_analytic_projection(capacity, expected):
+    p = Path(__file__).parent / 'fixtures/synthetic_culture/inputs'
+    case = read_input_json((p / 'case.json'))
+    definition = read_input_json((p / 'mechanism.json'))
+    mechanism = build_bioreactor(canonical_input(case, definition), thermo_path=p / 'thermo.json').mechanism
+    assert mechanism.closure.internal_reaction_ids == ()
+    network = MetabolicNetworkDefinition('projection', '1', ('A',),
+        [ReactionDefinition('uptake', {'A': 1.}, 0., 10.),
+         ReactionDefinition('growth', {'A': -1.}, 0., 10.)],
+        {'growth': 1.}, ('uptake', 'growth'))
+    mechanism.closure = RateReconciledMFAClosure(network, ())
+    availability = LinearInventoryAvailability.boundary([0.], [[-1., 0.]], [capacity])
+    # min (x-1)^2 + (x-9)^2 has x=5, or the physical capacity if smaller.
+    # Relative target bounds would incorrectly exclude this optimum.
+    result = mechanism._solve({'uptake': 1., 'growth': 9.}, availability)
+    np.testing.assert_allclose(result.fluxes, expected, atol=1e-7)
+    assert result.mass_balance_residual_inf < 1e-8
+    assert result.inventory_violation_inf < 1e-8
+    assert mechanism.last_reconciliation_relative_bound is None
+
+
+@pytest.mark.parametrize('policy, bound', [('unknown', None), ('unweighted', 2.5)])
+def test_culture_rejects_ambiguous_reconciliation_policy(policy, bound):
+    p = Path(__file__).parent / 'fixtures/synthetic_culture/inputs'
+    case = read_input_json((p / 'case.json'))
+    definition = read_input_json((p / 'mechanism.json'))
+    definition['model']['reconciliation'].update(
+        reconciliation_policy=policy, reconciliation_relative_bound=bound)
+    with pytest.raises(ValueError, match='reconciliation|relative target bounds'):
+        build_bioreactor(canonical_input(case, definition), thermo_path=p / 'thermo.json')
+
+
+@pytest.mark.parametrize('magnitude', [0., .01, 1., 100., 10000.])
+def test_unweighted_small_feasible_targets_retain_exchange_accuracy(magnitude):
+    p = Path(__file__).parent / 'fixtures/synthetic_culture/inputs'
+    mechanism = build_bioreactor(canonical_input(read_input_json((p / 'case.json')), read_input_json((p / 'mechanism.json'))), thermo_path=p / 'thermo.json').mechanism
+    network = MetabolicNetworkDefinition('small-targets', '1', ('A', 'B', 'C'), [
+        ReactionDefinition('uptake', {'A': 1.}, 0., 1.),
+        ReactionDefinition('conversion', {'A': -1., 'B': 2.}, 0., 1.),
+        ReactionDefinition('sink_a', {'A': -1.}, 0., 1.),
+        ReactionDefinition('sink_b', {'B': -1.}, 0., 1.),
+        ReactionDefinition('exchange', {'B': -1.}, -1., 1.),
+        ReactionDefinition('source', {'C': 1.}, 0., 1.),
+        ReactionDefinition('product', {'C': -1.}, 0., 1.)],
+        {'product': 1.}, ('uptake', 'exchange', 'product'))
+    mechanism.closure = RateReconciledMFAClosure(network, ())
+    targets = dict(zip(('uptake', 'exchange', 'product'), magnitude * np.array([1e-7, -1e-8, 1e-5])))
+    solution = mechanism._solve(targets)
+    actual = [solution.fluxes[solution.reaction_ids.index(name)] for name in targets]
+    # Bound error in the objective's common coordinate, including zero targets.
+    scale = max(max(abs(value) for value in targets.values()), mechanism.target_floor)
+    # SLSQP stops on a squared, scaled residual objective (ftol=1e-15).
+    # A rate error is therefore bounded in square-root objective coordinates;
+    # demanding 1e-8 here exceeded that accuracy contract across SciPy builds.
+    np.testing.assert_allclose(actual, list(targets.values()), rtol=0.,
+                               atol=np.sqrt(1e-15) * scale)
+    assert solution.mass_balance_residual_inf < 1e-10
