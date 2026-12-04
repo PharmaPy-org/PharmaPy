@@ -1,0 +1,147 @@
+"""Direct native inventory, refinement, validity and event-observation checks."""
+
+from copy import deepcopy
+import json
+from pathlib import Path
+import numpy as np
+import pytest
+from PharmaPy.Bioreactors import read_observations
+from PharmaPy.Bioreactors.diagnostics import (inventory_report, refinement_report, validity_report, observation_report)
+from PharmaPy.Bioreactors.verification import run_convergence
+from .direct_helpers import native_case
+
+pytestmark = pytest.mark.integration
+DIRECT_INPUTS = Path(__file__).parents[2] / 'examples/bioreactors/direct_kinetics'
+
+
+# Compare fresh numerical trials against a closed-form material balance.
+@pytest.mark.parametrize('conserved_mass', [None, 1.])  # [kg]; optional known closed-batch total.
+def test_convergence_trials_preserve_analytical_solution_and_failed_settings(conserved_mass):
+    """First-order batch conversion conserves 1 kg; a bad method stays failed."""
+    case = json.loads((DIRECT_INPUTS / 'batch.json').read_text())
+    original = deepcopy(case)
+    times = np.array([0., 900., 1800.])  # [s]; initial, intermediate and terminal states.
+    settings = [{}, {'relative_tolerance': 1e-10}, {'method': 'invalid-method'}]  # [-]; tenfold refinement.
+    records = run_convergence(
+        case, DIRECT_INPUTS / 'thermo.json', settings, report_times=times,
+        reference_index=1, conserved_mass_kg=conserved_mass,
+    )
+    assert [record['status'] for record in records] == ['succeeded', 'succeeded', 'failed']
+    assert records[2]['error_type'] == 'ValueError'
+    assert records[2]['error'] == 'scipy method must be BDF, Radau, LSODA, RK45, RK23 or DOP853'
+    assert records[2]['comparison'] is None
+    assert 'mass_kg' not in records[2]
+    expected_nutrient = .001*np.exp(-times/3600.)  # [kg]; 1 g initially, first-order constant 1/h.
+    for record in records[:2]:
+        nutrient = record['species'].index('nutrient')
+        np.testing.assert_array_equal(record['times_s'], times)
+        # [kg]; 1e-10 absolute budget exceeds the declared 1e-12 local error control.
+        np.testing.assert_allclose(record['mass_kg'][:, nutrient], expected_nutrient, rtol=0., atol=1e-10)
+        np.testing.assert_allclose(record['mass_kg'].sum(axis=1), 1., rtol=0., atol=1e-12)  # [kg]; closed total.
+        if conserved_mass is None:
+            assert record['conservation_error_kg'] is None
+        else:
+            assert record['conservation_error_kg'] <= 1e-12  # [kg]; accumulation roundoff.
+    assert records[0]['comparison']['mass_kg'] <= 1e-10  # [kg]; same independent solution budget.
+    assert records[1]['comparison'] == dict(mass_kg=0., volume_m3=0., temperature_k=0.)
+    assert case == original
+
+
+def test_native_inventory_ledger_accounts_for_feed_and_sample_without_mutation():
+    assembly = native_case(flow=True)
+    histories = assembly.solve()
+    saved = [h.mass_j_liquid0.copy() for h in histories]
+    names = list(assembly.phase.name_species)
+    feed = np.array([.0001 if name == 'nutrient' else .0999 for name in names])/3600.  # [kg/s]
+    ledger = {kind: [np.zeros_like(h.mass_j_liquid0) for h in histories]
+              for kind in ('inlet', 'outlet', 'transfer', 'biological')}
+    ledger['inlet'] = [np.tile(feed, (len(h.time), 1)) for h in histories]
+    initial = np.array([.001 if name == 'nutrient' else .999 for name in names])  # [kg]
+    jump = -(initial + feed*900.) * (.05/1.025)  # [kg]; exact well-mixed sample at 0.25 h
+    budget = np.full(len(names), 1e-10)  # [kg]; much tighter than physical inventories, above ODE roundoff
+    error = np.zeros(len(names))  # [kg]; constant rates integrate exactly
+    result = inventory_report(assembly, histories, ledger=ledger, jumps_kg=[jump],
+        budget_kg=budget, quadrature_error_kg=error,
+        invariants={'mass': dict.fromkeys(names, 1.)}, invariant_budget={'mass': 1e-10})
+    assert result['status'] == 'passed'
+    assert result['invariants']['mass']['status'] == 'passed'
+    wrong_jump = [np.zeros_like(jump)]  # [kg]; intentionally omits the real sample.
+    incorrect = inventory_report(assembly, histories, ledger=ledger, jumps_kg=wrong_jump,
+        budget_kg=budget, quadrature_error_kg=error,
+        invariants={'mass': dict.fromkeys(names, 1.)}, invariant_budget={'mass': 1e-10})
+    assert incorrect['status'] == 'failed'
+    assert incorrect['invariants']['mass']['status'] == 'failed'
+    bad = deepcopy(ledger)
+    bad['inlet'][0][:, names.index('nutrient')] *= 2.
+    assert inventory_report(assembly, histories, ledger=bad, jumps_kg=[jump],
+                            budget_kg=budget, quadrature_error_kg=error)['status'] == 'failed'
+    assert inventory_report(assembly, histories)['status'] == 'not_assessable'
+    assert inventory_report(assembly, histories, ledger=ledger)['status'] == 'not_assessable'
+    assert inventory_report(assembly, histories, ledger=ledger, jumps_kg=[jump],
+        budget_kg=budget, quadrature_error_kg=np.ones(len(names)))['status'] == 'unresolved_quadrature'
+    for before, history in zip(saved, histories):
+        np.testing.assert_array_equal(before, history.mass_j_liquid0)
+
+
+def test_refinement_compares_real_fixed_step_native_solutions():
+    runs = [native_case(rate=1., step=step, fixed=True).solve() for step in (.1, .05, .025)]
+    # First-order discretization of n'=-n: refinement shrinks the actual error.
+    report = refinement_report(*runs, scales={'mass_j_liquid0': [.001, 1.]}, tolerance=.1)
+    assert report['passed']
+    assert report['fields']['mass_j_liquid0']['decreasing']
+    assert not refinement_report(*runs, scales={'mass_j_liquid0': [.001, 1.]}, tolerance=1e-8)['passed']
+    expected = .001*np.exp(-.5)  # [kg], independent exact concentration conversion at constant volume
+    errors = [abs(run[-1].mass_j_liquid0[-1, 0]-expected) for run in runs]  # [kg]
+    assert errors[2] < errors[1] < errors[0]
+    incompatible = deepcopy(runs[2])
+    for history in incompatible:
+        history.mass_j_liquid0 = history.mass_j_liquid0[:, :1]
+    with pytest.raises(ValueError, match='column order and count'):
+        refinement_report(runs[0], runs[1], incompatible,
+                          scales={'mass_j_liquid0': [.001, 1.]}, tolerance=.1)
+
+
+def test_validity_retains_intermediate_violation_and_does_not_mutate_provider():
+    assembly = native_case(rate=4., pulse=True, domain=True)
+    histories = assembly.solve()
+    provider = assembly.mechanism.last_provider_result
+    assert provider.inside_validity_domain
+    report = validity_report(assembly, histories)
+    assert report['status'] == 'outside'
+    assert any(item['time_s'] == 900. for item in report['violations'])
+    assert assembly.mechanism.last_provider_result is provider
+    plain = native_case()
+    assert validity_report(plain, plain.solve())['status'] == 'unspecified'
+
+
+def test_observation_report_matches_times_and_keeps_unobserved_tail_unscored():
+    assembly = native_case(rate=1.)
+    declaration = {'schema_version': 1, 'time_unit': 'h', 'fields': {'substrate': {
+        'species': 'nutrient', 'quantity': 'concentration', 'unit': 'g/L', 'event_side': 'pre',
+        'time_key': 't', 'value_key': 'y'}}}
+    observations = read_observations(declaration, {'substrate': {'t': [0., .25], 'y': [1., np.exp(-.25)]}})
+    histories = assembly.solve(report_times=[0., 900.])
+    report = observation_report(assembly, histories, declaration, observations,
+                                windows={'late': (1200., 1800.)})
+    field = report['fields']['substrate']
+    assert field['metrics']['all']['rmse'] < 1e-8
+    assert field['metrics']['late']['status'] == 'no_observations'
+    assert field['unobserved_tail']
+    assert report['statistical_acceptance'] == 'not_assessed'
+    with pytest.raises(ValueError, match="'all' is reserved"):
+        observation_report(assembly, histories, declaration, observations, windows={'all': (0., 1.)})
+
+
+@pytest.mark.parametrize('side, expected', [('pre', 1.), ('post', 3./1.1)])
+def test_observation_report_preserves_event_side(side, expected):
+    assembly = native_case(pulse=True)
+    declaration = {'schema_version': 1, 'time_unit': 'h', 'fields': {'substrate': {
+        'species': 'nutrient', 'quantity': 'concentration', 'unit': 'g/L', 'event_side': side,
+        'time_key': 't', 'value_key': 'y'}}}
+    # 1 g in 1 L before; add 2 g in 0.1 L, then 3 g in 1.1 L after.
+    observations = read_observations(declaration, {'substrate': {'t': [.25], 'y': [expected]}})
+    histories = assembly.solve(report_times=[900.])
+    field = observation_report(assembly, histories, declaration, observations)['fields']['substrate']
+    assert field['event_side'] == side
+    assert field['metrics']['all']['rmse'] < 1e-8
+    assert field['unobserved_head'] and field['unobserved_tail']

@@ -26,7 +26,20 @@ operation rejects this event during construction, including a zero-dose target.
 Use `stock_to_target` with declared stock composition/density, or a volume-defined
 feed, when the addition must also change native liquid volume.
 
-Direct arbitrary source rules have no implicit elemental closure.
+`read_observations` creates native `Measurement` objects in an `Experiment`.
+Paired observations are stably sorted by time, while original source ordering and
+declarations remain in the experiment's keyword inputs. `sampling_times` and
+`predict_measurements` use exact times and explicit pre/post event sides. Native
+`CalibrationRecord` provides serialization; no separate bioreactor record format
+exists. An unfitted forward record can contain genuine declared parameter seeds
+and no optimizer result. A parameter-free forward record uses an empty parameter
+sequence with no optimizer settings or parameter covariance; estimator
+reconstruction is rejected explicitly. No dummy parameter is required.
+
+`diagnostics` provides represented-inventory accounting, grid refinement,
+observation residuals and declared rate-domain checks. These do not establish
+unrepresented elemental balances, continuous-time validity or external scientific
+validation. Direct arbitrary source rules have no implicit elemental closure.
 This slice is isothermal; pathway optimization, metabolic rate reconciliation and
 thermal extensions are introduced separately.
 
