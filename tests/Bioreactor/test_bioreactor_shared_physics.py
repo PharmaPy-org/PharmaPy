@@ -2,6 +2,7 @@
 
 from .input_helpers import canonical_input, read_input_json
 
+
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -74,7 +75,7 @@ def test_pathway_tie_break_preserves_small_physical_flux(coordinate_scale):
 @pytest.mark.parametrize('backend', ['scipy', 'fixed-step'])
 @pytest.mark.parametrize('acetate', [0., 1e-5])
 def test_missing_uptake_rule_cannot_create_growth_from_empty_resource(backend, acetate):
-    thermo = Path(__file__).parents[2] / 'tests/fixtures/native_four_species.json'
+    thermo = EXAMPLES / 'batch_ecoli_dfba/inputs/thermo.json'
     solute = np.array([.001, acetate, 0.]) * np.array([180.156, 60.052, 31.998]) / 1000.
     phase = LiquidPhase(thermo, mass=1., mass_frac=np.r_[solute, 1.-solute.sum()], verbose=False)
     mechanism = PathwayMetabolism(_model(), 1e-4, flux_time_unit='1/s')
@@ -105,7 +106,7 @@ def test_standalone_pathway_closes_all_exhausted_pools():
 
 def test_scheduled_feed_restarts_growth_after_depletion():
     p = EXAMPLES / 'generic_fed_batch/inputs'
-    case, definition = [read_input_json((p / name)) for name in ('case.json', 'mechanism.json')]
+    case, definition = [read_input_json(p / name) for name in ('case.json', 'mechanism.json')]
     definition['state']['species']['amounts']['nutrient'] = 0.
     assembly = build_bioreactor(canonical_input(case, definition), thermo_path=p / 'thermo.json')
     before, after = assembly.solve(verbose=False)
@@ -145,6 +146,12 @@ def test_impossible_external_drain_is_reported_as_infeasible():
         ConfiguredPathwayModel(_model()).solve_fluxes([1., 1., 1.], 1., availability=availability)
 
 
+def test_transport_capacity_cannot_disagree_with_actual_supply():
+    p = EXAMPLES / 'batch_ecoli_dfba/inputs'
+    case, definition = [read_input_json(p / name) for name in ('case.json', 'mechanism.json')]
+    definition['transport']['kla_per_s'] = 0.
+    with pytest.raises(ValueError, match='actual transport'):
+        build_bioreactor(canonical_input(case, definition), thermo_path=p / 'thermo.json')
 
 
 def test_culture_adaptive_boundary_constrains_growth_and_product_together():
@@ -292,8 +299,8 @@ def test_unweighted_culture_matches_analytic_projection(capacity, expected):
 @pytest.mark.parametrize('policy, bound', [('unknown', None), ('unweighted', 2.5)])
 def test_culture_rejects_ambiguous_reconciliation_policy(policy, bound):
     p = Path(__file__).parent / 'fixtures/synthetic_culture/inputs'
-    case = read_input_json((p / 'case.json'))
-    definition = read_input_json((p / 'mechanism.json'))
+    case = read_input_json(p / 'case.json')
+    definition = read_input_json(p / 'mechanism.json')
     definition['model']['reconciliation'].update(
         reconciliation_policy=policy, reconciliation_relative_bound=bound)
     with pytest.raises(ValueError, match='reconciliation|relative target bounds'):

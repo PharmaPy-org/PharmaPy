@@ -14,7 +14,7 @@ from scipy.integrate import solve_ivp
 
 ROOT = Path(__file__).parents[2]
 EXAMPLE = ROOT / 'examples/bioreactors/ecoli_ye_fed_batch'
-DIRECT = EXAMPLE / 'direct'
+DIRECT = Path(__file__).parents[2] / 'examples/bioreactors/ecoli_ye_fed_batch/direct'
 
 
 # Real fixture construction and independent qualification helpers.
@@ -338,6 +338,19 @@ def test_batch_rejects_continuous_inlet():
     config['recipes'][case['recipe']['name']] = [dict(time=0., event_type='flow', volume_l_h=.1)]
     with pytest.raises(ValueError, match='fed-batch'):
         build_bioreactor(canonical_input(case, config), thermo_path=str(EXAMPLE / 'inputs/thermo.json')).solve()
+
+
+def test_configured_kinetics_accepts_shared_blank_template_sections():
+    from PharmaPy.Bioreactors import build_bioreactor
+    case, config = [read_input_json(DIRECT / 'inputs' / f)
+                    for f in ('case.json', 'mechanism.json')]
+    template = read_input_json(ROOT / 'doc/online_docs/bioreactors/templates/mechanism.json')
+    template['model']['kinetics'].update(config['model']['kinetics'])
+    config['model'] = template['model']
+    original = deepcopy((case, config))
+    assembly = build_bioreactor(canonical_input(case, config), thermo_path=str(EXAMPLE / 'inputs/thermo.json'))
+    assert type(assembly.mechanism).__name__ == 'ConfiguredRates'
+    assert (case, config) == original
 
 
 def test_configured_batch_uses_the_same_builder_and_balances():

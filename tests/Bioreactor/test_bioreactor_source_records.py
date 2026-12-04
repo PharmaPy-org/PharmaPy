@@ -35,7 +35,7 @@ def test_nominal_glucose_profile_is_one_feed_not_a_second_liquid(run):
     assert source['raw_workbook']['columns']['Y:Z'] == 'Glu (Feed [V])'
     assert source['raw_workbook']['columns']['AA:AB'] == 'Glu (Profile)'
     assert channels['Acid']['vals'] == channels['Medium']['vals'] == []
-    folder = EXAMPLE / 'direct/inputs'
+    folder = EXAMPLE / 'reconciliation/inputs'
     if run != 'F10':
         folder = folder / run
     case = read_input_json(folder / 'case.json')

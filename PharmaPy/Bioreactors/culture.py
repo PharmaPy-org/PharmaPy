@@ -55,7 +55,10 @@ class CultureModelDefinition:
         Ordered kinetic rules (``identifier``, ``expression``).
     kinetic_outputs : Mapping
         Rule names for ``growth`` and ``death`` [1/day] and ``exchange_fluxes``
-        (reaction -> rule).
+        (reaction -> rule). Optional ``reported_rates`` maps native output names
+        to ``unit``, ``basis`` and either a kinetic ``rule`` or a post-reconciliation
+        ``expression``. Expressions read ``accepted_flux`` in original network
+        coordinates; neither form adds differential states.
     exchange_mappings, degradation_mappings : tuple of Mapping
         Species-to-reaction coefficients [-] and first-order degradation rules
         [1/day].

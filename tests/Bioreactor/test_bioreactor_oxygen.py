@@ -5,10 +5,11 @@ asymmetric concentrations. Short public solves prove native result replay and
 unchanged carbon trajectories. No dissolved-oxygen/control validation is claimed.
 """
 
-from .input_helpers import canonical_input, read_input_json
+from .input_helpers import canonical_input, build_case, read_input_json
 
 from copy import deepcopy
 import json
+from .input_helpers import read_input_json
 from pathlib import Path
 
 import numpy as np
@@ -143,3 +144,155 @@ def test_oxygen_replay_uses_both_sides_of_a_dilution_event():
                                    expected * concentrations['biomass'], rtol=1e-12)
     assert before.time[-1] == after.time[0]
     assert before.oxygen_uptake_liquid0[-1] > after.oxygen_uptake_liquid0[0]
+
+
+@pytest.mark.parametrize('run', ['F10', 'F11'])
+def test_reconciled_reported_rates_preserve_inventory(run):
+    """Generic reported rules replay through native outputs without changing states."""
+    folder = THERMO.parent.parent / 'reconciliation/inputs'
+    path = folder / ('mechanism.json' if run == 'F10' else 'F11/mechanism.json')
+    config = json.loads(path.read_text())
+    config['operation']['runtime'] = {'unit': 'h', 'value': 0.2}  # [h]; pre-feed replay check.
+    config['recipes'][run] = []
+    plain = deepcopy(config)
+    config['model']['kinetics']['kinetic_outputs']['reported_rates'] = {
+        'glucose_demand': {'rule': 'glucose_flux', 'unit': 'mmol/(gDW h)',
+                           'basis': 'Glucose kinetic target per dry biomass.'}}
+    assembly = build_bioreactor(config, thermo_path=THERMO)
+    history = assembly.solve()[0]
+    baseline = build_bioreactor(plain, thermo_path=THERMO).solve()[0]
+    np.testing.assert_array_equal(history.mass_j_liquid0, baseline.mass_j_liquid0)
+    np.testing.assert_array_equal(history.biomass_kg_liquid0, baseline.biomass_kg_liquid0)
+    np.testing.assert_array_equal(history.vessel_vol, baseline.vessel_vol)
+    index = assembly.phase.name_species.index('glucose')
+    glucose = history.mass_j_liquid0[:, index]/history.vessel_vol.reshape(-1)  # [g/L].
+    p = config['parameters']['coefficients']
+    thermo = json.loads(THERMO.read_text())
+    expected = p['qS_max']*glucose/(p['K_S']+glucose)*1000/thermo['glucose']['mw']  # [mmol/(gDW h)]; 1000 mmol/mol.
+    np.testing.assert_allclose(np.asarray(history.glucose_demand_liquid0).reshape(-1), expected, rtol=1e-12)
+
+
+@pytest.mark.parametrize('backend', ['scipy', pytest.param('assimulo', marks=pytest.mark.assimulo)])
+@pytest.mark.parametrize('run', ['F10', 'F11'])
+def test_reconciled_oxygen_matches_equation_and_preserves_carbon(run, backend):
+    """Native reports match independent Eq19 and preserve all physical states."""
+    if backend == 'assimulo':
+        pytest.importorskip('assimulo.solvers.sundials')
+    folder = THERMO.parent.parent / 'reconciliation/inputs'
+    config = json.loads((folder / ('mechanism.json' if run == 'F10' else 'F11/mechanism.json')).read_text())
+    config['operation']['runtime'] = {'unit': 'h', 'value': 0.2}  # [h]; pre-feed replay.
+    config['numerical']['backend'] = backend
+    if backend == 'assimulo':
+        config['numerical']['jacobian_relative_step'] = None
+        config['numerical']['jacobian_state_scale'] = None
+    config['recipes'][run] = []
+    plain = deepcopy(config)
+    del plain['model']['kinetics']['kinetic_outputs']['reported_rates']
+    assembly = build_bioreactor(config, thermo_path=THERMO)
+    history = assembly.solve()[0]
+    baseline = build_bioreactor(plain, thermo_path=THERMO).solve()[0]
+    for field in ('time', 'mass_j_liquid0', 'biomass_kg_liquid0', 'product_g_liquid0', 'vessel_vol'):
+        np.testing.assert_array_equal(getattr(history, field), getattr(baseline, field))
+    concentrations = {name: history.mass_j_liquid0[:, i]/history.vessel_vol.reshape(-1)
+                      for i, name in enumerate(assembly.phase.name_species)}  # [g/L].
+    expected = _specific_demand(concentrations, config['parameters']['coefficients'])  # [g O2/(gDW h)].
+    np.testing.assert_allclose(history.specific_oxygen_uptake_liquid0.reshape(-1), expected, rtol=1e-12)
+    np.testing.assert_allclose(history.oxygen_uptake_liquid0.reshape(-1), expected*concentrations['biomass'], rtol=1e-12)
+    np.testing.assert_allclose(history.accepted_oxygen_uptake_liquid0.reshape(-1),
+                               expected*concentrations['biomass'], rtol=2e-6, atol=1e-12)
+    assert assembly.mechanism.reported_rates['specific_oxygen_uptake']['unit'] == 'g/(gDW h)'
+    assert assembly.mechanism.reported_rates['oxygen_uptake']['unit'] == 'g/(L h)'
+
+
+def test_reconciled_reporting_reads_population_on_both_event_sides():
+    """Replay uses the accepted auxiliary population rather than live solve state."""
+    config = json.loads((THERMO.parent.parent/'reconciliation/inputs/mechanism.json').read_text())
+    config['operation']['runtime'] = {'unit': 'h', 'value': .2}  # [h]; short withdrawal fixture.
+    config['recipes']['F10'] = [{'event_type': 'sample', 'time': .1,
+                                'volume': {'unit': 'L', 'value': .1}}]  # [h], [L]; remove 10% of initial liquid.
+    kinetics = config['model']['kinetics']
+    kinetics['rule_graph'].append({'identifier': 'population_report', 'expression': {'state': 'biomass_kg'}})
+    kinetics['kinetic_outputs']['reported_rates']['population_report'] = {
+        'rule': 'population_report', 'unit': 'kgDW', 'basis': 'Accepted dry biomass inventory'}
+    config['rate_provider']['output_units']['population_report'] = 'kgDW'
+    histories = build_bioreactor(config, thermo_path=THERMO).solve()
+    assert len(histories) == 2
+    for history in histories:
+        np.testing.assert_array_equal(history.population_report_liquid0, history.biomass_kg_liquid0)
+    np.testing.assert_allclose(histories[1].population_report_liquid0[0],
+                               .9*histories[0].population_report_liquid0[-1], rtol=1e-12)
+
+
+@pytest.mark.parametrize('change, message', [
+    ('rule', 'undeclared rules'), ('unit', 'conflicting'), ('basis', 'named rule, unit and physical basis')])
+def test_reconciled_reporting_rejects_invalid_declarations(change, message):
+    """Reporting cannot invent rules, relabel network units or omit its basis."""
+    config = json.loads((THERMO.parent.parent/'reconciliation/inputs/mechanism.json').read_text())
+    report = {'rule': 'glucose_flux', 'unit': 'mmol/(gDW h)', 'basis': 'Kinetic glucose demand'}
+    report[change] = {'rule': 'absent_rule', 'unit': '1/h', 'basis': ''}[change]
+    config['model']['kinetics']['kinetic_outputs']['reported_rates'] = {'diagnostic': report}
+    with pytest.raises(ValueError, match=message):
+        build_bioreactor(config, thermo_path=THERMO)
+
+
+@pytest.mark.parametrize('backend', ['scipy', pytest.param('assimulo', marks=pytest.mark.assimulo)])
+def test_accepted_flux_report_obeys_active_bound_and_preserves_states(backend):
+    """A zero growth cap separates accepted growth from its positive target."""
+    if backend == 'assimulo':
+        pytest.importorskip('assimulo.solvers.sundials')
+    config = json.loads((THERMO.parent.parent/'reconciliation/inputs/mechanism.json').read_text())
+    config['operation']['runtime'] = {'unit': 'h', 'value': .02}  # [h]; short constrained batch.
+    config['recipes']['F10'] = []
+    config['numerical']['backend'] = backend
+    if backend == 'assimulo':
+        config['numerical']['jacobian_relative_step'] = None
+        config['numerical']['jacobian_state_scale'] = None
+    for reaction in config['network']['reactions']:
+        if reaction['identifier'] == 'growth':
+            reaction['lower'] = reaction['upper'] = 0.  # [1/h]; independently prescribed zero-growth bound.
+    plain = deepcopy(config)
+    reports = config['model']['kinetics']['kinetic_outputs']['reported_rates']
+    reports['accepted_growth'] = {
+        'expression': {'accepted_flux': 'growth'}, 'unit': '1/h',
+        'basis': 'Accepted network growth per hour'}
+    reports['requested_growth'] = {
+        'rule': config['model']['kinetics']['kinetic_outputs']['growth'],
+        'unit': '1/day', 'basis': 'Kinetic growth target per day'}
+    history = build_bioreactor(config, thermo_path=THERMO).solve()[0]
+    baseline = build_bioreactor(plain, thermo_path=THERMO).solve()[0]
+    # The active equality bound fixes growth exactly; atol covers the closure's
+    # documented 2e-7 relative feasibility allowance at its unit growth scale.
+    np.testing.assert_allclose(history.accepted_growth_liquid0, 0., atol=2e-7, rtol=0.)
+    assert np.all(history.requested_growth_liquid0 > 0.)
+    for field in ('time', 'mass_j_liquid0', 'biomass_kg_liquid0', 'vessel_vol'):
+        np.testing.assert_array_equal(getattr(history, field), getattr(baseline, field))
+
+
+def test_accepted_flux_report_rejects_unknown_reaction():
+    config = json.loads((THERMO.parent.parent/'reconciliation/inputs/mechanism.json').read_text())
+    config['model']['kinetics']['kinetic_outputs']['reported_rates']['invalid_flux'] = {
+        'expression': {'accepted_flux': 'absent'}, 'unit': '1/h', 'basis': 'Growth'}
+    with pytest.raises(ValueError, match='unknown accepted flux'):
+        build_bioreactor(config, thermo_path=THERMO)
+
+
+@pytest.mark.parametrize('reverse_reactions', [False, True])
+def test_accepted_oxygen_is_zero_for_a_closed_network_with_positive_targets(reverse_reactions):
+    """Zero reaction bounds imply zero oxygen use despite positive kinetic demand."""
+    config = json.loads((THERMO.parent.parent/'reconciliation/inputs/mechanism.json').read_text())
+    config['operation']['runtime'] = {'unit': 'h', 'value': .02}  # [h]; short closed-network fixture.
+    config['recipes']['F10'] = []
+    for reaction in config['network']['reactions']:
+        reaction['lower'] = reaction['upper'] = 0.  # [declared network flux units]; no accepted reaction.
+    if reverse_reactions:
+        config['network']['reactions'].reverse()
+    assembly = build_bioreactor(config, thermo_path=THERMO)
+    history = assembly.solve()[0]
+    assert np.all(history.oxygen_uptake_liquid0 > 0.)
+    # An exactly fixed zero network has zero oxygen demand, independently of
+    # yield coefficients, reaction order, and the kinetic target magnitude.
+    # The 1e-14 g/(L h) absolute arithmetic budget is stricter than the nominal
+    # 1e-12 report budget: fixed zero fluxes require no integration-error allowance.
+    np.testing.assert_allclose(history.accepted_oxygen_uptake_liquid0, 0., atol=1e-14, rtol=0.)
+    np.testing.assert_allclose(history.biomass_kg_liquid0, config['state']['biomass_kg'],
+                               rtol=1e-12, atol=0.)  # Integration roundoff; no growth or withdrawal.

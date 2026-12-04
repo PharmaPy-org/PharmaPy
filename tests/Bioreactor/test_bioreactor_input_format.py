@@ -1,5 +1,7 @@
 """The shared forward template preserves native model inputs and behavior."""
 
+from .input_helpers import canonical_input, build_case, read_input_json
+
 from .input_helpers import canonical_input, read_input_json
 
 import json
@@ -16,7 +18,7 @@ from PharmaPy.Bioreactors.construction import _apply_material_event
 
 ROOT = Path(__file__).parents[2]
 EXAMPLES = ROOT / "examples/bioreactors"
-NAMES = ("synthetic_culture", "generic_batch", "generic_fed_batch")
+NAMES = ("batch_ecoli_dfba", "synthetic_culture", "generic_batch", "generic_fed_batch")
 
 
 
@@ -104,23 +106,46 @@ def test_invalid_stock_is_rejected_without_changing_inventory(stock):
 
 
 def test_all_examples_use_the_same_ordered_forward_template():
+    """Require the common user setup order in every canonical example."""
     template = ROOT / "doc/online_docs/bioreactors/templates"
-    case, model, thermo = [read_input_json((template / file))
+    case, model, thermo = [read_input_json(template / file)
                            for file in ("case.json", "mechanism.json", "thermo.json")]
     for name in NAMES:
         configured_case, configured_model, properties = _load(name)
         assert list(configured_case) == list(case)
         for field in ("biology", "numerics", "operation", "recipe"):
             assert list(configured_case[field]) == list(case[field])
-        assert list(configured_model) == list(model)
+        expected_order = list(model)
+        assert list(configured_model) == expected_order
         for field in ("model", "state"):
             assert list(configured_model[field]) == list(model[field])
         for species in properties.values():
             assert list(species) == list(next(iter(thermo.values())))
 
 
+@pytest.mark.parametrize('folder', [
+    'Doyle_Exercise_4_15/inputs', 'batch_ecoli_dfba/inputs',
+    'ecoli_ye_fed_batch/reconciliation/inputs',
+    'ecoli_ye_fed_batch/reconciliation/inputs/F11',
+])
+def test_runnable_templates_follow_user_setup_order(folder):
+    document = json.loads((EXAMPLES / folder / 'mechanism.json').read_text())
+    assert list(document) == [
+        'schema_version', '$comment', 'mechanism', 'operation', 'state',
+        'parameters', 'model', 'network', 'rate_provider', 'transport',
+        'flux_time_unit', 'recipes', 'numerical',
+    ]
+
+
 @pytest.mark.parametrize("name", NAMES)
 def test_standard_inputs_preserve_ownership_and_reject_compiled_reentry(name):
+    """Preserve input ownership and reject compiled sections at the public boundary.
+
+    Parameters
+    ----------
+    name : str
+        Canonical example or synthetic fixture to construct.
+    """
     case, definition, _ = _load(name)
     before = deepcopy((case, definition))
     legacy_case, legacy_definition = normalize_forward_inputs(canonical_input(case, definition))
