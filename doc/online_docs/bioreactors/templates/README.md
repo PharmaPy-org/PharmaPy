@@ -5,7 +5,7 @@ These are **blank templates**, not runnable examples. Follow `guide.json` to fil
 them, or use a populated example as a starting point. The guide is documentation,
 not a runtime input.
 
-The combined mechanism uses schema version 3 only; thermo retains the native PharmaPy
+The combined mechanism uses schema version 3; thermo retains the native PharmaPy
 species-property format. The shared structure applies to all three mechanism families.
 Species identifiers, coefficients, equations, matrices, and record-list lengths
 are user inputs. The format does not infer missing biology or material data.
@@ -27,15 +27,7 @@ fill `model.kinetics.rule_graph`, `species_mass_rates`, and `rate_unit`; leave
 network, transport and flux_time_unit null. Leave rate_provider null for default direct kinetics, or declare a provider to substitute outputs. Pathway models also accept providers for explicitly selected uptake constraints; see ../USER_GUIDE.md. Leave inactive sections blank or
 `{}` and inactive scalar values null. Initial species amounts share
 `state.species.unit` and `state.species.amounts`; initial volume is specified only
-in `operation.initial_volume`. Null means absent, not a physical zero. Pathway
-and reconciled auxiliary populations require explicit `working-volume`; omitted
-mixture density uses native properties for initial consistency, not carrier
-density. See the user guide for represented-pool and density assumptions.
-
-Scalar recipe times require `operation.recipe.time_unit`; explicit time quantities
-use their own unit. Numerical step units never supply a physical time unit.
-Use `volume`, `volume_flow`, `density` and `target_concentration` as `{unit, value}`
-quantities, and `concentrations` as `{unit, values}`. Events after runtime fail.
+in `operation.initial_volume`. Null means absent, not a physical zero.
 
 Feed and stock records can declare `composition` as `supplied`, `nutrient-free`,
 or `unknown`. Supplied means the concentration map is complete; unlisted solutes
@@ -84,8 +76,7 @@ Converting between cell count and dry biomass requires an explicitly supplied
 `biomass_g_per_million_cells` in the relevant rate record. No such property is
 needed for gDW-to-kgDW or cell-to-million-cell conversions. Carbon-based product
 or biomass conversion requires the existing explicit composition/content fields;
-no standard cell mass or carbon content is assumed. Empty declarations preserve
-existing behavior and its reported qualifications; they do not certify the basis.
+no standard cell mass or carbon content is assumed. Empty declarations retain the legacy conversion basis.
 
 `build_bioreactor` automatically uses `BioreactorUnitConverter` for biological
 source factors and JSON time/volume/initial molecular amounts. No additional user input
@@ -131,10 +122,9 @@ and growth normalization; the converter cannot derive the biological normalizati
 
 `assembly.diagnostics(histories)` provides common conservation and optimization
 sections. A pathway closed-uptake screen is not a full elemental balance. The
-optimization section reports only the last evaluated closure. Pathways expose
-primary-optimum exchange/growth intervals even when a deterministic or explicit
-secondary policy selects one vector. Numerical selection is not evidence of
-a unique biological prediction.
+optimization section reports only the last evaluated closure. Primary-optimum
+exchange/growth intervals expose source ambiguity even when a deterministic or
+explicit secondary policy selects one vector; the selected vector is one member of that set.
 
 For metabolic networks, optional `representation` (`reduced` or `chemical`) and
 `exchange_roles` declare scope and boundary assumptions. These fields do not alter
@@ -198,8 +188,7 @@ uptake-positive reaction named `resource_uptake`:
 }
 ```
 
-This illustrates configuration syntax, not a universal death law. The user must
-supply and justify the uptake requirement, sensitivity, resource roles and sign
+Supply the uptake requirement, sensitivity, resource roles and sign
 conventions. Equivalent resources can be combined using supplied coefficients.
 No requirement, threshold, capacity or cell composition is inferred automatically.
 
@@ -229,8 +218,7 @@ values, including intermediate rules that expose concentrations or cell density:
 "extrapolation": "error"
 ```
 
-Bounds use that rule's units. The example bound is illustrative, not a recommended
-cell-density limit. `error` rejects out-of-domain evaluations; `allow` preserves
+Bounds use that rule's units. Choose bounds for the modeled process. `error` rejects out-of-domain evaluations; `allow` preserves
 the calculated rates but marks provider validity false. Bounds are not clamps or
 biological constraints. They apply to solver stage evaluations as well as saved
 states; they do not locate domain-boundary events. Omitting the domain preserves

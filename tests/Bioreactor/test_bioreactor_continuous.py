@@ -5,9 +5,8 @@ sterile feed=10 mmol/L. No maintenance, death, gas transfer or retention.
 Core uses SciPy; generated thermo inputs and records stay in tmp_path.
 """
 
-from .input_helpers import canonical_input, build_case, read_input_json
-
 from .input_helpers import canonical_input, read_input_json
+
 import json
 from pathlib import Path
 
@@ -65,8 +64,15 @@ def continuous_inputs(tmp_path, dilution=0.1, closure='pathway-lp', growth=True)
         path = INPUTS / 'thermo.json'
         if growth:
             model['parameters']['affinities']['nutrient'] = 1.  # [mol/m3] = [mmol/L]
-            model['model']['pathways']['uptake_constraints'][0].update(
-                type='monod', half_saturation_parameter='affinities.nutrient')
+            # This analytical fixture selects native Monod constraints explicitly;
+            # the shipped generic batch now uses the optional provider route.
+            model['rate_provider'] = None
+            model['model']['pathways'].pop('rule_graph')
+            model['model']['pathways']['uptake_constraints'][0] = {
+                'identifier': 'nutrient_uptake', 'type': 'monod', 'species': 'nutrient',
+                'maximum_parameter': 'rates.uptake.nutrient',
+                'half_saturation_parameter': 'affinities.nutrient',
+                'mass_transfer_parameter': None, 'saturation_parameter': None}
     return case, model, path
 
 

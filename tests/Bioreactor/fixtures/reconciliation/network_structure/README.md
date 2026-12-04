@@ -100,8 +100,8 @@ above 1e-6. Tightening the existing stopping tolerance to 1e-12 resolves these
 failures without changing the mathematical problem, constraints or interface.
 This is the only shared runtime change for Network structure. The inner tolerance is not
 currently a JSON option; changing ODE tolerances cannot correct a static QP error.
-Acceptance criteria were not loosened. Broader regression results and any open
-failures are recorded in `PharmaPy/Bioreactors/TECHNICAL_SUMMARY.md#qualification-and-limits`.
+Acceptance criteria were not loosened. The shared numerical contracts are
+documented in `doc/online_docs/bioreactors/USER_GUIDE.md`.
 
 This verifies the stated unweighted branching configurations. It does not prove
 all networks, weighted policies, growing-population depletion, off-grid transition

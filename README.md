@@ -40,6 +40,6 @@ Read our [documentation](https://pharmapy-org.readthedocs.io/en/latest/) or chat
 See [the bioreactor examples](examples/bioreactors/README.md) for batch, fed-batch and synthetic chemostat
 models, reduced-pathway dFBA, and rate reconciliation using native PharmaPy vessels.
 The selected baseline is E. coli yeast-extract fed-batch F10/F11.
-[Scope and limitations](PharmaPy/Bioreactors/TECHNICAL_SUMMARY.md) distinguish
-forward-model qualification from remaining shared-record integration and scientific-review work.
+The [user guide](doc/online_docs/bioreactors/USER_GUIDE.md) covers configuration,
+native observations and estimation, and numerical verification.
 Generated outputs and published comparison figures are excluded.

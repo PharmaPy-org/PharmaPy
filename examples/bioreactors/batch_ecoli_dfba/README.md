@@ -1,7 +1,5 @@
 # Native E. coli batch dFBA
 
-[Scientific sources, packaged evidence, and validation limitations](documentation/README.md).
-
 Reproduces the qualitative diauxic-growth behavior reported by Mahadevan et al.
 (2002) using a native `LiquidPhase`, arbitrary-pathway `PathwayMetabolism`, and
 native `BatchReactor`. All pathway identities, coefficients, constraints, state,
@@ -13,7 +11,7 @@ Run Steps 1–6 of [workflow.ipynb](workflow.ipynb) for forward simulation.
 ## Input field guide: reduced-pathway template
 
 Use this runnable example as a starting configuration, not as a universal
-E. coli parameter set. See the [source notes](documentation/README.md) for
+E. coli parameter set. See the [source notes](#scientific-source) for
 literature provenance, reconstruction assumptions, and validation limitations.
 
 Read `inputs/mechanism.json` from top to bottom in setup order:
@@ -49,4 +47,30 @@ Concentrations use the recorded volume, and feed boundaries retain pre/post rows
 
 Numerical checks belong to the test suite. Published panels and historical
 comparison figures are excluded. Consult the linked original paper for qualitative
-comparison; generated trajectories do not establish experimental validation.
+comparison.
+
+## Kinetics selection
+
+The shipped empirical uptake capacity is defined in `model.pathways.rule_graph` and connected by a `type: "provider"` constraint. Select its `relationship` and fill the required inputs; constant capacities use a parameter expression. Set `parameters.corrections.theta` to change the optional correction. Native `constant`, `monod`, and `transfer-cap` constraints remain supported; switching back to them also requires removing unused provider bindings. The oxygen transfer cap remains a native constraint.
+
+Step 2 lists available forms through `relationship_catalog()`. See
+[named relationship inputs](../../../doc/online_docs/bioreactors/USER_GUIDE.md#select-a-named-relationship).
+
+### Neutral kinetic correction
+
+Set `parameters.corrections.theta` to change the correction; zero preserves
+the baseline. See the [shared correction contract](../../../doc/online_docs/bioreactors/USER_GUIDE.md#optional-configurable-kinetic-correction)
+for the equation, scales and pathway bindings.
+
+## Scientific source
+
+Radhakrishnan Mahadevan, Jeremy S. Edwards, and Francis J. Doyle III (2002),
+*Dynamic Flux Balance Analysis of Diauxic Growth in Escherichia coli*,
+Biophysical Journal **83**, 1331–1340.
+[Original paper](https://doi.org/10.1016/S0006-3495(02)73903-9).
+
+This reduced-pathway example targets Figure 4's relaxed-flux-rate
+static-optimization formulation. Figure 5's rate-constrained case and
+full-horizon dynamic optimization are different formulations. The packaged
+mechanism and thermo inputs define the reconstruction; experimental trajectories
+and published panels are not included.
