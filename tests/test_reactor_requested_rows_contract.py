@@ -11,24 +11,7 @@ import pytest
 from PharmaPy.Commons import _requested_rows
 
 
-pytestmark = pytest.mark.unit
-
-
-@pytest.fixture(params=['reactor', 'crystallizer'])
-def unit_label(request: pytest.FixtureRequest) -> str:
-    """Name each native consumer of the shared sample-selection contract.
-
-    Parameters
-    ----------
-    request : pytest.FixtureRequest
-        Selects the reactor or crystallizer consumer label.
-
-    Returns
-    -------
-    str
-        Reactor or crystallizer label used in omission diagnostics.
-    """
-    return request.param
+pytestmark = [pytest.mark.unit, pytest.mark.parametrize('unit_label', ['reactor', 'crystallizer'])]
 
 
 @pytest.mark.parametrize('reported,span', [
@@ -36,6 +19,17 @@ def unit_label(request: pytest.FixtureRequest) -> str:
     ([], 'no times'),
 ])
 def test_missing_output_has_version_independent_times_and_recovery_guidance(reported, span, unit_label):
+    """Reject omitted samples with the consumer's actionable diagnostic.
+
+    Parameters
+    ----------
+    reported : list of float
+        Returned solver times [s], including the empty-history case.
+    span : str
+        Expected description of the returned time span [s].
+    unit_label : str
+        Native consumer named in the diagnostic.
+    """
     # [s], a missing interior point or a genuinely empty solver history.
     with pytest.raises(ValueError) as error:
         _requested_rows(np.asarray(reported), [2.], unit_label)
@@ -49,6 +43,13 @@ def test_missing_output_has_version_independent_times_and_recovery_guidance(repo
 
 
 def test_exact_multiscale_mapping_preserves_order_and_replicates(unit_label):
+    """Preserve exact time order and repeated samples across time scales.
+
+    Parameters
+    ----------
+    unit_label : str
+        Native consumer named in diagnostic messages.
+    """
     reported = np.array([0., 1e-12, 2e-12, 2e-12, 3600.])  # [s]
     requested = np.array([2e-12, 0., 2e-12, 2e-12, 1e-12, 0., 3600.])  # [s]
     np.testing.assert_array_equal(_requested_rows(reported, requested, unit_label),
@@ -56,6 +57,13 @@ def test_exact_multiscale_mapping_preserves_order_and_replicates(unit_label):
 
 
 def test_neighbouring_float_is_not_a_reported_sample(unit_label):
+    """Reject a requested time one representable increment off the grid.
+
+    Parameters
+    ----------
+    unit_label : str
+        Native consumer named in the omission error.
+    """
     reported = np.array([0., 1., 3600.])  # [s]
     requested = np.nextafter(1., 2.)  # [s], one representable step after 1 s
     with pytest.raises(ValueError, match='Requested time 1.0000000000000002 s'):
