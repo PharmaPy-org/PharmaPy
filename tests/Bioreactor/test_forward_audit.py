@@ -1,11 +1,8 @@
-"""Independent tests for the capabilities introduced at this stack head."""
+"""Independent pathway objective scaling, source ranges and ambiguity checks."""
 
 import numpy as np
 import pytest
 from PharmaPy.Metabolic.pathways import ConfiguredPathwayModel, PathwayModelDefinition
-
-# Retain this import path for existing forward-record consumers.
-from .direct_helpers import native_case
 
 pytestmark = pytest.mark.integration
 

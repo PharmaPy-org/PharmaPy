@@ -13,7 +13,7 @@ import pytest
 from PharmaPy.Bioreactors import build_bioreactor
 from tests.Bioreactor.test_bioreactor_adaptive_inventory import configured_case, EXAMPLE
 from tests.Bioreactor.test_bioreactor_thermal import thermal_case
-from tests.Bioreactor.test_forward_audit import native_case
+from tests.Bioreactor.direct_helpers import native_case
 
 
 # Explicit synthetic compositions isolate property and event contracts.
