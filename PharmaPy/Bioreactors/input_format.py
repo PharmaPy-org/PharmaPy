@@ -6,6 +6,19 @@ from .BioreactorUnitConverter import BioreactorUnitConverter
 from .relationships import expand_relationships
 
 
+PATHWAY_FIELDS = (
+    "state_ids", "pathway_ids", "exchange_matrix", "growth_coefficients",
+    "objective_coefficients", "uptake_constraints", "pathway_bound_rules",
+    "depletion_tolerance", "problem_name", "flux_basis", "rule_graph", "constants",
+    "secondary_optimization",
+)
+CULTURE_FIELDS = (
+    "extracellular_species", "internal_reactions", "rule_graph", "kinetic_outputs",
+    "exchange_mappings", "degradation_mappings", "product_mapping", "constants",
+    "normalization_exclusions", "condition_bounds", "reconciliation_relative_bound",
+    "reconciliation_bound_increment", "untargeted_exchanges", "parameter_corrections",
+    "problem_name", "flux_basis", "reconciliation_policy", "reconciliation_scaling",
+)
 MECHANISM_FIELDS = (
     "schema_version", "mechanism", "parameters", "model", "network",
     "rate_provider", "transport", "flux_time_unit", "recipes", "state",
@@ -14,11 +27,21 @@ NUMERICAL_FIELDS = (
     "backend", "step", "relative_tolerance", "absolute_tolerance", "maximum_step",
     "jacobian_relative_step", "jacobian_state_scale",
 )
+UPTAKE_FIELDS = (
+    "identifier", "type", "species", "maximum_parameter",
+    "half_saturation_parameter", "mass_transfer_parameter", "saturation_parameter",
+)
 PARAMETER_GROUPS = (
     "rates", "affinities", "yields", "maintenance", "responses",
     "coefficients", "corrections",
 )
+KINETIC_FIELDS = (
+    "extracellular_species", "rule_graph", "kinetic_outputs", "exchange_mappings",
+    "degradation_mappings", "product_mapping", "constants", "condition_bounds",
+    "flux_basis",
+)
 DIRECT_FIELDS = ('rule_graph', 'species_mass_rates', 'rate_unit', 'constants', 'reported_rates')
+RECONCILIATION_FIELDS = tuple(key for key in CULTURE_FIELDS if key not in KINETIC_FIELDS)
 STATE_FIELDS = (
     "species", "biomass_kg", "viable_cells_million", "dead_cells_million",
     "product_g", "integral",
@@ -93,43 +116,14 @@ def _provider_input(value):
     -------
     object
         Rule-graph mapping without blank fields, or the original value.
-
-    Raises
-    ------
-    ValueError
-        A rule-graph declaration contains unsupported fields.
     """
     if not isinstance(value, dict) or value.get("type") != "rule-graph":
         return value
     allowed = {'type', 'output_units', 'identifier', 'version', 'validity_domain', 'extrapolation'}
-    unknown = set(value) - allowed
-    if unknown:
-        raise ValueError(f'unsupported rule-graph provider fields: {sorted(unknown)}')
+    if set(value) - allowed:
+        raise ValueError(f'unsupported rule-graph provider fields: {sorted(set(value) - allowed)}')
     result = {key: item for key, item in value.items() if not _blank(item)}
     return result
-
-
-def _keys(value, fields, name):
-    """Require a mapping to contain exactly the declared fields.
-
-    Parameters
-    ----------
-    value : object
-        Candidate mapping.
-    fields : Iterable[str]
-        Required field names.
-    name : str
-        Section label for error messages.
-
-    Raises
-    ------
-    ValueError
-        ``value`` is not a mapping, or its keys differ from ``fields``.
-    """
-    if not isinstance(value, dict) or set(value) != set(fields):
-        unknown = sorted(set(value) - set(fields)) if isinstance(value, dict) else []
-        detail = f"; unsupported {unknown}" if unknown else ""
-        raise ValueError(f"{name} requires exactly {list(fields)}{detail}")
 
 
 def _numerical_keys(value, name):
@@ -159,6 +153,27 @@ def _numerical_keys(value, name):
         raise ValueError('inventory_acceptance must be a nonempty state mapping')
 
 
+def _keys(value, fields, name):
+    """Require a mapping to contain exactly the declared fields.
+
+    Parameters
+    ----------
+    value : object
+        Candidate mapping.
+    fields : Iterable[str]
+        Required field names.
+    name : str
+        Section label for error messages.
+
+    Raises
+    ------
+    ValueError
+        ``value`` is not a mapping, or its keys differ from ``fields``.
+    """
+    if not isinstance(value, dict) or set(value) != set(fields):
+        unknown = sorted(set(value) - set(fields)) if isinstance(value, dict) else []
+        detail = f"; unsupported {unknown}" if unknown else ""
+        raise ValueError(f"{name} requires exactly {list(fields)}{detail}")
 
 
 def _active(value, fields, name):
@@ -232,8 +247,11 @@ def normalize_forward_inputs(document: dict, definition=None) -> tuple[dict, dic
     numerical = declaration.pop('numerical')
     _numerical_keys(numerical, 'numerical')
     kind = declaration['mechanism']
-    sections = {'pathways': (), 'kinetics': DIRECT_FIELDS, 'reconciliation': ()}
-    selected_sections = {'configured-kinetics': {'kinetics'}}
+    sections = {'pathways': PATHWAY_FIELDS,
+                'kinetics': tuple(dict.fromkeys((*KINETIC_FIELDS, *DIRECT_FIELDS))),
+                'reconciliation': RECONCILIATION_FIELDS}
+    selected_sections = {'pathway-lp': {'pathways'},
+                         'configured-kinetics': {'kinetics'}}
     if kind not in selected_sections:
         raise ValueError(f'unsupported biological mechanism {kind!r}')
     _keys(declaration['model'], sections, 'model sections')
@@ -251,7 +269,7 @@ def normalize_forward_inputs(document: dict, definition=None) -> tuple[dict, dic
                 raise ValueError(f'inactive model.{name} must be empty')
             continue
         if name == 'kinetics':
-            fields = DIRECT_FIELDS
+            fields = DIRECT_FIELDS if kind == 'configured-kinetics' else KINETIC_FIELDS
         for key, value in section.items():
             if key not in fields and not _blank(value):
                 raise ValueError(f'inactive model.{name}.{key} must be empty')
@@ -262,8 +280,23 @@ def normalize_forward_inputs(document: dict, definition=None) -> tuple[dict, dic
     _keys(state['species'], ('unit', 'amounts'), 'initial species amounts')
     if not isinstance(state['species']['amounts'], dict):
         raise ValueError('initial species amounts must be a mapping')
-    state = _active(state, {'species'}, 'state')
-    inactive = ('network', 'transport', 'flux_time_unit')
+    if kind == 'configured-kinetics':
+        state = _active(state, {'species'}, 'state')
+        inactive = ('network', 'transport', 'flux_time_unit')
+    else:
+        unit = state['species']['unit']
+        if unit not in BioreactorUnitConverter.MOLAR:
+            raise ValueError('initial species amount unit must be a supported molecular amount')
+        target = 'mol' if kind == 'pathway-lp' else 'mmol'
+        factor = BioreactorUnitConverter.convert(1., unit, target)  # [target amount / declared amount]
+        amounts = {name: value * factor for name, value in state['species']['amounts'].items()}  # [mol or mmol]
+        volume = operation['initial_volume']  # [declared volume unit]
+        liters = BioreactorUnitConverter.convert(volume['value'], volume['unit'], 'L')  # [L]
+        if kind == 'pathway-lp':
+            _active(state, {'species', 'biomass_kg'}, 'state')
+            state = dict(biomass_kg=state['biomass_kg'], liquid_volume_m3=liters / 1000., species_mol=amounts)
+            model['parameters'] = parameters
+            inactive = ('network',)
     for key in inactive:
         if not _blank(declaration[key]):
             raise ValueError(f'inactive {key} must be empty for {kind}')
@@ -273,10 +306,17 @@ def normalize_forward_inputs(document: dict, definition=None) -> tuple[dict, dic
         if key not in inactive:
             result[key] = declaration[key]
     result['rate_provider'] = _provider_input(declaration['rate_provider'])
-    result['parameters'] = parameters
+    if kind != 'pathway-lp':
+        result['parameters'] = parameters
     if model.get('rule_graph') is not None:
         model = expand_relationships(model, parameters)
         result['model'] = model
+    if kind == 'pathway-lp':
+        for rule in model['uptake_constraints']:
+            _keys(rule, ('identifier', 'type', 'species', 'output')
+                  if rule.get('type') == 'provider' else UPTAKE_FIELDS, 'uptake constraint')
+        model['uptake_constraints'] = [{key: value for key, value in rule.items() if value is not None}
+                                       for rule in model['uptake_constraints']]
     case = dict(biology=dict(conditions=conditions, mechanism=kind),
                 numerics={key: value for key, value in numerical.items() if not _blank(value)},
                 operation=operation, recipe=recipe)

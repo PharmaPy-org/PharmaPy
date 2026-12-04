@@ -15,11 +15,46 @@ import numpy as np
 from PharmaPy.DataClasses import StateKey, StateVariable, TransferResult
 from PharmaPy.Mechanisms import Mechanism
 from PharmaPy.Phases_Refactored import LiquidPhase
+from PharmaPy.Metabolic.pathways import (
+    ConfiguredPathwayModel,
+    PathwayModelDefinition,
+)
+
 from .culture import _validate_graph
 from .BioreactorUnitConverter import BioreactorUnitConverter
+from .inventory import LinearInventoryAvailability
 from .rate_providers import RateProviderResult, build_rate_provider
 
 
+# Keep auxiliary biological inventories separate from native liquid mass.
+def biological_volume(phase: LiquidPhase) -> float:
+    """Require a declared volume for populations outside the liquid inventory.
+
+    Parameters
+    ----------
+    phase : LiquidPhase
+        Native liquid phase with an explicit WorkingVolume mechanism.
+
+    Returns
+    -------
+    float
+        Physical working volume [m3], shared by every concentration consumer.
+
+    Raises
+    ------
+    ValueError
+        WorkingVolume is absent. Native mass/density volume cannot account for
+        separately stored biomass, cell counts or product mass.
+
+    Notes
+    -----
+    This volume convention does not add auxiliary mass to native thermal
+    holdup or establish elemental conservation. Those require declared
+    population mass and properties, not an assumed cell density.
+    """
+    if phase.get_mechanism(WorkingVolume) is None:
+        raise ValueError('auxiliary population/product inventories require WorkingVolume')
+    return float(phase.vol)
 
 
 # Preserve declared stream density and physical working-volume behavior.
@@ -141,6 +176,30 @@ class DeclaredStreamDensity(Mechanism):
             self.density = mass / volume  # [kg/m3]; same concentration basis as the vessel
 
 
+def biological_outlet_contributions(self, stream_phase, vessel_phase, amount, completed_state):
+    """Withdraw separately tracked, well-mixed biological inventories.
+
+    Parameters
+    ----------
+    self : Mechanism
+        Biological mechanism declaring extensive_states; exposure integrals are
+        intentionally excluded from material withdrawal.
+    stream_phase, vessel_phase : LiquidPhase
+        Resolved stream and its source liquid, respectively.
+    amount : float
+        Resolved volumetric outlet flow [m3/s].
+    completed_state : Mapping
+        Native accepted/trial material inventories, in their declared units.
+
+    Returns
+    -------
+    dict
+        Positive outgoing inventory rates [state unit/s], subtracted by the
+        native vessel and scaled together with the outlet if limiting engages.
+    """
+    dilution = amount / vessel_phase.vol  # [1/s]
+    return {key: dilution * completed_state[key] for key in self.solver_state_keys
+            if key.name in self.extensive_states}
 
 
 class WorkingVolume(Mechanism):
@@ -564,6 +623,327 @@ class ConfiguredRates(Mechanism):
                               {'rate_provider': result}, float(mass_rates.sum()))
 
 
+# Hand configured pathway rates to the native material and energy balances.
+class PathwayMetabolism(Mechanism):
+    """Couple an arbitrary input-declared pathway LP to a native liquid phase.
 
+    At each rate evaluation the pathway LP is solved for the current
+    concentrations and biomass. Accepted pathway fluxes give species amount
+    rates ``biomass * exchange_scale * per_second * S @ v`` [mol/s] and
+    specific growth ``g @ v`` [1/flux time]. Inventory constraints prevent
+    uptake from an exhausted pool beyond its actual supply.
 
-# Reconcile biological targets before constructing accepted source terms.
+    Parameters
+    ----------
+    definition : PathwayModelDefinition or Mapping
+        Pathway LP declaration.
+    biomass_kg : float
+        Initial dry biomass [kgDW].
+    flux_time_unit : str, optional
+        Pathway flux time unit. Default ``'1/h'``.
+    mass_transfer : Sequence[Mapping], optional
+        Gas-liquid transfer terms with ``species``, ``kla_per_s`` [1/s] and
+        ``saturation_mol_m3`` [mol/m3].
+    flux_basis : Mapping, optional
+        Declared ``exchange`` and ``growth`` bases.
+    rate_provider : Mapping, optional
+        Provider for ``provider``-type uptake limits.
+    rule_graph : Sequence, optional
+        Rules used by the uptake provider.
+    constants : Mapping, optional
+        Constants used by the uptake provider.
+    conditions : Mapping, optional
+        Operating conditions passed to the provider.
+    """
+
+    get_outlet_contributions = biological_outlet_contributions
+
+    extensive_states = ('biomass_kg',)
+
+    requires_inlet_rates = True
+
+    def __init__(self, definition, biomass_kg, *, flux_time_unit="1/h",
+                 mass_transfer=(), flux_basis=None, rate_provider=None, rule_graph=(),
+                 constants=None, conditions=None):
+        """Validate the pathway declaration, transport and optional uptake provider.
+
+        Parameters
+        ----------
+        definition : PathwayModelDefinition or Mapping
+            Pathway LP declaration.
+        biomass_kg : float
+            Initial dry biomass [kgDW].
+        flux_time_unit : str, optional
+            Pathway flux time unit. Default ``'1/h'``.
+        mass_transfer : Sequence[Mapping], optional
+            Transfer terms (``kla_per_s`` [1/s], ``saturation_mol_m3`` [mol/m3]).
+        flux_basis : Mapping, optional
+            Declared exchange and growth bases.
+        rate_provider : Mapping, optional
+            Uptake-limit provider declaration.
+        rule_graph : Sequence, optional
+            Provider rules.
+        constants : Mapping, optional
+            Provider constants.
+        conditions : Mapping, optional
+            Operating conditions.
+
+        Raises
+        ------
+        TypeError
+            ``definition`` has the wrong type.
+        ValueError
+            Biomass, transport coefficients, provider pairing or a transfer-cap
+            declaration is invalid. A transfer cap must equal
+            ``kLa * C_sat`` within relative 1e-12, which allows only roundoff
+            between the two declarations of the same product.
+        """
+        super().__init__()
+        if isinstance(definition, Mapping):
+            definition = PathwayModelDefinition.from_mapping(definition)
+        if not isinstance(definition, PathwayModelDefinition):
+            raise TypeError("definition must be a PathwayModelDefinition or mapping")
+        biomass_kg = float(biomass_kg)  # [kgDW]
+        if not np.isfinite(biomass_kg) or biomass_kg < 0.0:
+            raise ValueError("biomass_kg must be finite and nonnegative")
+
+        self.unit_converter = BioreactorUnitConverter(flux_time_unit=flux_time_unit, flux_basis=flux_basis)
+        self.model = ConfiguredPathwayModel(definition, exchange_scale=self.unit_converter.exchange_scale)
+        outputs = tuple(dict.fromkeys(r['output'] for r in definition.uptake_constraints
+                                      if r['type'] == 'provider'))
+        if bool(outputs) != (rate_provider is not None):
+            raise ValueError('provider uptake rules and rate_provider must be supplied together')
+        self.conditions = dict(conditions or {})
+        provider_definition = SimpleNamespace(rule_graph=rule_graph, constants=constants or {},
+                                              parameters=definition.parameters)
+        _validate_graph(provider_definition, ())
+        self.uptake_provider = (build_rate_provider(rate_provider, provider_definition, outputs)
+                                if outputs else None)
+        self.uptake_outputs = outputs
+        self.biomass_kg = biomass_kg  # [kgDW]
+        self.flux_time_unit = flux_time_unit
+        self.mass_transfer = tuple(dict(item) for item in mass_transfer)
+        for transfer in self.mass_transfer:
+            if transfer['species'] not in definition.state_ids:
+                raise ValueError('transport species must be a declared pathway state')
+            values = [transfer['kla_per_s'], transfer['saturation_mol_m3']]
+            if not np.isfinite(values).all() or min(values) < 0.:
+                raise ValueError('transport coefficients must be finite and nonnegative')
+        for rule in definition.uptake_constraints:
+            if rule['type'] != 'transfer-cap':
+                continue
+            transfers = [item for item in self.mass_transfer if item['species'] == rule['species']]
+            if transfers:
+                parameters = definition.parameters
+                expected = (parameters[rule['mass_transfer_parameter']]  # [mol/(m3 s)]
+                            * parameters[rule['saturation_parameter']] * self.unit_converter.per_second)
+                actual = sum(item['kla_per_s'] * item['saturation_mol_m3'] for item in transfers)  # [mol/(m3 s)]
+                if not np.isclose(expected, actual, rtol=1e-12, atol=0.):
+                    raise ValueError('transfer-cap supply disagrees with actual transport; update both declarations')
+        self._step_s = None  # [s; None selects instantaneous rates]
+        self.last_solution = None
+        self.last_provider_result = None
+        self.solver_states = (
+            StateVariable("biomass_kg", 1, "kgDW", state_type="diff"),
+        )
+        self._update_exposed_attributes()
+        self._timers = {}
+
+    # Preserve native properties and reset/step lifecycle hooks.
+    def get_overrides(self, name=None):
+        """Declare that no phase property hooks are replaced.
+
+        Parameters
+        ----------
+        name : str, optional
+            Property name being queried.
+
+        Returns
+        -------
+        dict or None
+            Empty mapping for the full query; None for a named property.
+        """
+        return {} if name is None else None
+
+    def prepare_step(self, step_s):
+        """Declare the fixed propagation interval used for end-inventory constraints.
+
+        Parameters
+        ----------
+        step_s : float
+            Next fixed step [s].
+        """
+        self._step_s = float(step_s)  # [s]
+
+    def reset(self):
+        """Clear the fixed step and the last accepted solution."""
+        self._step_s = None  # [s; None selects instantaneous rates]
+        self.last_solution = None
+
+    def audit_conservation(self):
+        """Report the scope of conservation evidence for the reduced pathway map.
+
+        Returns
+        -------
+        dict
+            Status fields stating that stoichiometric and elemental balances are
+            not assessed, the flux basis source, the closed-uptake screen, and
+            whether fixed-step or boundary inventory constraints are active.
+        """
+        return dict(stoichiometric_consistency='NOT_ASSESSED', elemental_balance='NOT_ASSESSED',
+                    flux_basis='DECLARED' if self.unit_converter.flux_basis else 'FIXED_CONTRACT', representation='reduced',
+                    scope='Reduced exchange/growth map; intracellular and elemental balance are not verified.',
+                    closed_uptake=self.model.audit_closed_uptake(),
+                    inventory_constraints='FIXED_STEP' if self._step_s else 'BOUNDARY',
+                    growth_coupled_to_flux=True, untracked_exchanges=None)
+
+    def __deepcopy__(self, memo):
+        """Copy runtime state while sharing the immutable pathway definition.
+
+        Parameters
+        ----------
+        memo : dict
+            ``copy.deepcopy`` memo dictionary.
+
+        Returns
+        -------
+        PathwayMetabolism
+            Shallow-copied mechanism with fresh timers.
+        """
+        duplicate = object.__new__(type(self))
+        memo[id(self)] = duplicate
+        duplicate.__dict__ = self.__dict__.copy()
+        duplicate._timers = {}
+        return duplicate
+
+    # Solve the real pathway problem before returning material and heat payloads.
+    def get_solver_state_rates(self, *, phase, completed_state, **kwargs):
+        """Optimize pathway use and return native species-mass and biomass rates.
+
+        Parameters
+        ----------
+        phase : LiquidPhase
+            Current phase; supplies ``mass_j`` [kg], ``mw`` [g/mol] and ``vol``
+            [m3].
+        completed_state : Mapping
+            Native completed state; supplies ``biomass_kg`` [kgDW].
+        **kwargs
+            ``inlet_rates`` maps the phase ``mass_j`` key to inlet mass rates
+            [kg/s], counted as actual supply in inventory constraints. Optional
+            signed ``outlet_rates`` use the same mapping and reserve withdrawal.
+
+        Returns
+        -------
+        TransferResult
+            Species mass rates [kg/s], biomass rate [kgDW/s], and the pathway
+            solution and rate-provider result in ``aux``. Zero biomass returns no
+            metabolic source or LP solution; physical gas transfer remains active.
+
+        Raises
+        ------
+        ValueError
+            WorkingVolume is absent, the volume is not positive, a pathway
+            state is absent, or provider uptake units disagree with mol/(kgDW time).
+        MetabolicInfeasibleError
+            The LP has no feasible flux.
+        """
+        phase_ref = self.solver_state_keys[0].phaseref
+        biomass = float(completed_state[StateKey("biomass_kg", phase_ref)])  # [kgDW]
+        volume = biological_volume(phase)  # [m3], auxiliary biomass is outside native mass
+        if volume <= 0.0:
+            raise ValueError("bioreactor liquid volume must be positive")
+
+        # Native mass inventory -> mol/m3, aligned by declared species name.
+        concentrations_all = {  # [mol/m3]
+            name: float(mass / mw * 1000.0 / volume)
+            for name, mass, mw in zip(phase.name_species, phase.mass_j, phase.mw)
+        }
+        try:
+            concentrations = {  # [mol/m3]
+                name: concentrations_all[name] for name in self.model.state_names
+            }
+        except KeyError as error:
+            raise ValueError(
+                f"pathway state {error.args[0]!r} is absent from the owning phase"
+            ) from error
+
+        indices = [phase.name_species.index(name) for name in self.model.state_names]
+        amounts = np.array([concentrations[name] * volume for name in self.model.state_names])  # [mol]
+        transfer_rates = np.zeros(len(indices))  # [mol/s]
+        for transfer in self.mass_transfer:
+            index = self.model.state_names.index(transfer['species'])
+            transfer_rates[index] += (transfer['kla_per_s']  # [mol/s]
+                * (transfer['saturation_mol_m3'] - concentrations[transfer['species']]) * volume)
+        if biomass == 0.:
+            # A sterile culture has no metabolic source; declared physical gas
+            # transfer remains active. Do not divide by biomass or invent cells.
+            species_rate = np.zeros(phase.num_species)  # [kg/s]
+            species_rate[indices] = transfer_rates * np.asarray(phase.mw)[indices] / 1000.  # [kg/s]
+            self.last_solution = None
+            self.last_provider_result = None
+            return TransferResult(
+                state_rates={StateKey('mass_j', phase_ref): species_rate,
+                             StateKey('biomass_kg', phase_ref): 0.},
+                aux={'population_status': 'absent', 'pathway_solution': None},
+                net_mass_rate=float(species_rate.sum()))
+        inlet_mass = kwargs.get('inlet_rates', {}).get(StateKey('mass_j', phase_ref),  # [kg/s]
+                                                      np.zeros(phase.num_species))
+        supply = self.unit_converter.convert(np.asarray(inlet_mass)[indices], 'kg', 'mol',  # [mol/s]
+                                             molecular_weight_g_mol=np.asarray(phase.mw)[indices])
+        outlet_mass = kwargs.get('outlet_rates', {}).get(StateKey('mass_j', phase_ref),
+                                                       np.zeros(phase.num_species))  # [kg/s], signed withdrawal
+        supply += self.unit_converter.convert(np.asarray(outlet_mass)[indices], 'kg', 'mol',
+                                              molecular_weight_g_mol=np.asarray(phase.mw)[indices])  # [mol/s]
+        source_matrix = (self.model.source_matrix * self.unit_converter.exchange_scale  # [mol/s per flux unit]
+                         * biomass * self.unit_converter.per_second)
+        if self._step_s:
+            availability = LinearInventoryAvailability(
+                amounts, source_matrix * self._step_s, (transfer_rates + supply) * self._step_s)
+        else:
+            availability = LinearInventoryAvailability.boundary(amounts, source_matrix, transfer_rates + supply)
+        uptake_result = None
+        limits = None
+        if self.uptake_provider is not None:
+            snapshot = SimpleNamespace(concentrations_mmol_l=concentrations_all,
+                                       volume_l=volume * 1000., biomass_kg=biomass)
+            uptake_result = self.uptake_provider.evaluate(snapshot, self.conditions)
+            expected_unit = f'mol/(kgDW {self.flux_time_unit[2:]})'
+            if dict(uptake_result.units) != dict.fromkeys(self.uptake_outputs, expected_unit):
+                raise ValueError('provider uptake units must be mol per kgDW per declared time unit')
+            limits = {name: value / self.unit_converter.exchange_scale  # [flux unit]
+                      for name, value in uptake_result.rates.items()}
+        solution = self.model.solve_fluxes(concentrations, biomass / volume, availability=availability,
+                                           uptake_limits=limits)
+        self.last_solution = solution
+        flux_time = self.flux_time_unit[2:]
+        provider_result = RateProviderResult(
+            rates={**dict(zip(self.model.state_names,
+                              solution.extracellular_rates * self.unit_converter.exchange_scale)),
+                   "growth_rate": solution.growth_rate},
+            units={**{name: f"mol/(kgDW {flux_time})"
+                      for name in self.model.state_names},
+                   "growth_rate": f"1/{flux_time}"},
+            provider_id="pathway-optimization",
+            version="1",
+            inside_validity_domain=(uptake_result.inside_validity_domain if uptake_result else True),
+            diagnostics={"provider_type": "constraint-based",
+                         "solver_status": solution.status,
+                         "solver_message": solution.message, "uptake_provider": uptake_result},
+        )
+        self.last_provider_result = provider_result
+        per_second = self.unit_converter.per_second  # [1/s per 1/flux time]
+
+        species_mass_rate = np.zeros(phase.num_species)  # [kg/s]
+        species_mass_rate[indices] = self.unit_converter.mass_rates(  # [kg/s]
+            source_matrix @ solution.fluxes + transfer_rates, np.asarray(phase.mw)[indices],
+            amount_unit='mol', time_unit='s')
+        biomass_rate = solution.growth_rate * biomass * per_second  # [kgDW/s]
+
+        return TransferResult(
+            state_rates={
+                StateKey("mass_j", phase_ref): species_mass_rate,
+                StateKey("biomass_kg", phase_ref): biomass_rate,
+            },
+            aux={"pathway_solution": solution, "rate_provider": provider_result},
+            net_mass_rate=float(species_mass_rate.sum() + biomass_rate),
+        )
