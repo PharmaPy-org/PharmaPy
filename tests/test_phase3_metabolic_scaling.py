@@ -1,0 +1,117 @@
+"""Independent tests for the capabilities introduced at this stack head."""
+
+import numpy as np
+import pytest
+from PharmaPy.Metabolic.pathways import ConfiguredPathwayModel, PathwayModelDefinition
+pytestmark = pytest.mark.unit
+
+
+def resource_model(scale=1., names=('first', 'second'), ambiguous=False):
+    """Construct a two-resource allocation with explicitly scaled capacities.
+
+    Parameters
+    ----------
+    scale : float
+        Flux-coordinate conversion [-].
+    names : tuple of str
+        Names in physical pathway order.
+    ambiguous : bool
+        Give both pathways the same resource/growth efficiency.
+
+    Returns
+    -------
+    ConfiguredPathwayModel
+        Synthetic LP in declared flux units.
+    """
+    exchange = np.array([[-1., -1.], [-1., -2.], [1., 0.], [0., 1.]])  # [source/flux]
+    if ambiguous:
+        exchange[1] = exchange[0]
+    definition = PathwayModelDefinition(
+        ('A', 'B', 'P', 'Q'), names, exchange, [1., 1.], [1., 1.],
+        parameters={'capA': scale, 'capB': scale},  # [source/time]
+        uptake_constraints=tuple({'identifier': name, 'type': 'constant',
+            'species': name, 'maximum_parameter': 'cap'+name} for name in ('A', 'B')))
+    return ConfiguredPathwayModel(definition)
+
+
+@pytest.mark.parametrize('scale', [1e-12, 1e-9, 1e-8, 1., 1e7, 1e12])
+def test_public_pathway_solution_preserves_capacity_units(scale):
+    result = resource_model(scale).solve_fluxes([1.]*4, biomass=1., source_ranges=True)
+    assert result.active_lower == ('second',)
+    # A=v1+v2<=q, B=v1+2v2<=q: unique optimum is (q,0).
+    np.testing.assert_allclose(result.fluxes/scale, [1., 0.], rtol=1e-8, atol=1e-8)
+    np.testing.assert_allclose(result.extracellular_rates/scale, [-1., -1., 1., 0.],
+                               rtol=1e-8, atol=1e-8)
+    np.testing.assert_allclose(np.array(list(result.source_intervals.values()))/scale,
+                               [[-1., -1.], [-1., -1.], [1., 1.], [0., 0.], [1., 1.]],
+                               rtol=1e-8, atol=1e-8)
+
+
+def test_default_reports_biological_output_ambiguity_under_renaming():
+    outputs = []
+    for names in [('first', 'second'), ('second', 'first')]:
+        with pytest.warns(UserWarning, match='primary.*ambig'):
+            result = resource_model(names=names, ambiguous=True).solve_fluxes([1.]*4, biomass=1.)
+        np.testing.assert_allclose(result.source_intervals['exchange:P'], [0., 1.], atol=1e-8)
+        np.testing.assert_allclose(result.source_intervals['exchange:Q'], [0., 1.], atol=1e-8)
+        outputs.append(result.extracellular_rates[-2:])
+    # Selection remains deterministic, but its biological non-identifiability is explicit.
+    np.testing.assert_allclose(outputs, [[0., 1.], [1., 0.]], atol=1e-8)
+
+
+@pytest.mark.parametrize('scale', [1e-12, 1e-9, 1e-8, 1., 1e7, 1e12])
+@pytest.mark.parametrize('source_ranges', [False, True])
+def test_asymmetric_six_path_lp_has_the_same_unique_vertex(scale, source_ranges):
+    resources = np.array([[1.,1.,2.,3.,4.,2.], [1.,2.,1.,4.,2.,5.]])  # [resource/flux]
+    growth = np.array([1.,1.5,.5,.3,.4,.2])  # [growth/flux]
+    exchange = np.vstack((-resources, np.eye(6)))  # [source/flux]
+    states = ('A','B','P1','P2','P3','P4','P5','P6')
+    model = ConfiguredPathwayModel(PathwayModelDefinition(
+        states, tuple('p'+str(i) for i in range(6)), exchange, growth, growth,
+        parameters={'capA': scale, 'capB': 1.5*scale},  # [resource/time]
+        uptake_constraints=tuple({'identifier': name, 'type': 'constant',
+            'species': name, 'maximum_parameter': 'cap'+name} for name in ('A','B'))))
+    result = model.solve_fluxes(np.ones(8), biomass=1., source_ranges=source_ranges)
+    # Dual certificate y=(1/2,1/2) dominates all growth coefficients, strictly
+    # for paths 3..6. Both resources bind, so v1+v2=q, v1+2v2=1.5q.
+    expected = np.array([.5,.5,0.,0.,0.,0.])  # [-], flux normalized by q
+    np.testing.assert_allclose(result.fluxes/scale, expected, rtol=1e-8, atol=1e-8)
+    assert result.primary_objective/scale == pytest.approx(1.25, rel=1e-8)
+    assert np.max(resources @ result.fluxes / scale - [1.,1.5]) <= 1e-8
+
+
+def test_solution_replay_copies_arrays_and_readonly_mappings():
+    from copy import deepcopy
+    original = resource_model().solve_fluxes([1.]*4, biomass=1.)
+    replay = deepcopy(original)
+    np.testing.assert_array_equal(replay.fluxes, original.fluxes)
+    assert not np.shares_memory(replay.fluxes, original.fluxes)
+    assert replay.constraint_limits == original.constraint_limits
+    assert replay.constraint_limits is not original.constraint_limits
+    assert replay.source_intervals == original.source_intervals
+    assert replay.source_intervals is not original.source_intervals
+    with pytest.raises(TypeError):
+        replay.constraint_limits['A'] = 0.
+
+
+@pytest.mark.parametrize('scale', [1e-12, 1e-8, 1., 1e12])
+def test_explicit_secondary_policy_keeps_primary_ambiguity_visible(scale):
+    from dataclasses import replace
+    definition = resource_model(scale, ambiguous=True).definition
+    definition = replace(definition, secondary_optimization={
+        'policy': 'scaled-minimum-norm',
+        'reference_scales': dict.fromkeys(definition.pathway_ids, scale)})
+    result = ConfiguredPathwayModel(definition).solve_fluxes([1.]*4, biomass=1.)
+    np.testing.assert_allclose(result.fluxes/scale, [.5,.5], rtol=1e-8, atol=1e-8)
+    np.testing.assert_allclose(np.array(result.source_intervals['exchange:P'])/scale,
+                               [0.,1.], rtol=1e-8, atol=1e-8)
+
+
+def test_pathway_audits_reject_overflowed_absolute_scales():
+    from PharmaPy.Metabolic.pathways import _check_flux_constraints
+    from PharmaPy.Metabolic.closures.base import MetabolicNumericalError
+    candidate = np.full(2,1e308)  # [flux coordinate], finite cancelling terms
+    with pytest.raises(MetabolicNumericalError, match='original-unit constraints'):
+        _check_flux_constraints(candidate,np.zeros(2),candidate,np.array([[1.,-1.]]),np.array([-1.]))
+    with pytest.raises(MetabolicNumericalError, match='primary optimum'):
+        ConfiguredPathwayModel._check_primary_face(candidate,np.array([1.,-1.]),1.)
