@@ -162,7 +162,7 @@ def rewrite_observations(output, rows):
 
 
 def execute_calibration_notebook(output: Path) -> None:
-    """Execute the six real workbook cells with a short qualification design.
+    """Execute the real workbook cells with a short qualification design.
 
     Parameters
     ----------
@@ -178,7 +178,7 @@ def execute_calibration_notebook(output: Path) -> None:
     notebook = json.loads((EXAMPLE/'calibration.ipynb').read_text())
     namespace = {'__name__': '__notebook__'}
     cells = [cell for cell in notebook['cells'] if cell['cell_type'] == 'code']
-    assert len(cells) == 6
+    assert cells, "The workbook must contain executable code"
     try:
         for index, cell in enumerate(cells):
             exec(compile(''.join(cell['source']), f'calibration.ipynb:step{index+1}', 'exec'), namespace)

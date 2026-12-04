@@ -254,7 +254,8 @@ def test_legacy_unknown_feed_preserves_exact_material_increment():
 
 
 def test_depletion_report_does_not_label_initial_zero_as_depletion():
-    from .test_forward_audit import native_case
+    """Distinguish initial absence from subsequent substrate depletion."""
+    from .direct_helpers import native_case
     # Explicit Euler with k*dt=1 exhausts a first-order pool in one step.
     # This is a diagnostic fixture, not a continuous-kinetics accuracy claim.
     assembly = native_case(rate=4., step=.25, fixed=True, pulse=True)

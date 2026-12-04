@@ -1,4 +1,4 @@
-"""Independent volume, density and transfer-policy contracts on native objects.
+"""Independent volume, density and material-balance contracts on native objects.
 
 A one-nutrient Monod culture closes represented liquid-plus-biomass mass;
 cell mass and heat capacity are never inferred from cell counts.
@@ -13,9 +13,6 @@ import pytest
 from PharmaPy.Bioreactors import build_bioreactor
 from PharmaPy.Bioreactors.construction_checks import density_contract
 from PharmaPy.Bioreactors.mechanisms import biological_volume
-from PharmaPy.DataClasses import IntraPhaseProcess, PhaseRef, StateKey, MaterialContributionBuffer
-from PharmaPy.Mechanisms import Mechanism
-from PharmaPy.MultiPhaseVessel import MultiPhaseVessel
 from PharmaPy.Phases_Refactored import LiquidPhase
 
 
@@ -182,49 +179,3 @@ def test_omitted_density_uses_native_mixture_not_carrier(tmp_path):
     assert mechanism is None
     assert report['mode'] == 'native-phase'
     assert phase.vol == pytest.approx(.00095)
-
-
-# Explicit limiter selection is independent of a mechanism's data requests.
-@pytest.mark.unit
-@pytest.mark.parametrize('ratio', [.5, 1., 1.05, 2.])
-@pytest.mark.parametrize('requests_outlets', [False, True])
-def test_native_limiter_policy_is_independent_of_data_request(ratio, requests_outlets):
-    """Hard limiting preserves feasible flow; smooth remains the native default.
-
-    Parameters
-    ----------
-    ratio : float
-        Available inventory divided by one-second demand [-].
-    requests_outlets : bool
-        Whether the real mechanism requests outlet data.
-    """
-    factors = {}
-    for policy in ('smooth', 'hard'):
-        phase = LiquidPhase(BATCH/'thermo.json', mass=ratio,
-                            mass_frac=[1., 0.], verbose=False)  # [kg], all available mass is substrate
-        unit = MultiPhaseVessel(isothermal=True, limiter_policy=policy)
-        unit.Phases = phase
-        mechanism = Mechanism()
-        mechanism.requires_outlet_rates = requests_outlets
-        unit.intraphase_processes = [IntraPhaseProcess(PhaseRef('liquid', 0), mechanism)]
-        unit.compile_structure()
-        state = {StateKey('mass_j', PhaseRef('liquid', 0)): np.array([ratio, 0.])}  # [kg]
-        buffer = MaterialContributionBuffer(unit.solver_state_collection.material_dim)
-        buffer.contributions[buffer.OUTLET] = [-1., 0.]  # [kg/s], one-second demand of 1 kg
-        scales = unit.calculate_scale(buffer, state)
-        factors[policy] = 1. if scales is None else scales[0]  # [-]
-    assert factors['hard'] == pytest.approx(min(ratio, 1.))
-    # Known native smoothing polynomial, independently evaluated at the boundary.
-    if ratio == 1.:
-        assert factors['smooth'] == pytest.approx(.975)
-    if ratio == 1.05:
-        assert factors['smooth'] == pytest.approx(.99375)
-
-
-@pytest.mark.unit
-def test_native_limiter_option_rejects_unknown_policy():
-    """An unknown finite choice must not select plausible alternative physics."""
-    assert MultiPhaseVessel().limiter_policy == 'smooth'
-    assert MultiPhaseVessel(limiter_policy='hard').limiter_policy == 'hard'
-    with pytest.raises(ValueError, match='limiter_policy must be smooth or hard'):
-        MultiPhaseVessel(limiter_policy='typo')
