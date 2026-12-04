@@ -155,6 +155,20 @@ the restore failure is reported as a :code:`RuntimeWarning`, which is dropped
 when warnings are turned into errors. A keyboard interrupt aborts without the
 extra evaluation.
 
+Unsuccessful solver terminations and singular linear solves retain a NaN row
+at the original sample index; :code:`bootstrap_failures` gives each rejected
+row's zero-based :code:`sample_index` and diagnostic. Successful refits with
+undefined covariance retain their estimates. Other model and validation errors,
+including a custom optimizer returning nonfinite parameters, propagate unchanged.
+No failed sample is silently dropped or replaced with a last iterate.
+
+Fits retain a private copy of effective bounds in :code:`info_opt['bounds']`,
+in the optimizer's parameter order, units and input layout. Interval diagnostics
+and bootstrap refits reuse them, including IPOPT bounds passed separately from
+its solver options. This entry is None for unbounded fits and LM, which ignores
+bounds. :code:`CalibrationRecord.from_estimation` still requires explicit
+IPOPT bounds under its existing record-construction contract.
+
 :code:`StatsModule.ParallelProblem(estimator).run_fit(sample)` fits one given
 dataset the same way: :code:`sample` holds one array per experiment in the
 layout of one :code:`get_bootsamples` dataset, shape
@@ -271,6 +285,32 @@ returned meaningless values, including negative variances, and
 :code:`plot_correlation` drew an empty heatmap. The final inverse of
 :code:`levenberg_marquardt` is NaN instead of raising for a singular matrix.
 Well-conditioned covariances are unchanged.
+
+Symmetric confidence intervals warn after an unsuccessful fit, for zero local
+variance, or when they touch or cross a parameter bound even if the fitted point
+is interior. They remain untruncated: clipping would conceal unsupported
+boundary coverage. An unknown custom-optimizer status is not convergence or
+failure evidence. Zero residual variance does not prove parameter certainty.
+
+:code:`estimator.assess_information(parameter_scales, relative_tolerance,
+reference_jacobian=None)` checks the fitted weighted Jacobian's locally resolved
+directions. Supply positive physical scales in fitted-parameter order and units;
+the dimensionless tolerance should come from differentiation and integration
+refinement. An independently refined Jacobian, with the same parameter-by-
+residual shape and weighting, supplies an additional spectral error floor.
+Singular values below either resolution are unresolved. The returned
+:code:`resolved_rank`, :code:`full_rank` and
+:code:`derivative_refinement_checked` separate local information from derivative
+reliability. Full rank is neither structural identifiability nor calibrated
+confidence coverage. For example, with a fitted single concentration parameter
+in g/L, a 1 g/L physical scale and a refinement-supported tolerance::
+
+    report = estimator.assess_information([1.0], 1e-5)
+    print(report['resolved_rank'], report['derivative_refinement_checked'])
+
+This call leaves derivative reliability unchecked until an independent
+:code:`reference_jacobian` is supplied; the example tolerance is illustrative,
+not a universal simulator accuracy specification.
 
 IPOPT fits report Ipopt's termination outcome in :code:`info`:
 :code:`success`, :code:`status`, :code:`message` and the iteration count
