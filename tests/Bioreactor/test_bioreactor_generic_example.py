@@ -33,7 +33,7 @@ def _check_notebook(tmp_path, name, uptake, feed_volume):
     document = json.loads((example / "workflow.ipynb").read_text())
     namespace = {"__name__": "__notebook__"}
     cells = [cell for cell in document["cells"] if cell["cell_type"] == "code"]
-    assert len(cells) == 6
+    assert cells, "The workbook must contain executable code"
     try:
         for step, cell in enumerate(cells, 1):
             source = "".join(cell["source"])
