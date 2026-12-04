@@ -74,12 +74,9 @@ singularity is evaluated continuously. This exactness does not apply to a whole
 reactor with changing coefficients: fixed-step material exposure still uses its
 stated quadrature and requires step-refinement evidence.
 
-The supported population descriptions are the explicit dry-biomass and
-viable/dead-cell contracts defined by the selected mechanism and quantity basis.
-Integrated viable-cell exposure has its declared cell/time/volume basis. This is
-not a general physiology language or a claim that every organism's populations,
-lysis, gas transfer or intracellular metabolism are represented. Domain acceptance
-of those modeling choices remains separate from numerical verification.
+Supported population states are dry biomass or viable/dead cells, selected by
+the mechanism and quantity basis. Integrated viable-cell exposure uses the
+declared cell/time/volume basis.
 
 Auxiliary populations/product are not silently added to native thermal holdup.
 A working-volume correction alone therefore does not qualify a thermal model
@@ -105,15 +102,10 @@ maintained downstream examples supply the process-specific replay handoff.
 
 ## What the tests establish
 
-The small examples and synthetic fixtures qualify equations, physical accounting,
-unit invariance, input failures, solver handoffs and replay. The synthetic growth
-chain has independently derived flux targets and a formal conserved inventory.
-It replaces unverified organism-specific coefficients in generic tests. Numerical
-regression counterexamples are labeled as optimizer problems with pinned source
-identity; they are not biological measurements or validation datasets.
-
-These contracts do not establish experimental predictive accuracy, unique
-parameter recovery, reviewer approval or completion of hosted compatibility gates.
+The examples and fixtures check equations, accounting, unit invariance, input
+failures, solver handoffs and replay. The synthetic growth chain has derived
+flux targets and a conserved inventory; optimizer counterexamples retain their
+source identity.
 
 ## Introducing examples
 
@@ -128,7 +120,9 @@ parameter recovery, reviewer approval or completion of hosted compatibility gate
   runs the derived synthetic population/product chain using the real constrained
   reconciliation closure. Its coefficients are explicit test assumptions.
 
-The current increment remains isothermal. A numerical feasibility budget emitted
+Isothermal operation remains the default; optional thermal modes reuse native
+energy balances, utilities and temperature control. Auxiliary pools still do
+not supply unspecified heat capacity or enthalpy. A numerical feasibility budget emitted
 through `TransferResult.aux['material_rate_error_budget']` preserves the native
 empty-pool diagnostic while accounting for the explicitly audited reconciliation
 residual tolerance. It is aligned with written material rates and validated as
@@ -138,4 +132,3 @@ between accepted states; independently declared inventory acceptance still appli
 Parameter-free forward records use an empty parameter sequence, with no optimizer
 settings or parameter covariance. They retain native experiments and fields;
 estimator reconstruction is rejected explicitly. No dummy parameter is required.
-Domain approval remains separate from this software contract.
