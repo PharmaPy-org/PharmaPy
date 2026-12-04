@@ -1,23 +1,27 @@
-"""Independent tests for the capabilities introduced at this stack head."""
+"""The shared forward template preserves native model inputs and behavior."""
 
 from .input_helpers import canonical_input, read_input_json
+
 import json
 from copy import deepcopy
 from pathlib import Path
+
 import numpy as np
 import pytest
+
 from PharmaPy.Bioreactors import build_bioreactor
 from PharmaPy.Bioreactors.input_format import normalize_forward_inputs
 from PharmaPy.Bioreactors.construction import _apply_material_event
+
+
 ROOT = Path(__file__).parents[2]
-
-
 EXAMPLES = ROOT / "examples/bioreactors"
+NAMES = ("synthetic_culture", "generic_batch", "generic_fed_batch")
 
 
-NAMES = ("generic_batch", "generic_fed_batch")
 
 
+# Real fixture construction and independent qualification helpers.
 def _load(name):
     """Read the ordered input declarations for one named example.
 
@@ -36,6 +40,85 @@ def _load(name):
             for file in ("case.json", "mechanism.json", "thermo.json")]
 
 
+def _explicit_culture_inputs():
+    """Declare a small explicit-rate culture through the normal input contract.
+
+    Returns
+    -------
+    tuple
+        Case and biological declarations with explicit units; the caller supplies native thermophysical properties.
+    """
+    case, definition, _ = _load('synthetic_culture')
+    kinetics = definition['model']['kinetics']
+    kinetics['flux_basis'] = {
+        'exchange': dict(amount_unit='nmol', normalization='10^6 cell', time_unit='day'),
+        'growth': dict(amount_unit='1', normalization='none', time_unit='day'),
+        'product': dict(amount_unit='nmol', normalization='10^6 cell', time_unit='day')}
+    for key in ('cell_flux_to_mmol', 'growth_flux_to_per_day', 'cell_product_scale'):
+        kinetics['constants'].pop(key, None)
+    units = definition['rate_provider']['output_units']
+    for reaction, output in kinetics['kinetic_outputs']['exchange_fluxes'].items():
+        units[output] = '1/day' if reaction == kinetics['kinetic_outputs']['growth_reaction'] else 'nmol/(10^6 cell day)'
+    case['operation']['runtime']['value'] = .025
+    definition['recipes'] = {case['recipe']['name']: []}
+    # Fixed steps isolate the unit conversion from adaptive error-norm changes.
+    case['numerics'].update(backend='fixed-step', relative_tolerance=None,
+                            absolute_tolerance=None, maximum_step=None,
+                            jacobian_relative_step=None, jacobian_state_scale=None)
+    return case, definition
+# Public-path regressions, independent balances, and failure qualification.
+def test_reported_temperature_and_stock_feed_material_balance():
+    case, definition, thermo = _load("synthetic_culture")
+    assembly = build_bioreactor(canonical_input(case, definition), thermo_path=Path(__file__).parent / "fixtures/synthetic_culture/inputs/thermo.json")
+    phase = assembly.phase
+    assert phase.temp == 298.15
+    event = next(e for e in assembly.events if e["event_type"] == "stock_to_target")
+    before = np.asarray(phase.mass_j).copy()
+    names = list(phase.name_species)
+    glucose, water = names.index("nutrient"), names.index("water")
+    initial_volume = phase.vol * 1000
+    # Independent calculation in grams and liters using the declared 10/100 g/L synthetic stock.
+    addition = (10 * initial_volume - before[glucose] * 1000) / (100 - 10)
+    _apply_material_event(phase, event, 1., "water")
+    np.testing.assert_allclose(phase.vol * 1000, initial_volume + addition, rtol=1e-12)
+    np.testing.assert_allclose(phase.mass_j[glucose] * 1000 / (phase.vol * 1000), 10.)
+    np.testing.assert_allclose(np.sum(phase.mass_j) - np.sum(before), addition)
+    for i in range(len(names)):
+        if i not in (glucose, water):
+            np.testing.assert_allclose(phase.mass_j[i], before[i], rtol=1e-14, atol=0.)
+    after = np.asarray(phase.mass_j).copy()
+    _apply_material_event(phase, event, 1., "water")
+    np.testing.assert_allclose(phase.mass_j, after, atol=1e-14)
+
+
+@pytest.mark.parametrize("stock", [0., 1., -1., float("nan"), 1e9])
+def test_invalid_stock_is_rejected_without_changing_inventory(stock):
+    case, definition, _ = _load("synthetic_culture")
+    assembly = build_bioreactor(canonical_input(case, definition), thermo_path=Path(__file__).parent / "fixtures/synthetic_culture/inputs/thermo.json")
+    event = deepcopy(next(e for e in assembly.events if e["event_type"] == "stock_to_target"))
+    event["concentrations_mmol_l"]["nutrient"] = stock
+    before = np.asarray(assembly.phase.mass_j).copy()
+    with pytest.raises(ValueError):
+        _apply_material_event(assembly.phase, event, 1., "water")
+    np.testing.assert_array_equal(assembly.phase.mass_j, before)
+
+
+def test_all_examples_use_the_same_ordered_forward_template():
+    template = ROOT / "doc/online_docs/bioreactors/templates"
+    case, model, thermo = [read_input_json((template / file))
+                           for file in ("case.json", "mechanism.json", "thermo.json")]
+    for name in NAMES:
+        configured_case, configured_model, properties = _load(name)
+        assert list(configured_case) == list(case)
+        for field in ("biology", "numerics", "operation", "recipe"):
+            assert list(configured_case[field]) == list(case[field])
+        assert list(configured_model) == list(model)
+        for field in ("model", "state"):
+            assert list(configured_model[field]) == list(model[field])
+        for species in properties.values():
+            assert list(species) == list(next(iter(thermo.values())))
+
+
 @pytest.mark.parametrize("name", NAMES)
 def test_standard_inputs_preserve_ownership_and_reject_compiled_reentry(name):
     case, definition, _ = _load(name)
@@ -47,6 +130,7 @@ def test_standard_inputs_preserve_ownership_and_reject_compiled_reentry(name):
         build_bioreactor(legacy_case, legacy_definition, thermo)
     assert (case, definition) == before
     assert current.mechanism is not None
+
 
 
 @pytest.mark.parametrize("change", ["version", "inactive", "unknown", "missing"])
@@ -82,6 +166,10 @@ def test_species_pathway_and_parameter_names_remain_user_defined(tmp_path):
     result = assembly.solve(verbose=False)[-1]
     expected = 0.0001 * np.exp(2.0 / 10.0 * 6.0)
     assert result.biomass_kg_liquid0[-1] == pytest.approx(expected, rel=1e-6)
+
+
+
+
 
 
 @pytest.mark.parametrize('status, values, complete', [
@@ -170,6 +258,78 @@ def test_strict_supplied_feed_preserves_forward_solution():
     for reference, result in zip(expected, actual):
         np.testing.assert_array_equal(result.mass_j_liquid0, reference.mass_j_liquid0)
         np.testing.assert_array_equal(result.biomass_kg_liquid0, reference.biomass_kg_liquid0)
+
+
+def test_explicit_flux_basis_preserves_equivalent_legacy_sources():
+    from PharmaPy.Bioreactors import BioreactorUnitConverter
+    case, explicit, _ = _load('synthetic_culture')
+    case['operation']['runtime']['value'] = .025
+    explicit['recipes'] = {case['recipe']['name']: []}
+    units = BioreactorUnitConverter.from_inputs(canonical_input(case, explicit))
+    # Legacy coefficients must describe the same basis as the current declaration.
+    legacy = deepcopy(explicit)
+    legacy['model']['kinetics']['flux_basis'] = {}
+    legacy['model']['kinetics']['constants'].update(
+        cell_flux_to_mmol=units.exchange_scale, growth_flux_to_per_day=units.growth_scale,
+        cell_product_scale=units.product_scale)
+    legacy['model']['kinetics']['product_mapping']['molecular_weight_g_mol'] = units.product_mass
+    thermo = Path(__file__).parent / 'fixtures/synthetic_culture/inputs/thermo.json'
+    old = build_bioreactor(canonical_input(case, legacy), thermo_path=thermo).solve(verbose=False)[0]
+    assembly = build_bioreactor(canonical_input(case, explicit), thermo_path=thermo)
+    new = assembly.solve(verbose=False)[0]
+    for name in ('mass_j_liquid0', 'viable_cells_million_liquid0', 'product_g_liquid0'):
+        np.testing.assert_allclose(getattr(new, name), getattr(old, name), rtol=1e-8, atol=1e-12)
+    assert assembly.mechanism.audit_conservation()['flux_basis'] == 'DECLARED'
+
+
+@pytest.mark.parametrize('amount, mass_factor', [
+    ('nmol', 100.), ('nmol-C', 25.), ('g', 1e9),
+    ('pmol', .1), ('pmol-C', .025), ('pg', .001)])
+def test_product_basis_changes_only_the_declared_mass_conversion(amount, mass_factor):
+    case, definition = _explicit_culture_inputs()
+    thermo = Path(__file__).parent / 'fixtures/synthetic_culture/inputs/thermo.json'
+    reference = build_bioreactor(canonical_input(case, definition), thermo_path=thermo).solve(verbose=False)[0]
+    definition['model']['kinetics']['flux_basis']['product']['amount_unit'] = amount
+    definition['rate_provider']['output_units']['product'] = f'{amount}/(10^6 cell day)'
+    assembly = build_bioreactor(canonical_input(case, definition), thermo_path=thermo)
+    result = assembly.solve(verbose=False)[0]
+    np.testing.assert_array_equal(result.mass_j_liquid0, reference.mass_j_liquid0)
+    np.testing.assert_allclose(result.product_g_liquid0, reference.product_g_liquid0 * mass_factor / 100., rtol=1e-12)
+
+
+@pytest.mark.parametrize('change', ['missing_mass', 'missing_content', 'wrong_provider_units', 'conflicting_scale', 'mixed_time', 'mixed_normalization'])
+def test_invalid_flux_basis_is_rejected(change):
+    case, definition = _explicit_culture_inputs()
+    kinetics = definition['model']['kinetics']
+    if change == 'missing_mass':
+        kinetics['flux_basis']['product']['amount_unit'] = 'mol-C'
+        kinetics['product_mapping'].pop('mass_per_cmol_g')
+    elif change == 'missing_content':
+        for name in ('exchange', 'product'):
+            kinetics['flux_basis'][name]['normalization'] = 'gDW'
+    elif change == 'wrong_provider_units':
+        definition['rate_provider']['output_units']['product'] = 'mol-C/(10^6 cell day)'
+    elif change == 'conflicting_scale':
+        kinetics['constants']['cell_flux_to_mmol'] = 1000.  # [mmol/(10^6 cell day) per flux unit; deliberately inconsistent conversion]
+    elif change == 'mixed_time':
+        kinetics['flux_basis']['product']['time_unit'] = 'h'
+    else:
+        kinetics['flux_basis']['product']['normalization'] = 'cell'
+    with pytest.raises(ValueError):
+        build_bioreactor(canonical_input(case, definition), thermo_path=Path(__file__).parent / 'fixtures/synthetic_culture/inputs/thermo.json').solve(verbose=False)
+
+
+def test_rate_basis_normalization_and_growth_content():
+    from PharmaPy.Bioreactors import BioreactorUnitConverter
+    _rate_basis = BioreactorUnitConverter.rate_basis
+    # 1 unit/(gDW h) with 0.2 gDW per million cells = 4.8 units/(million cells day).
+    declaration = dict(amount_unit='mmol', normalization='gDW', time_unit='h', biomass_g_per_million_cells=.2)
+    assert _rate_basis(declaration)[0] == pytest.approx(4.8)
+    # 1 nmol-C/(million cells day) divided by 2 nmol-C/million cells = 0.5/day.
+    declaration = dict(amount_unit='nmol-C', normalization='10^6 cell', time_unit='day', amount_per_million_cells=2.)
+    assert _rate_basis(declaration, growth=True)[0] == .5
+    assert _rate_basis(dict(amount_unit='1', normalization='none', time_unit='h'), growth=True)[0] == 24.
+    assert _rate_basis(dict(amount_unit='mol', normalization='cell', time_unit='s'))[0] == 86400e6
 
 
 def test_compiled_pathway_provider_preserves_parameters_without_public_reentry():

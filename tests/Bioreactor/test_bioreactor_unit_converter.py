@@ -28,7 +28,7 @@ def test_arrays_native_phase_properties_and_invalid_values():
         Units.convert(-274., 'degC', 'K')
 
 
-@pytest.mark.parametrize('name', ['generic_batch', 'generic_fed_batch'])
+@pytest.mark.parametrize('name', ['generic_batch', 'generic_fed_batch', 'synthetic_culture'])
 def test_json_paths_and_mappings_share_native_converter(name):
     p = (Path(__file__).parent / 'fixtures' if name == 'synthetic_culture' else EXAMPLES) / name / 'inputs'
     case, mechanism = [read_input_json((p/file)) for file in ('case.json', 'mechanism.json')]
@@ -120,6 +120,39 @@ def test_cell_and_dry_mass_bases_require_supplied_cell_mass_only_when_crossing()
 def test_ambiguous_or_incompatible_pathway_bases_fail(exchange, growth):
     with pytest.raises(ValueError):
         Units(flux_time_unit='1/h', flux_basis=dict(exchange=exchange, growth=growth))
+
+
+@pytest.mark.parametrize('source, target, value, expected', [
+    (('mmol', '10^6 cell', 'day'), ('umol', '10^6 cell', 'day'), 1e-6, .001),
+    (('mmol', '10^6 cell', 'day'), ('mol', 'cell', 'h'), 24., 1e-9),
+    (('1', 'none', 'day'), ('1', 'none', 'h'), 24., 1.),
+    (('g', 'gDW', 'h'), ('mg', 'kgDW', 'day'), 1., 24e6),
+    (('mmol-C', '10^6 cell', 'day'), ('umol-C', '10^6 cell', 'day'), 1., 1000.),
+])
+def test_reconciliation_rate_scale_conversion(source, target, value, expected):
+    keys = ('amount_unit', 'normalization', 'time_unit')
+    source, target = dict(zip(keys, source)), dict(zip(keys, target))
+    result = Units.rate_quantity({'value': value, 'basis': source}, target)
+    assert result == pytest.approx(expected)
+    assert Units.rate_quantity({'value': result, 'basis': target}, source) == pytest.approx(value)
+
+
+@pytest.mark.parametrize('value', [0., -1., float('inf'), float('nan')])
+def test_reconciliation_invalid_scale(value):
+    with pytest.raises(ValueError, match='positive'):
+        Units.rate_quantity({'value': value, 'basis': None}, None)
+
+
+@pytest.mark.parametrize('source_unit, target_unit', [('1', 'mmol'), ('g', 'mmol'), ('mmol-C', 'mmol')])
+def test_reconciliation_does_not_invent_biological_conversion(source_unit, target_unit):
+    source = dict(amount_unit=source_unit, normalization='10^6 cell', time_unit='day')
+    target = dict(source, amount_unit=target_unit)
+    with pytest.raises(ValueError):
+        Units.rate_quantity({'value': 1., 'basis': source}, target)
+
+
+def test_reconciliation_explicit_legacy_source_scale():
+    assert Units.rate_quantity({'value': 1e-6, 'basis': None}, None) == 1e-6
 
 
 def test_rate_scale_population_basis_requires_supplied_mass():

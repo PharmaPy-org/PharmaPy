@@ -24,16 +24,21 @@ class BioreactorUnitConverter:
 
     Parameters
     ----------
+    definition : CultureModelDefinition, optional
+        Rate-reconciled culture whose declared flux bases are compiled.
     flux_time_unit : str, optional
         Pathway LP flux time unit, ``'1/s'``, ``'1/min'``, ``'1/h'`` or
-        ``'1/day'``.
+        ``'1/day'``; used when ``definition`` is None.
     flux_basis : Mapping, optional
         Pathway ``exchange`` and ``growth`` basis declarations.
+    population_basis : str, optional
+        ``'10^6 cell'`` (default) or ``'kgDW'`` population normalization for
+        culture fluxes.
 
     Raises
     ------
     ValueError
-        A time unit or basis declaration is unsupported or
+        A time unit, basis declaration or population basis is unsupported or
         inconsistent.
     """
 
@@ -43,15 +48,20 @@ class BioreactorUnitConverter:
     MOLAR = {"mol": 1., "mmol": 1e-3, "umol": 1e-6, "nmol": 1e-9, "pmol": 1e-12, "fmol": 1e-15}  # [mol per declared amount unit]
     CELLS = {"cell": 1., "10^6 cell": 1e6}  # [cell per declared population unit]
 
-    def __init__(self, *, flux_time_unit=None, flux_basis=None):
+    def __init__(self, definition=None, *, flux_time_unit=None, flux_basis=None,
+                 population_basis='10^6 cell'):
         """Compile the declared flux basis for one mechanism.
 
         Parameters
         ----------
+        definition : CultureModelDefinition, optional
+            Rate-reconciled culture definition.
         flux_time_unit : str, optional
             Pathway flux time unit, such as ``'1/h'``.
         flux_basis : Mapping, optional
             Pathway ``exchange`` and ``growth`` basis declarations.
+        population_basis : str, optional
+            ``'10^6 cell'`` or ``'kgDW'``. Default ``'10^6 cell'``.
 
         Raises
         ------
@@ -63,7 +73,12 @@ class BioreactorUnitConverter:
         For a pathway mechanism, ``per_second`` [1/s per flux time unit] and
         ``exchange_scale`` [mol/(kgDW time) per flux unit] are set.
         """
-        if flux_time_unit is not None:
+        self.definition = definition
+        self.population_basis = population_basis
+        self.expected_rate_units = {}
+        if definition is not None:
+            self._configure_flux_basis()
+        elif flux_time_unit is not None:
             if flux_time_unit not in {'1/' + unit for unit in self.TIME}:
                 raise ValueError("pathway flux_time_unit must use s, min, h, or day")
             self.per_second = 1. / self.TIME[flux_time_unit[2:]]  # [1/s per (1/declared time unit)]
@@ -108,6 +123,7 @@ class BioreactorUnitConverter:
             Case and mechanism disagree, or the mechanism is unsupported.
         """
         from .input_format import normalize_forward_inputs
+        from .culture import CultureModelDefinition
         case = dict(case) if isinstance(case, Mapping) else json.loads(Path(case).read_text())
         if mechanism is not None:
             mechanism = dict(mechanism) if isinstance(mechanism, Mapping) else json.loads(Path(mechanism).read_text())
@@ -119,7 +135,27 @@ class BioreactorUnitConverter:
                        flux_basis=mechanism['model'].get('flux_basis'))
         if mechanism['mechanism'] == 'configured-kinetics':
             return cls()
-        raise ValueError("unsupported biological mechanism")
+        if mechanism['mechanism'] != 'rate-reconciled-culture':
+            raise ValueError("unsupported biological mechanism")
+        model = dict(mechanism['model'], parameters=mechanism['parameters'])
+        basis = 'kgDW' if mechanism['state'].get('biomass_kg') is not None else '10^6 cell'
+        return cls(CultureModelDefinition.from_mapping(model), population_basis=basis)
+
+    def validate_rate_units(self, units):
+        """Require provider units to match the compiled flux basis.
+
+        Parameters
+        ----------
+        units : Mapping[str, str]
+            Provider output units keyed by output name.
+
+        Raises
+        ------
+        ValueError
+            A compiled output has a different or missing unit.
+        """
+        if any(units.get(name) != unit for name, unit in self.expected_rate_units.items()):
+            raise ValueError("provider output units disagree with the declared flux basis")
 
     # Convert physical source rates and declared rate quantities.
     @classmethod
@@ -290,7 +326,179 @@ class BioreactorUnitConverter:
             raise ValueError("converted rate scale must be finite and positive")
         return converted
 
+    # Build the explicitly configured reconciliation metric.
+    def reconciliation_target_scales(self, policy, reactions):
+        """Preserve a declared dimensionless residual metric across flux units.
+
+        Parameters
+        ----------
+        policy : Mapping
+            ``{'target_scales': {reaction: quantity}}`` for the unit-scaled policy.
+        reactions : Mapping[str, str]
+            Targeted reactions mapped to their basis group (``exchange``,
+            ``growth`` or ``product``).
+
+        Returns
+        -------
+        dict[str, float]
+            Residual scale for each reaction, in its network flux coordinates.
+
+        Raises
+        ------
+        ValueError
+            The policy does not cover exactly the targeted reactions, or a scale
+            lacks an explicit basis.
+        """
+        if not isinstance(policy, Mapping) or set(policy) != {'target_scales'}:
+            raise ValueError('unit-scaled reconciliation requires target_scales only')
+        declared = policy['target_scales']
+        if not isinstance(declared, Mapping) or set(declared) != set(reactions):
+            raise ValueError('target_scales must cover exactly the targeted reactions')
+        scales = {}
+        for reaction, group in reactions.items():
+            quantity = declared[reaction]
+            if not isinstance(quantity, Mapping) or quantity.get('basis') is None:
+                raise ValueError('target_scales require explicit reference bases')
+            properties = ({key: self.definition.product_mapping[key] for key in
+                           ('molecular_weight_g_mol', 'mass_per_cmol_g')
+                           if key in self.definition.product_mapping} if group == 'product' else {})
+            scales[reaction] = self.rate_quantity(
+                quantity, self.definition.flux_basis.get(group), **properties)
+        return scales
+
+    def reconciliation_scales(self, policy, reactions, target_floor=None):
+        """Compile floors and optional normalization without assigning biology.
+
+        Parameters
+        ----------
+        policy : Mapping or None
+            Optional ``target_floor``, ``target_floors`` and ``internal_scale``
+            quantities.
+        reactions : Mapping[str, str]
+            Targeted reactions mapped to their basis group.
+        target_floor : float, optional
+            Legacy floor in network coordinates. The fallback ``1e-6`` is the
+            historical network-coordinate default for undeclared floors; it is a
+            numerical regularization choice, not a biological value.
+
+        Returns
+        -------
+        tuple
+            ``(floors, internal_floor, internal_scale)``: per-reaction floors, the
+            exchange-basis floor, and the optional internal scale (or None), all in
+            network flux coordinates.
+
+        Raises
+        ------
+        ValueError
+            Fields are unknown, overrides reference undeclared reactions, or mixed
+            physical coordinates lack an explicit ``internal_scale``.
+        """
+        policy = dict(policy or {})
+        if set(policy) - {'target_floor', 'target_floors', 'internal_scale'}:
+            raise ValueError("unknown reconciliation scaling fields")
+        overrides = policy.get('target_floors', {})
+        if not isinstance(overrides, Mapping) or set(overrides) - set(reactions):
+            raise ValueError("target_floors must reference declared kinetic reactions")
+        basis = self.definition.flux_basis
+        default = {'value': 1e-6 if target_floor is None else target_floor, 'basis': None}
+        internal_floor = self.rate_quantity(policy.get('target_floor', default),
+                                            basis.get('exchange'))
+        floors = {}
+        for reaction, group in reactions.items():
+            declaration = overrides.get(reaction, policy.get('target_floor'))
+            floors[reaction] = (internal_floor if declaration is None else
+                                self.rate_quantity(declaration, basis.get(group)))
+        internal = policy.get('internal_scale')
+        included = [group for reaction, group in reactions.items()
+                    if reaction not in self.definition.normalization_exclusions]
+        coordinates = {tuple(basis[group][key] for key in
+                             ('amount_unit', 'normalization', 'time_unit'))
+                       for group in included} if basis else set()
+        declared = [policy.get('target_floor'), *overrides.values()]
+        physical = any(item is not None and item['basis'] is not None for item in declared)
+        if physical and len(coordinates) > 1 and internal is None:
+            raise ValueError("mixed flux coordinates require an explicit internal_scale")
+        internal = None if internal is None else self.rate_quantity(internal, basis.get('exchange'))
+        return floors, internal_floor, internal
+
     # Resolve physical flux bases before external property conversion.
+    def _configure_flux_basis(self):
+        """Compile source conversions once; keep undeclared legacy bases explicit.
+
+        Sets ``exchange_scale`` [mmol/(population day) per flux unit],
+        ``growth_scale`` [1/day per flux unit], ``product_mass`` [g per product
+        amount] and ``product_scale`` [product amount/(population day) per flux
+        unit], plus ``expected_rate_units`` for provider outputs.
+
+        Raises
+        ------
+        ValueError
+            The population basis is unsupported, groups or time units disagree,
+            units are unsupported, a product property is missing, or a legacy
+            constant conflicts with the declared basis.
+        """
+        definition = self.definition
+        constants, product = definition.constants, definition.product_mapping
+        basis = definition.flux_basis
+        if self.population_basis not in {'10^6 cell', 'kgDW'}:
+            raise ValueError('unsupported population basis')
+        if self.population_basis == 'kgDW' and not basis:
+            raise ValueError('biomass reconciliation requires declared flux_basis')
+        if not basis:
+            self.exchange_scale = constants["cell_flux_to_mmol"]  # [mmol/(population day) per flux unit]
+            self.growth_scale = constants.get("growth_flux_to_per_day", 1.)  # [1/day per flux unit]
+            self.product_mass = float(product["molecular_weight_g_mol"])  # [g/mol]
+            self.product_scale = constants["cell_product_scale"]  # [mol/(population day) per flux unit]
+            return
+        if set(basis) != {"exchange", "growth", "product"}:
+            raise ValueError("flux_basis requires exchange, growth and product declarations")
+        if constants["seconds_per_day"] != 86400.:
+            raise ValueError("explicit flux bases require seconds_per_day = 86400")
+        scales, units = {}, {}
+        for name, declaration in basis.items():
+            scales[name], units[name] = self.rate_basis(
+                declaration, growth=name == "growth", normalization=self.population_basis)
+        if len({item["time_unit"] for item in basis.values()}) != 1:
+            raise ValueError("network flux bases must share one time unit")
+        normalizations = {item["normalization"] for item in basis.values() if item["amount_unit"] != "1"}
+        if len(normalizations) != 1:
+            raise ValueError("network production fluxes must share one population normalization")
+        molar = self.MOLAR
+        exchange_unit = basis["exchange"]["amount_unit"]
+        if exchange_unit not in molar:
+            raise ValueError("extracellular exchange basis must use a supported molecular amount unit")
+        self.exchange_scale = scales["exchange"] * (molar[exchange_unit] * 1000.)  # [mmol/(population day) per flux unit]
+        self.growth_scale = scales["growth"]  # [1/day per flux unit]
+        product_unit = basis["product"]["amount_unit"]
+        if product_unit in self.MASS:
+            self.product_mass = 1.  # [g/g]
+            self.product_scale = scales["product"] * self.MASS[product_unit]  # [g/(population day) per flux unit]
+        else:
+            carbon = product_unit.endswith("-C")
+            key = "mass_per_cmol_g" if carbon else "molecular_weight_g_mol"
+            self.product_mass = float(product.get(key, 0.))  # [g/C-mol or g/mol, according to product basis]
+            if not np.isfinite(self.product_mass) or self.product_mass <= 0.:
+                raise ValueError(f"product basis requires positive {key}")
+            self.product_scale = scales["product"] * molar[product_unit.removesuffix("-C")]  # [C-mol or mol per (population day flux unit)]
+        for name, factor in (("cell_flux_to_mmol", self.exchange_scale),
+                             ("growth_flux_to_per_day", self.growth_scale),
+                             ("cell_product_scale", self.product_scale)):
+            if not np.isfinite(factor) or factor <= 0.:
+                raise ValueError("flux basis conversion must be finite and positive")
+            if name in constants and not np.isclose(constants[name], factor, rtol=1e-12, atol=0.):
+                raise ValueError(f"legacy {name} conflicts with declared flux_basis; remove it")
+        outputs = definition.kinetic_outputs
+        self.expected_rate_units = {outputs["growth"]: "1/day", outputs["death"]: "1/day",
+                                    **{item["rate_output"]: "1/day" for item in definition.degradation_mappings}}
+        if outputs.get("dead_removal"):
+            self.expected_rate_units[outputs["dead_removal"]] = "1/day"
+        for reaction, output in outputs["exchange_fluxes"].items():
+            group = ("product" if reaction == product["reaction"] else
+                     "growth" if reaction == outputs.get("growth_reaction") else "exchange")
+            if output in self.expected_rate_units and self.expected_rate_units[output] != units[group]:
+                raise ValueError("one provider output cannot represent incompatible flux bases")
+            self.expected_rate_units[output] = units[group]
 
     @staticmethod
     def _property(value, name):

@@ -15,14 +15,24 @@ import numpy as np
 from PharmaPy.DataClasses import StateKey, StateVariable, TransferResult
 from PharmaPy.Mechanisms import Mechanism
 from PharmaPy.Phases_Refactored import LiquidPhase
+from PharmaPy.Metabolic.closures.base import (
+    MetabolicEnvironment,
+    MetabolicInfeasibleError,
+    MetabolicNumericalError,
+)
+from PharmaPy.Metabolic.closures.reconciled import (
+    RateReconciledMFAClosure,
+    ReconciliationTarget,
+)
 from PharmaPy.Metabolic.pathways import (
     ConfiguredPathwayModel,
     PathwayModelDefinition,
 )
 
-from .culture import _validate_graph
+from .culture import (CultureModelDefinition, CultureSnapshot,
+                      _validate_graph, _evaluate, _references)
 from .BioreactorUnitConverter import BioreactorUnitConverter
-from .inventory import LinearInventoryAvailability
+from .inventory import InventoryAvailability, LinearInventoryAvailability
 from .rate_providers import RateProviderResult, build_rate_provider
 
 
@@ -946,4 +956,694 @@ class PathwayMetabolism(Mechanism):
             },
             aux={"pathway_solution": solution, "rate_provider": provider_result},
             net_mass_rate=float(species_mass_rate.sum() + biomass_rate),
+        )
+
+
+# Reconcile biological targets before constructing accepted source terms.
+class RateReconciledCulture(Mechanism):
+    """Reconcile an arbitrary kinetic rule graph with an input-declared network.
+
+    Kinetic rules predict exchange fluxes; a steady-state network closure
+    reconciles them subject to ``S v = 0``, bounds and inventory feasibility.
+    Accepted fluxes, times the population and ``exchange_scale``, give species
+    sources. The population is cell count [10^6 cell] or dry biomass [kgDW];
+    unit comments write either basis as [population].
+    On fixed steps the population follows ``X exp((mu - kd) dt)`` and sources
+    use the trapezoidal mean population.
+
+    Parameters
+    ----------
+    definition : CultureModelDefinition or Mapping
+        Kinetic and reconciliation declaration.
+    network : MetabolicNetworkDefinition
+        Steady-state reaction network.
+    initial_state : Mapping[str, float]
+        Initial population, product [g] and, for cell counts, dead cells and
+        IVCD.
+    conditions : Mapping[str, float]
+        Declared operating conditions; required and nonempty.
+    rate_provider : Mapping
+        Kinetic provider declaration.
+    target_floor : float, optional
+        Legacy residual floor in network coordinates.
+    """
+
+    get_outlet_contributions = biological_outlet_contributions
+
+    requires_inlet_rates = True
+    extensive_states = ('viable_cells_million', 'dead_cells_million', 'product_g')
+
+    def __init__(self, definition, network, initial_state, *, conditions,
+                 rate_provider, target_floor=None):
+        """Validate mappings, compile flux bases and initialize population states.
+
+        Parameters
+        ----------
+        definition : CultureModelDefinition or Mapping
+            Kinetic and reconciliation declaration.
+        network : MetabolicNetworkDefinition
+            Steady-state reaction network.
+        initial_state : Mapping[str, float]
+            Initial states: ``viable_cells_million``, ``dead_cells_million`` [10^6
+            cell], ``product_g`` [g], ``ivcd_million_cell_day_per_ml`` [10^6 cell
+            day/mL]; or ``biomass_kg`` [kgDW] and ``product_g``.
+        conditions : Mapping[str, float]
+            Declared operating conditions.
+        rate_provider : Mapping
+            Kinetic provider declaration.
+        target_floor : float, optional
+            Legacy residual floor in network coordinates.
+
+        Raises
+        ------
+        ValueError
+            Mappings reference unknown species or reactions, exchange roles
+            disagree with the mappings, conditions are missing, a death increment
+            is malformed, population states are mixed, or an initial state is
+            negative or nonfinite.
+
+        Notes
+        -----
+        The closure tolerance ``2e-7`` [-] is the relative balance and bound
+        tolerance used to accept a reconciled flux; it is a numerical setting of
+        this mechanism, not a biological parameter.
+        """
+        super().__init__()
+        if isinstance(definition, Mapping):
+            definition = CultureModelDefinition.from_mapping(definition)
+        self.definition = definition
+        self.network = network
+        if definition.kinetic_outputs.get('death_increment') is not None and not definition.flux_basis:
+            raise ValueError('death_increment requires declared flux_basis')
+        self.population_state = ('biomass_kg' if initial_state.get('biomass_kg') is not None
+                                 else 'viable_cells_million')
+        self.unit_converter = BioreactorUnitConverter(definition, population_basis=(
+            'kgDW' if self.population_state == 'biomass_kg' else '10^6 cell'))
+        reactions = set(network.reaction_ids)
+        referenced = (set(definition.internal_reactions)
+                      | set(definition.kinetic_outputs["exchange_fluxes"])
+                      | {definition.product_mapping["reaction"]})
+        for mapping in definition.exchange_mappings:
+            referenced.add(mapping["reaction"])
+            if mapping["species"] not in definition.extracellular_species:
+                raise ValueError("exchange mapping references an unknown extracellular species")
+            if not np.isfinite(float(mapping["internal_coefficient"])):
+                raise ValueError("exchange mapping coefficient must be finite")
+        if referenced - reactions:
+            raise ValueError(f"culture mappings reference unknown reactions: {sorted(referenced - reactions)}")
+        mapped = {item["reaction"] for item in definition.exchange_mappings}
+        mapped.add(definition.product_mapping["reaction"])
+        mapped.add(definition.kinetic_outputs.get("growth_reaction"))
+        for reaction, role in network.exchange_roles.items():
+            if (role == "tracked") != (reaction in mapped):
+                raise ValueError("exchange role disagrees with reactor inventory mapping")
+        self.closure = RateReconciledMFAClosure(
+            network, (() if definition.reconciliation_policy != "relative-regularized"
+                      else definition.internal_reactions), tolerance=2e-7
+        )
+        if not isinstance(conditions, Mapping) or not conditions:
+            raise ValueError("conditions must be supplied explicitly")
+        self.conditions = dict(conditions)
+        outputs = definition.kinetic_outputs
+        growth_reaction = outputs.get("growth_reaction")
+        if growth_reaction is not None:
+            if growth_reaction not in dict(outputs["exchange_fluxes"]):
+                raise ValueError("growth_reaction must name a declared exchange target")
+            conversion = self.unit_converter.growth_scale
+            if not np.isfinite(conversion) or conversion <= 0.0:
+                raise ValueError("growth_flux_to_per_day must be finite and positive")
+        required_outputs = tuple(dict.fromkeys((
+            outputs["growth"], outputs["death"],
+            *((outputs["dead_removal"],) if outputs.get("dead_removal") else ()),
+            *dict(outputs["exchange_fluxes"]).values(),
+            *(item["rate_output"] for item in definition.degradation_mappings),
+        )))
+        self.death_increment = outputs.get('death_increment')
+        if self.death_increment is not None:
+            declaration = self.death_increment
+            if (not isinstance(declaration, Mapping) or set(declaration) != {'unit', 'expression'}
+                    or declaration['unit'] != '1/day' or not definition.flux_basis):
+                raise ValueError('death_increment requires expression, unit 1/day and declared flux_basis')
+            expression = declaration['expression']
+            if _references(expression, 'accepted_flux') - set(outputs['exchange_fluxes']):
+                raise ValueError('death_increment references an undeclared exchange flux')
+            if _references(expression) - set(required_outputs):
+                raise ValueError('death_increment references an unavailable provider output')
+        self.rate_provider = build_rate_provider(
+            rate_provider, definition, required_outputs
+        )
+        groups = {name: 'exchange' for name in outputs['exchange_fluxes']
+                  if name not in definition.untargeted_exchanges}
+        if definition.product_mapping['reaction'] in groups:
+            groups[definition.product_mapping['reaction']] = 'product'
+        if growth_reaction in groups:
+            groups[growth_reaction] = 'growth'
+        if definition.reconciliation_policy == 'unit-scaled':
+            self.target_scales = self.unit_converter.reconciliation_target_scales(
+                definition.reconciliation_scaling, groups)
+        else:
+            self.target_floors, self.target_floor, self.internal_scale = (
+                self.unit_converter.reconciliation_scales(
+                    definition.reconciliation_scaling, groups, target_floor))
+        self.previous_solution = None
+        self.last_rates = None  # [declared provider output units; None before evaluation]
+        self.last_solution = None
+        self.last_provider_result = None
+        self.last_population_rates = None  # [1/day for rate fields; None before evaluation]
+        self._step_s = None  # [s; None selects instantaneous rates]
+
+        state_names = (
+            ("viable_cells_million", "10^6 cell"),
+            ("dead_cells_million", "10^6 cell"),
+            ("product_g", "g"),
+            ("ivcd_million_cell_day_per_ml", "10^6 cell day/mL"),
+        )
+        if self.population_state == 'biomass_kg':
+            if any(initial_state.get(name) is not None for name in (
+                    'viable_cells_million', 'dead_cells_million', 'ivcd_million_cell_day_per_ml')):
+                raise ValueError('declare either biomass or cell-count population states')
+            cell_states = {'viable_cells_million', 'dead_cells_million',
+                           'ivcd_million_cell_day_per_ml', 'viable_cell_density_million_ml'}
+            if any(_references(rule['expression'], 'state') & cell_states
+                   for rule in definition.rule_graph):
+                raise ValueError('cell-count rules require a cell-count population')
+            if definition.kinetic_outputs.get('dead_removal'):
+                raise ValueError('dead-cell removal requires a cell-count population')
+            state_names = (('biomass_kg', 'kgDW'), ('product_g', 'g'))
+            self.extensive_states = ('biomass_kg', 'product_g')
+        self.solver_states = tuple(
+            StateVariable(name, 1, units, state_type="diff")
+            for name, units in state_names
+        )
+        for name, _ in state_names:
+            value = float(initial_state[name])  # [state-specific units declared in initial_state]
+            if not np.isfinite(value) or value < 0.0:
+                raise ValueError(f"initial {name} must be finite and nonnegative")
+            setattr(self, name, value)
+        self._update_exposed_attributes()
+        self._timers = {}
+
+    # Report represented conservation and preserve native lifecycle behavior.
+    def audit_conservation(self):
+        """Report network consistency and exchanges without reactor inventories.
+
+        Returns
+        -------
+        dict
+            Network stoichiometric audit, flux-basis source, representation and
+            scope statement, closed-uptake screen, boundary exchanges not mapped to
+            reactor species, the active inventory-constraint mode, and whether
+            growth and death are coupled to accepted fluxes.
+        """
+        report = self.network.audit_conservation()
+        report["flux_basis"] = "DECLARED" if self.definition.flux_basis else "LEGACY_UNVERIFIED"
+        report["representation"] = self.network.representation
+        report["scope"] = ("Structural test of declared species, not complete chemical or elemental closure; "
+                           "reduced networks can omit cofactor counterparts and other material pools.")
+        report["closed_uptake"] = self.network.audit_closed_uptake()
+        mapped = {item["reaction"] for item in self.definition.exchange_mappings}
+        mapped.add(self.definition.product_mapping["reaction"])
+        growth = self.definition.kinetic_outputs.get("growth_reaction")
+        if growth is not None:
+            mapped.add(growth)
+        report["untracked_exchanges"] = [
+            {"reaction": reaction.reaction_id,
+             "stoichiometry": dict(reaction.stoichiometry),
+             "role": self.network.exchange_roles.get(reaction.reaction_id, "unspecified"),
+             "lower_bound": reaction.lower_bound,
+             "upper_bound": reaction.upper_bound}
+            for reaction in self.network.reactions
+            if reaction.reaction_id in self.network.exchange_reaction_ids
+            and reaction.reaction_id not in mapped]
+        report["inventory_constraints"] = (
+            "FIXED_STEP" if self._step_s is not None and self._step_s > 0.
+            else "BOUNDARY")
+        report["growth_coupled_to_flux"] = growth is not None
+        report['post_reconciliation_death'] = self.death_increment is not None
+        return report
+
+    def get_overrides(self, name=None):
+        """Declare that no phase property hooks are replaced.
+
+        Parameters
+        ----------
+        name : str, optional
+            Property name being queried.
+
+        Returns
+        -------
+        dict or None
+            Empty mapping for the full query; None for a named property.
+        """
+        return {} if name is None else None
+
+    def __deepcopy__(self, memo):
+        """Copy runtime state while sharing immutable network declarations.
+
+        Parameters
+        ----------
+        memo : dict
+            ``copy.deepcopy`` memo dictionary.
+
+        Returns
+        -------
+        RateReconciledCulture
+            Shallow-copied mechanism with its own closure and timers.
+        """
+        duplicate = object.__new__(type(self))
+        memo[id(self)] = duplicate
+        duplicate.__dict__ = self.__dict__.copy()
+        duplicate.closure = RateReconciledMFAClosure(
+            self.network, self.closure.internal_reaction_ids,
+            tolerance=self.closure.tolerance,
+        )
+        duplicate._timers = {}
+        return duplicate
+
+    def reset(self):
+        """Clear the warm start, last solution, population rates and fixed step."""
+        self.previous_solution = None
+        self.last_solution = None
+        self.last_population_rates = None  # [1/day for rate fields; None before evaluation]
+        self._step_s = None  # [s; None selects instantaneous rates]
+
+    def prepare_step(self, step_s):
+        """Declare the fixed propagation interval for exact population updates.
+
+        Parameters
+        ----------
+        step_s : float
+            Next fixed step [s].
+        """
+        self._step_s = float(step_s)  # [s]
+
+    # Build target rates and solve the actual constrained reconciliation.
+    def _targets(self, exchange_fluxes):
+        """Build relative-regularized reconciliation targets.
+
+        Parameters
+        ----------
+        exchange_fluxes : Mapping[str, float]
+            Kinetic target fluxes in network coordinates.
+
+        Returns
+        -------
+        tuple of ReconciliationTarget
+            Targets with scale ``max(|value|, floor)`` in network coordinates.
+        """
+        targets = []
+        for reaction, value in exchange_fluxes.items():
+            scale = max(abs(value), self.target_floors[reaction])  # [network flux]
+            targets.append(ReconciliationTarget(reaction, value, scale))
+        return tuple(targets)
+
+    def _solve(self, exchange_fluxes, availability=None):
+        """Reconcile kinetic targets under the declared policy.
+
+        Parameters
+        ----------
+        exchange_fluxes : Mapping[str, float]
+            Kinetic target fluxes in network coordinates; untargeted exchanges are
+            removed.
+        availability : LinearInventoryAvailability, optional
+            Inventory feasibility constraint.
+
+        Returns
+        -------
+        FluxSolution
+            Accepted network fluxes.
+
+        Raises
+        ------
+        MetabolicInfeasibleError
+            No target interval up to the declared maximum relative bound is
+            feasible.
+
+        Notes
+        -----
+        The relative-regularized policy widens each target interval from
+        ``[0.5 v, 1.5 v]`` by ``reconciliation_bound_increment`` until
+        ``reconciliation_relative_bound``; 0.5 is the fixed starting half-width
+        [-] of that declared search.
+        """
+        exchange_fluxes = {reaction: value for reaction, value in exchange_fluxes.items()  # [declared network flux units]
+                           if reaction not in self.definition.untargeted_exchanges}
+        if self.definition.reconciliation_policy == 'unit-scaled':
+            common = max(abs(value) / self.target_scales[reaction]  # [-]
+                         for reaction, value in exchange_fluxes.items()) or 1.
+            targets = tuple(ReconciliationTarget(reaction, value, self.target_scales[reaction] * common)
+                            for reaction, value in exchange_fluxes.items())
+            self.last_reconciliation_relative_bound = None
+            return self.closure.solve(
+                MetabolicEnvironment({}, self.conditions), self.previous_solution,
+                targets=targets, internal_scale=1., availability=availability)
+        if self.definition.reconciliation_policy == "unweighted":
+            # One common scale conditions the objective without changing its minimizer.
+            scale = max(max(abs(value) for value in exchange_fluxes.values()), self.target_floor)  # [network flux]
+            targets = tuple(ReconciliationTarget(reaction, value, scale)
+                            for reaction, value in exchange_fluxes.items())
+            self.last_reconciliation_relative_bound = None
+            return self.closure.solve(
+                MetabolicEnvironment({}, self.conditions), self.previous_solution,
+                targets=targets, internal_scale=1., availability=availability)
+        targets = self._targets(exchange_fluxes)
+        exclusions = set(self.definition.normalization_exclusions)
+        internal_scale = abs(sum(value for reaction, value in exchange_fluxes.items()  # [network flux]
+                                 if reaction not in exclusions))
+        internal_scale = (max(internal_scale, self.target_floor) if self.internal_scale is None  # [network flux units]
+                          else self.internal_scale)
+        maximum = self.definition.reconciliation_relative_bound  # [-], declared half-width cap
+        increment = self.definition.reconciliation_bound_increment  # [-], search spacing
+        last_fraction = maximum - 0.5  # [-], widening beyond the initial half-width
+        fractions = np.append(np.arange(0.0, last_fraction, increment), last_fraction)  # [-]
+        # Include the exact cap even when the increment does not divide its span;
+        # never evaluate a more permissive interval than the user declared.
+        last_error = None
+        network_lower, network_upper = self.network.bounds({})  # [network flux units]
+        positions = {name: i for i, name in enumerate(self.network.reaction_ids)}
+        for fraction in fractions:
+            bounds = {}  # [network flux units]
+            for target in targets:
+                ends = ((0.5 - fraction) * target.value,  # [network flux units]
+                        (1.5 + fraction) * target.value)
+                i = positions[target.reaction_id]
+                bounds[target.reaction_id] = (max(min(ends), network_lower[i]),  # [network flux units]
+                                              min(max(ends), network_upper[i]))
+            if any(low > high for low, high in bounds.values()):
+                last_error = MetabolicInfeasibleError(
+                    'target interval conflicts with declared reaction bounds',
+                    network_id=self.network.network_id, lower_bounds=network_lower,
+                    upper_bounds=network_upper, status='conflicting-bounds')
+                continue
+            environment = MetabolicEnvironment(bounds, self.conditions)
+            try:
+                solution = self.closure.solve(
+                    environment, self.previous_solution, targets=targets,
+                    internal_scale=internal_scale, availability=availability,
+                )
+                self.last_reconciliation_relative_bound = 0.5 + float(fraction)  # [-]
+                return solution
+            except MetabolicInfeasibleError as error:
+                last_error = error
+        raise MetabolicInfeasibleError(
+            "rate targets are infeasible within the explicitly declared "
+            f"maximum relative reconciliation bound {maximum:g}",
+            network_id=self.network.network_id,
+            lower_bounds=last_error.lower_bounds,
+            upper_bounds=last_error.upper_bounds,
+            status=last_error.status,
+            environment_context=self.conditions,
+        ) from last_error
+
+    # Derive actual available inventories on the configured physical bases.
+    def _availability(self, phase, rules, values, matrix, other, supply):
+        """Map all declared exchanges and degradation into joint inventory constraints.
+
+        Parameters
+        ----------
+        phase : LiquidPhase
+            Current phase; supplies ``mass_j`` [kg] and ``mw`` [g/mol].
+        rules : Mapping[str, float]
+            Provider rates, including growth and death [1/day] and degradation
+            rates [1/day].
+        values : Mapping[str, float]
+            Current mechanism states; the population entry is used.
+        matrix : ndarray, shape (n_species, n_reactions)
+            Species change per unit network flux [-].
+        other : ndarray, shape (n_species,)
+            Degradation source rates [mmol/day] for boundary constraints.
+        supply : ndarray, shape (n_species,)
+            Inlet supply [mmol/day].
+
+        Returns
+        -------
+        LinearInventoryAvailability, InventoryAvailability or None
+            Boundary rate constraints without a fixed step; end-of-step inventory
+            constraints with population exposure on a fixed step.
+        """
+        definition = self.definition
+        reactions = list(self.network.reaction_ids)
+        growth_reaction = definition.kinetic_outputs.get('growth_reaction')
+        amounts = np.asarray(phase.mass_j) / np.asarray(phase.mw) * 1e6  # [mmol]
+        if self._step_s is None or self._step_s <= 0.0:
+            return LinearInventoryAvailability.boundary(
+                amounts, matrix * values[self.population_state] * self.unit_converter.exchange_scale,
+                other + supply, growth_index=None if growth_reaction is None else reactions.index(growth_reaction))
+        step_day = self._step_s / definition.constants['seconds_per_day']  # [day]
+        # Preserve the propagation scheme's established multiplication order;
+        # near depletion, roundoff can select a different constrained optimum.
+        increment = supply * step_day  # [mmol]
+        species = list(phase.name_species)
+        for mapping in definition.degradation_mappings:
+            source = species.index(mapping['source'])
+            loss = rules[mapping['rate_output']] * amounts[source] * step_day  # [mmol]
+            increment[source] -= loss
+            for product, coefficient in mapping['products'].items():
+                increment[species.index(product)] += float(coefficient) * loss
+        return InventoryAvailability(
+            amounts, matrix, increment, viable=values[self.population_state],
+            step_day=step_day, cell_flux_scale=self.unit_converter.exchange_scale,
+            growth=rules[definition.kinetic_outputs['growth']],
+            death=rules[definition.kinetic_outputs['death']],
+            growth_index=None if growth_reaction is None else reactions.index(growth_reaction),
+            growth_conversion=(1.0 if growth_reaction is None else
+                               self.unit_converter.growth_scale))
+
+    # Return accepted source rates and the existing native thermal handoff.
+    def get_solver_state_rates(self, *, phase, completed_state, **kwargs):
+        """Evaluate kinetics, reconcile fluxes, and return native culture balances.
+
+        Parameters
+        ----------
+        phase : LiquidPhase
+            Current phase; supplies ``mass_j`` [kg], ``mw`` [g/mol] and ``vol``
+            [m3].
+        completed_state : Mapping
+            Native completed state with the population, product and IVCD states.
+        **kwargs
+            ``inlet_rates`` maps the phase ``mass_j`` key to inlet mass rates
+            [kg/s], counted as supply in inventory constraints. Optional signed
+            ``outlet_rates`` reserve withdrawal on the same species/basis.
+
+        Returns
+        -------
+        TransferResult
+            Species mass rates [kg/s]; population rates [10^6 cell/s] or
+            [kgDW/s]; product rate [g/s]; IVCD rate [10^6 cell day/(mL s)]; and the
+            flux solution and provider result in ``aux``.
+
+        Raises
+        ------
+        ValueError
+            WorkingVolume is absent, provider units disagree with the flux
+            basis, or a death increment, dead-cell removal or product rate
+            is negative.
+        MetabolicNumericalError
+            A post-reconciliation death increment invalidates fixed-step
+            inventories.
+        MetabolicInfeasibleError
+            Targets cannot be reconciled within the declared bounds.
+
+        Notes
+        -----
+        With a fixed step, frozen viable and dead populations solve the coupled
+        linear system exactly: ``X'=(growth-death)*X`` and
+        ``D'=death*X-dead_removal*D``. Death includes newly formed viable cells.
+        Exchange and product exposure retain the existing trapezoidal rule;
+        changing kinetic coefficients still requires step refinement.
+
+        ``aux['material_rate_error_budget']`` reports an explicitly audited
+        numerical feasibility budget [kg/s] for each material species. The
+        native vessel combines it with assembly roundoff at empty inventories;
+        this never changes a returned rate or replaces independent inventory
+        acceptance checks. It is not statistical/model uncertainty or a proven
+        forward-error bound for arbitrarily ill-conditioned reconciliation.
+        """
+        phase_ref = self.solver_state_keys[0].phaseref
+        values = {
+            key.name: float(completed_state[key])
+            for key in self.solver_state_keys
+        }
+        volume_l = biological_volume(phase) * 1000.0  # [L], auxiliary populations/product are separate
+        concentrations = {  # [mmol/L]
+            name: float(mass / mw * 1e6 / volume_l)
+            for name, mass, mw in zip(phase.name_species, phase.mass_j, phase.mw)
+            if name in self.definition.extracellular_species
+        }
+        snapshot_values = values
+        if self.population_state == 'biomass_kg':
+            snapshot_values = dict(viable_cells_million=0., dead_cells_million=0.,
+                                   ivcd_million_cell_day_per_ml=0., **values)
+        snapshot = CultureSnapshot(concentrations, volume_l, **snapshot_values)
+        provider_result = self.rate_provider.evaluate(snapshot, self.conditions)
+        self.unit_converter.validate_rate_units(provider_result.units)
+        self.last_provider_result = provider_result
+        rules = provider_result.rates
+        outputs = self.definition.kinetic_outputs
+        exchange_fluxes = {  # [declared network flux units]
+            reaction: rules[rule]
+            for reaction, rule in dict(outputs["exchange_fluxes"]).items()
+        }
+        species_index = {name: i for i, name in enumerate(phase.name_species)}
+        reaction_index = {name: i for i, name in enumerate(self.network.reaction_ids)}
+        matrix = np.zeros((phase.num_species, len(reaction_index)))  # [-]
+        for mapping in self.definition.exchange_mappings:
+            matrix[species_index[mapping['species']], reaction_index[mapping['reaction']]] += (
+                -float(mapping['internal_coefficient']))
+        other = np.zeros(phase.num_species)  # [mmol/day]
+        for mapping in self.definition.degradation_mappings:
+            source = mapping['source']
+            loss = rules[mapping['rate_output']] * concentrations[source] * volume_l  # [mmol/day]
+            other[species_index[source]] -= loss
+            for product, coefficient in mapping['products'].items():
+                other[species_index[product]] += float(coefficient) * loss
+        inlet_mass = kwargs.get('inlet_rates', {}).get(StateKey('mass_j', phase_ref),  # [kg/s]
+                                                      np.zeros(phase.num_species))
+        supply = self.unit_converter.convert(inlet_mass, 'kg', 'mmol',  # [mmol/day]
+                                             molecular_weight_g_mol=phase.mw) * self.definition.constants['seconds_per_day']
+        outlet_mass = kwargs.get('outlet_rates', {}).get(StateKey('mass_j', phase_ref),
+                                                       np.zeros(phase.num_species))  # [kg/s], signed withdrawal
+        supply += self.unit_converter.convert(outlet_mass, 'kg', 'mmol',
+                    molecular_weight_g_mol=phase.mw) * self.definition.constants['seconds_per_day']  # [mmol/day]
+        solution = self._solve(exchange_fluxes, self._availability(
+            phase, rules, values, matrix, other, supply))
+        self.previous_solution = solution
+        self.last_solution = solution
+        self.last_rates = rules  # [declared provider output units]
+        fluxes = dict(zip(solution.reaction_ids, solution.fluxes))  # [declared network flux units]
+
+        viable = values[self.population_state]  # [10^6 cell] or [kgDW]
+        growth = rules[outputs["growth"]]  # [1/day]
+        if outputs.get("growth_reaction") is not None:
+            growth = (fluxes[outputs["growth_reaction"]]  # [1/day]
+                      * self.unit_converter.growth_scale)
+        death = rules[outputs["death"]]  # [1/day]
+        extra_death = 0.0  # [1/day]
+        if self.death_increment is not None:
+            accepted = {name: fluxes[name] * self.unit_converter.exchange_scale  # [mmol/(population day)]
+                        for name in outputs['exchange_fluxes']}
+            product_reaction = self.definition.product_mapping['reaction']
+            if product_reaction in accepted:
+                accepted[product_reaction] = (fluxes[product_reaction]  # [g/(population day)]
+                    * self.unit_converter.product_mass * self.unit_converter.product_scale)
+            if outputs.get('growth_reaction') is not None:
+                accepted[outputs['growth_reaction']] = growth  # [1/day]
+            extra_death = float(_evaluate(self.death_increment['expression'], rules,  # [1/day]
+                self.definition, snapshot, self.conditions, accepted))
+            if not np.isfinite(extra_death) or extra_death < 0.0:
+                raise ValueError('death_increment must be finite and nonnegative')
+            # Recheck the smaller exposure: less biological production can
+            # matter when it offsets an independent degradation source term.
+            death += extra_death
+            if self._step_s is not None and self._step_s > 0.0:
+                actual_rules = dict(rules, **{outputs['death']: death})
+                availability = self._availability(phase, actual_rules, values, matrix, other, supply)
+                if not self.closure._acceptable(solution.fluxes, solution.lower_bounds,
+                                               solution.upper_bounds, availability):
+                    raise MetabolicNumericalError('post-reconciliation death invalidates step inventories; '
+                                                 'reduce the step or use adaptive integration')
+        self.last_population_rates = dict(growth=growth, basal_death=rules[outputs['death']],  # [rate fields: 1/day; growth_source: descriptive label]
+            death_increment=extra_death, death=death, net_growth=growth-death,
+            growth_source='accepted_flux' if outputs.get('growth_reaction') else 'kinetics')
+        dead_removal = (rules[outputs["dead_removal"]]  # [1/day]
+                        if outputs.get("dead_removal") else 0.0)
+        if dead_removal < 0.0:
+            raise ValueError("the configured dead-cell removal rate is negative")
+        seconds_per_day = self.definition.constants["seconds_per_day"]  # [s/day]
+        step_s = self._step_s  # [s]
+        if step_s is None or step_s <= 0.0:
+            viable_after = viable  # [population]
+            average_viable = viable  # [population]
+            viable_rate = viable * (growth - death) / seconds_per_day  # [population/s]
+            dead_rate = (viable * death - values.get("dead_cells_million", 0.)  # [10^6 cell/s]
+                         * dead_removal) / seconds_per_day
+        else:
+            step_day = step_s / seconds_per_day  # [day]
+            viable_after = viable * np.exp((growth - death) * step_day)  # [population]
+            average_viable = 0.5 * (viable + viable_after)  # [population]
+            viable_rate = (viable_after - viable) / step_s  # [population/s]
+            # Exact frozen system: X'=(growth-death)X, D'=death*X-removal*D.
+            # expm1 preserves its continuous limit when growth-death+removal=0.
+            combined_rate = growth - death + dead_removal  # [1/day]
+            dead_survival = np.exp(-dead_removal * step_day)  # [-]
+            if combined_rate == 0.:
+                new_dead = death * viable * step_day * dead_survival  # [10^6 cell]
+            elif combined_rate > 0.:
+                new_dead = (death * viable_after
+                            * (-np.expm1(-combined_rate * step_day))
+                            / combined_rate)  # [10^6 cell]
+            else:
+                new_dead = (death * viable * dead_survival
+                            * np.expm1(combined_rate * step_day)
+                            / combined_rate)  # [10^6 cell]
+            old_dead = values.get("dead_cells_million", 0.)  # [10^6 cell]
+            dead_rate = (new_dead + old_dead * np.expm1(-dead_removal * step_day)) / step_s  # [10^6 cell/s]
+        mmol_scale = self.unit_converter.exchange_scale  # [mmol/(population day) per flux unit]
+        mmol_per_day = (matrix @ solution.fluxes) * average_viable * mmol_scale  # [mmol/day]
+        material_key = StateKey('mass_j', phase_ref)
+        inlet_rate = kwargs.get('inlet_rates', {}).get(material_key,
+                                                      np.zeros(phase.num_species))  # [kg/s]
+        outlet_rate = kwargs.get('outlet_rates', {}).get(material_key,
+                                                        np.zeros(phase.num_species))  # [kg/s]
+        transport_mass = abs(inlet_rate) + abs(outlet_rate)  # [kg/s]
+        transport_scale = self.unit_converter.convert(transport_mass, 'kg', 'mmol',
+            molecular_weight_g_mol=phase.mw) * seconds_per_day  # [mmol/day]
+        source_scale = transport_scale + (abs(matrix) @ abs(solution.fluxes)) * average_viable * mmol_scale  # [mmol/day]
+        species_rate = self.unit_converter.mass_rates(  # [kg/s]
+            mmol_per_day, phase.mw, amount_unit='mmol', time_unit='s') / seconds_per_day
+        for mapping in self.definition.degradation_mappings:
+            source = mapping['source']
+            rate = rules[mapping['rate_output']] * concentrations[source] * volume_l  # [mmol/day]
+            index = species_index[source]
+            species_rate[index] -= self.unit_converter.mass_rates(
+                rate, phase.mw[index], amount_unit='mmol', time_unit='s') / seconds_per_day
+            source_scale[index] += abs(rate)  # [mmol/day]
+            for product, coefficient in mapping['products'].items():
+                index = species_index[product]
+                species_rate[index] += self.unit_converter.mass_rates(
+                    rate * float(coefficient), phase.mw[index],
+                    amount_unit='mmol', time_unit='s') / seconds_per_day
+                source_scale[index] += abs(rate * float(coefficient))  # [mmol/day]
+
+        # This metadata carries the same declared numerical feasibility budget
+        # into the native material boundary; it is not a prediction uncertainty.
+        # Audit the actual returned mass basis before advertising any allowance.
+        operation_count = len(solution.fluxes) + 1  # [-], dot product plus reconstruction
+        fraction = operation_count * np.finfo(float).eps  # [-], reconstruction dot arithmetic
+        gamma = fraction / (1. - fraction)  # [-], conservative gamma_n allowance
+        reference = np.maximum(abs(solution.lower_bounds), abs(solution.upper_bounds))  # [network flux]
+        reconstruction = (abs(matrix) @ reference) * average_viable * mmol_scale  # [mmol/day]
+        source_budget = self.closure.tolerance * source_scale + gamma * reconstruction  # [mmol/day]
+        material_budget = self.unit_converter.mass_rates(
+            source_budget, phase.mw, amount_unit='mmol', time_unit='s') / seconds_per_day  # [kg/s]
+        if not np.isfinite(material_budget).all():
+            raise MetabolicNumericalError('nonfinite original-unit material feasibility budget')
+        net_source = species_rate + inlet_rate + outlet_rate  # [kg/s]
+        if np.any((phase.mass_j <= 0.) & (net_source < -material_budget)):
+            raise MetabolicNumericalError('accepted metabolic source exceeds its original-unit '
+                                          'numerical feasibility budget at an empty inventory')
+
+        product = self.definition.product_mapping
+        product_rate = (fluxes[product["reaction"]]  # [g/day]
+            * self.unit_converter.product_mass * average_viable * self.unit_converter.product_scale)
+        if product_rate < 0.0:
+            raise ValueError("the configured cumulative-product rate is negative")
+        state_rates = {  # [mass_j: kg/s; cells: 10^6 cell/s; product: g/s; IVCD: 10^6 cell day/(mL s)]
+            StateKey("mass_j", phase_ref): species_rate,
+            StateKey("viable_cells_million", phase_ref): viable_rate,
+            StateKey("dead_cells_million", phase_ref): dead_rate,
+            StateKey("product_g", phase_ref): product_rate / seconds_per_day,
+            StateKey("ivcd_million_cell_day_per_ml", phase_ref): (
+                0.5 * (viable + viable_after) / (volume_l * 1000.0) / seconds_per_day
+            ),
+        }
+        if self.population_state == 'biomass_kg':
+            state_rates = {key: value for key, value in state_rates.items()
+                           if key.name in {'mass_j', 'product_g'}}
+            state_rates[StateKey('biomass_kg', phase_ref)] = viable_rate  # [kgDW/s]
+        return TransferResult(
+            state_rates,
+            {"flux_solution": solution, "rate_provider": provider_result,
+             "material_rate_error_budget": {material_key: material_budget}},
+            float(species_rate.sum()),
         )
