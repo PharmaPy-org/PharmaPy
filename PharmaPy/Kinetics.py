@@ -2404,3 +2404,137 @@ class CrystKinetics:
                 checks.append(False)
         return any(checks)
 
+
+def _check_reference_state(order: float, driving_force: float,
+                           activation_energy: float,
+                           temperature: "float | None") -> float:
+    """Return the Arrhenius exponent of a reference state after checking it.
+
+    Parameters
+    ----------
+    order : float
+        Order of the driving force [-].
+    driving_force : float
+        Reference driving force, in the unit of the supersaturation type.
+    activation_energy : float
+        Activation energy [J/mol].
+    temperature : float or None
+        Reference temperature [K]; may be None when the energy is zero.
+
+    Returns
+    -------
+    float
+        ``activation_energy / (gas_ct * temperature)`` [-]; zero when the
+        activation energy is zero.
+
+    Raises
+    ------
+    ValueError
+        If the order or the energy is not finite, the driving force is not
+        positive, or a nonzero energy comes without a positive temperature.
+    """
+    if not np.isfinite(order) or not np.isfinite(activation_energy):
+        raise ValueError(
+            f"The order ({order}) and the activation energy "
+            f"({activation_energy}) must be finite.")
+    if not np.isfinite(driving_force) or driving_force <= 0:
+        raise ValueError(
+            "The reference driving force must be finite and positive; got "
+            f"{driving_force}.")
+    if activation_energy == 0:
+        return 0.0
+    if temperature is None or not np.isfinite(temperature) or temperature <= 0:
+        raise ValueError(
+            "A nonzero activation energy needs a positive reference "
+            f"temperature [K]; got {temperature}.")
+    return activation_energy / (gas_ct * temperature)
+
+
+def prefactor_from_reference_rate(rate: float, order: float,
+                                  driving_force: float,
+                                  activation_energy: float = 0.0,
+                                  temperature: "float | None" = None) -> float:
+    """Return the prefactor of a power-law rate from the rate at a reference.
+
+    The built-in mechanisms of ``CrystKinetics`` are
+    ``k * exp(-E / (R T)) * force**n``. A fit that varies the rate at a typical
+    driving force and temperature keeps ``k`` from trading against ``n`` and
+    ``E``; this gives the ``k`` such a rate stands for.
+
+    Parameters
+    ----------
+    rate : float
+        Rate at the reference state: [um/s] for growth and dissolution,
+        [#/m**3/s] for nucleation.
+    order : float
+        Order ``n`` of the driving force [-].
+    driving_force : float
+        Reference driving force, positive, in the unit of the supersaturation
+        type and solubility basis of the kinetics: [-] for 'relative', the
+        concentration unit for 'absolute'.
+    activation_energy : float, optional
+        Activation energy ``E`` [J/mol]. Default 0.
+    temperature : float, optional
+        Reference temperature [K]. Required when ``E`` is not zero.
+
+    Returns
+    -------
+    float
+        Prefactor ``k``, in rate units over the driving-force unit to the
+        power ``n``: ``rate * exp(E / (R T)) / driving_force**n``, with the
+        gas constant of this module.
+
+    Raises
+    ------
+    ValueError
+        If the order or the energy is not finite, the driving force is not
+        positive, or a nonzero energy comes without a positive temperature.
+
+    Notes
+    -----
+    For secondary nucleation the moment factor ``(kv * moment)**s_2`` is not
+    part of the reference: the rate is then per unit of that factor.
+    """
+    exponent = _check_reference_state(order, driving_force, activation_energy,
+                                      temperature)  # [-]
+    return rate * np.exp(exponent) / driving_force ** order
+
+
+def reference_rate_from_prefactor(prefactor: float, order: float,
+                                  driving_force: float,
+                                  activation_energy: float = 0.0,
+                                  temperature: "float | None" = None) -> float:
+    """Return the rate of a power law at a reference state.
+
+    The inverse of `prefactor_from_reference_rate`.
+
+    Parameters
+    ----------
+    prefactor : float
+        Prefactor ``k``, in rate units over the driving-force unit to the
+        power ``n``.
+    order : float
+        Order ``n`` of the driving force [-].
+    driving_force : float
+        Reference driving force, positive, in the unit of the supersaturation
+        type and solubility basis of the kinetics.
+    activation_energy : float, optional
+        Activation energy ``E`` [J/mol]. Default 0.
+    temperature : float, optional
+        Reference temperature [K]. Required when ``E`` is not zero.
+
+    Returns
+    -------
+    float
+        ``k * exp(-E / (R T)) * driving_force**n``: [um/s] for growth and
+        dissolution, [#/m**3/s] for nucleation.
+
+    Raises
+    ------
+    ValueError
+        If the order or the energy is not finite, the driving force is not
+        positive, or a nonzero energy comes without a positive temperature.
+    """
+    exponent = _check_reference_state(order, driving_force, activation_energy,
+                                      temperature)  # [-]
+    return prefactor * np.exp(-exponent) * driving_force ** order
