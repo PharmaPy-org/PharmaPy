@@ -170,8 +170,10 @@ not establish independent scientific acceptance.
 
 Synthetic chemostat dilution, Monod equilibrium and washout are qualified through
 `ContinuousReactor`. This does not establish experimental continuous-culture
-predictivity or implement selective cell retention/perfusion. WP3.2 affine/hybrid
-implementations and WP3.3 calibration/design are excluded. A successful forward
+predictivity or implement selective cell retention/perfusion. WP3.2 supplies named kinetic selection, bounded positive corrections and a
+native estimation handoff. The following demonstration slice supplies its
+reproducible synthetic calibration workflow. Broad empirical calibration
+and experiment design remain WP3.3 scope. A successful forward
 run does not close those acceptance gaps. Original observations remain in
 `reference/`; generated evidence, notebook outputs and historical published
 comparison figures are not distributed.

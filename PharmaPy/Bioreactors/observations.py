@@ -15,14 +15,16 @@ so source order, repeated samples and replay inputs are never discarded.
 
 from collections.abc import Mapping
 from copy import deepcopy
-from typing import Optional, Sequence
+from pathlib import Path
+from typing import Optional, Sequence, Union
 
 import numpy as np
+from numpy.typing import ArrayLike
 
 from PharmaPy.ParamEstim import Experiment, Measurement
 
 from .BioreactorUnitConverter import BioreactorUnitConverter
-from .construction import NativeBioreactorAssembly
+from .construction import NativeBioreactorAssembly, build_bioreactor
 
 
 # Declaration layout ----------------------------------------------------------
@@ -275,3 +277,122 @@ def predict_measurements(assembly: "NativeBioreactorAssembly", histories: Sequen
     sampled = {name: item.x for name, item in observations.measurements.items()}  # [s]
     predictions = _predict_fields(assembly, histories, fields, sampled)
     return Experiment(predictions, args=observations.args, kwargs=observations.kwargs)
+
+
+# Shared estimation handoff ----------------------------------------------------
+def simulate_measurements(parameters: ArrayLike, time_s: ArrayLike, *,
+                          case: Mapping, parameter_names: Sequence[str],
+                          declaration: Mapping, thermo_path: Union[str, Path],
+                          definition: Optional[Mapping] = None,
+                          source_data: Optional[Mapping] = None) -> np.ndarray:
+    """Connect native bioreactor observations to the shared estimation callback.
+
+    Parameters
+    ----------
+    parameters : array_like
+        Finite real scalar-parameter vector, shape ``(n_parameters,)``, in
+        ``parameter_names`` order and the original input units/bases.
+    time_s : array_like
+        Nonempty finite reporting times [s], shape ``(n_times,)``. Requested
+        order and replicates are preserved; every time must lie in the case's
+        simulated interval. Fixed-step runs require existing grid points.
+    case : Mapping
+        Single combined schema-3 process input with explicit physical units.
+    parameter_names : sequence of str
+        Unique dotted scalar paths relative to mechanism ``parameters``.
+        Existing coefficient-list indices (e.g. ``coefficients.response.0``)
+        are accepted. All other declared parameters stay fixed.
+    declaration : Mapping
+        Existing observation declaration. Its field insertion order defines
+        the returned columns; each field retains its declared unit/basis and
+        event side. ``time_s`` always uses seconds, independent of the source
+        observation declaration's time unit.
+    thermo_path : path-like
+        Existing native thermodynamic JSON input, read by the public builder.
+    definition : Mapping, optional
+        Removed separate-input form. A supplied value raises a migration error;
+        put all process specifications in the combined ``case`` document.
+
+    source_data : Mapping, optional
+        Retained raw observations from a native Experiment. Validated against
+        the declaration; values remain source evidence and never replace model predictions.
+
+    Returns
+    -------
+    numpy.ndarray
+        Predicted concentrations or temperatures, shape ``(n_times, n_fields)``,
+        in declaration field order and units. One sample or one field retains both axes.
+
+    Raises
+    ------
+    ValueError
+        Parameter names are empty, repeated or unknown, the vector is malformed
+        or nonfinite, requested times are invalid, or native input/domain
+        validation rejects the configured model.
+    RuntimeError
+        A native solve fails or a required reporting state is absent.
+
+    Notes
+    -----
+    Each evaluation copies input declarations, replaces only selected existing
+    scalars, and constructs a fresh native assembly. This retains builder
+    validation before graph expansion and isolates schedules, solver caches and
+    reconciliation history across parameter trials and failed evaluations.
+    No interpolation, residual alignment, optimizer or analytic sensitivity
+    implementation is added here. Use shared ``ParameterEstimation`` with
+    ``output_names=tuple(declaration['fields'])``. Its current default parameter
+    steps remain nonzero at zero-valued parameters. Choose and refine explicit
+    model-scaled increments when qualifying numerical derivative accuracy.
+    """
+    if definition is not None:
+        raise ValueError('separate bioreactor inputs are unsupported; supply one canonical combined case')
+    values = np.asarray(parameters)  # [parameter-specific input units]
+    if (values.ndim != 1 or values.dtype.kind not in 'iuf'
+            or not np.isfinite(values).all()):
+        raise ValueError('parameter vector must be one-dimensional, finite and real')
+    if isinstance(parameter_names, str):
+        raise ValueError('parameter_names must be a nonempty sequence of unique paths')
+    names = tuple(parameter_names)
+    if (not names or any(not isinstance(name, str) or not name for name in names)
+            or len(set(names)) != len(names)):
+        raise ValueError('parameter_names must be nonempty unique scalar paths')
+    if values.shape != (len(names),):
+        raise ValueError('parameter vector must match parameter_names in length')
+    times = np.asarray(time_s)  # [s]
+    if (times.ndim != 1 or not times.size or times.dtype.kind not in 'iuf'
+            or not np.isfinite(times).all()):
+        raise ValueError('requested times must be a nonempty finite real vector [s]')
+    fields = _validate_declaration(declaration)
+    if source_data is not None:
+        read_observations(declaration, source_data)
+    case_copy = deepcopy(case)
+    groups = case_copy.get('parameters', {})
+    bound_scalars = set()
+    for name, value in zip(names, values):
+        container = groups
+        parts = (name,) if name in groups else name.split('.')
+        try:
+            for part in parts:
+                parent = container
+                key = int(part) if isinstance(parent, list) and part.isdecimal() else part
+                container = parent[key]
+        except (KeyError, IndexError, TypeError):
+            raise ValueError(f'unknown parameter scalar {name!r}') from None
+        if not np.isscalar(container) or isinstance(container, (str, bool)):
+            raise ValueError(f'unknown parameter scalar {name!r}')
+        # Equivalent list indices such as 0 and 00 must not overwrite one target.
+        location = (id(parent), key)
+        if location in bound_scalars:
+            raise ValueError('parameter_names must refer to distinct scalars; '
+                             f'{name!r} repeats a target')
+        bound_scalars.add(location)
+        parent[key] = float(value)  # [selected parameter input unit/basis]
+    assembly = build_bioreactor(case_copy, thermo_path=thermo_path)
+    histories = assembly.solve(report_times=np.unique(times))
+    fields = _validate_declaration(declaration, assembly.phase.name_species)
+    order = np.argsort(times, kind='stable')
+    sorted_times = times[order]  # [s], retain repeated requested instants
+    prediction = _predict_fields(assembly, histories, fields,
+                                 {name: sorted_times for name in fields})
+    inverse = np.argsort(order)
+    return np.column_stack([prediction[name].values[inverse] for name in fields])
