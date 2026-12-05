@@ -875,6 +875,10 @@ class MultiPhaseVessel():
         # Resolved outlet streams, available once the unit has been solved.
         self.outlet_conditions = None
 
+        # The outlets the last material balance discharged, after the
+        # positivity limiter throttled them. None until the first evaluation.
+        self._last_resolved_outlets = None
+
         # Memo for evaluate_events, keyed on the exact (time, states).
         self._event_cache_key = None
         self._event_cache_values = None
@@ -2270,6 +2274,36 @@ class MultiPhaseVessel():
                 operating_conditions,
                 limiter_dt=1.0,
             ):
+            """
+            Resolve the outlets and throttle the material contributions.
+
+            Parameters
+            ----------
+            time : float
+                Time [s].
+            completed_state : dict
+                Solver and derived states keyed by ``StateKey``.
+            resolved_inlets : StreamConditions
+                Inlet streams at ``time``.
+            operating_conditions : dict
+                Operating conditions keyed by ``OperatingKey``.
+            limiter_dt : float, optional
+                Horizon over which the positivity limiter anticipates
+                depletion [s]. Default 1.0.
+
+            Returns
+            -------
+            MaterialContributionBuffer
+                The contributions, with the consuming terms throttled so
+                that no phase inventory is driven negative.
+
+            Notes
+            -----
+            The limiter scales the outlet transfers in place along with their
+            contributions, so the resolved outlets end up holding what
+            actually left. They are kept as ``_last_resolved_outlets``, which
+            ``discharged_outlets`` reports.
+            """
 
             resolved_outlets = self._resolve_outlets(
                 completed_state,
@@ -2288,6 +2322,9 @@ class MultiPhaseVessel():
                 completed_state,
                 limiter_dt
             )
+
+            # Scaled in place above, so this is the outlet that actually left.
+            self._last_resolved_outlets = resolved_outlets
 
             return buffer
 
@@ -3375,13 +3412,19 @@ class MultiPhaseVessel():
             Unpacked solver state trajectories keyed by ``StateKey``.
         output_history : dict
             Replayed output state trajectories keyed by ``StateKey``.
+
+        Notes
+        -----
+        ``outlet_conditions``, behind ``Outlet``, holds the final outlets as
+        ``discharged_outlets`` reports them, after the positivity limiter.
         """
         completed_state = self.complete_state(completed_state,time[-1])
         # The final condition is one point in time, as the line above
         # already assumes. Passing the whole array made the controller and
         # the inlet trajectory return arrays where scalars belong.
         resolved_inlets,operating_conditions = self.get_operating_conditions(time[-1],completed_state)
-        resolved_outlets = self._resolve_outlets(completed_state,operating_conditions)
+        resolved_outlets = self.discharged_outlets(
+            time[-1], completed_state, resolved_inlets, operating_conditions)
 
         # The resolved streams live in a workspace that later evaluations
         # overwrite, so the reported final condition takes its own copy.
@@ -3474,6 +3517,12 @@ class MultiPhaseVessel():
         The pseudo vessel contains the model structure, phases, mechanisms,
         connections, and controller, but does not contain the integrator or
         other runtime solver objects.
+
+        Returns
+        -------
+        MultiPhaseVessel
+            A reset copy of this vessel, of the same type, with no
+            integrator and no outlets from a previous evaluation.
         """
 
         pseudo = object.__new__(type(self))
@@ -3490,6 +3539,7 @@ class MultiPhaseVessel():
             "derivatives",
             "elapsed_time",
             "outlet_conditions",
+            "_last_resolved_outlets",
         }
 
         for name, value in self.__dict__.items():
@@ -3504,6 +3554,15 @@ class MultiPhaseVessel():
 
         # The pseudo is not an integratable vessel.
         pseudo.integrator = None
+        pseudo._last_resolved_outlets = None
+
+        # The phase lookup is keyed on id(phase), and those integer keys
+        # survive the copy while the phases themselves are new objects, so
+        # it has to be rebuilt against the pseudo's own phases. The replay
+        # evaluates the material balances to report the discharged outlets,
+        # and a cross-phase mechanism looks its phases up there.
+        if pseudo.phase_states._compiled:
+            pseudo.phase_states.compile(pseudo.Phases)
 
         pseudo.reset()
 
@@ -3519,17 +3578,23 @@ class MultiPhaseVessel():
 
         Parameters
         ----------
-        solver_states : ndarray
-            Solver state history returned by the integrator.
-
         time : ndarray
-            Accepted/output time points corresponding to solver_states.
+            Accepted output times [s].
+        solver_history : dict
+            Solver state trajectories keyed by ``StateKey``, one entry per
+            time in ``time``.
 
         Returns
         -------
         dict
             Dictionary keyed by StateKey containing the reconstructed output
             histories.
+
+        Notes
+        -----
+        Each point evaluates its outlets with ``discharged_outlets``, so the
+        outlet outputs, ``outlet_vol_flow`` among them, are what the
+        right-hand side discharged after the positivity limiter.
         """
 
         pseudo = self.create_pseudo()
@@ -3569,8 +3634,10 @@ class MultiPhaseVessel():
             # -----------------------------
             resolved_inlets, operating_conditions = (pseudo.get_operating_conditions(t,completed_state))
 
-            resolved_outlets = pseudo._resolve_outlets(
+            resolved_outlets = pseudo.discharged_outlets(
+                t,
                 completed_state,
+                resolved_inlets,
                 operating_conditions,
             )
 
@@ -3601,3 +3668,51 @@ class MultiPhaseVessel():
             )
 
         return output_history
+
+    def discharged_outlets(self, time, completed_state, resolved_inlets,
+                           operating_conditions):
+        """
+        Return the outlets as the right-hand side discharged them.
+
+        Resolving the outlets is not enough: ``unit_model`` then lets the
+        positivity limiter throttle them, and what leaves is the throttled
+        flow. This runs the same steps, through ``limit_material_rates``, so
+        the results replay and the final conditions cannot disagree with the
+        material balance that was integrated.
+
+        Parameters
+        ----------
+        time : float
+            Time [s].
+        completed_state : dict
+            Solver and derived states keyed by ``StateKey``, with the vessel
+            phases already updated to them.
+        resolved_inlets : StreamConditions
+            Inlet streams at ``time``.
+        operating_conditions : dict
+            Operating conditions keyed by ``OperatingKey``.
+
+        Returns
+        -------
+        StreamConditions
+            The outlet streams after the limiter. They live in the vessel's
+            outlet workspace, which the next evaluation overwrites, so a
+            caller that keeps them takes a copy.
+
+        Notes
+        -----
+        The limiter looks ``positivity_horizon`` [s] ahead, as ``unit_model``
+        does by default. While it is engaged, as during the nucleation
+        start-up of a continuous crystallizer, the discharged flow is below
+        what the level controller asks for.
+        """
+
+        self.limit_material_rates(
+            time,
+            completed_state,
+            resolved_inlets,
+            operating_conditions,
+            limiter_dt=self.positivity_horizon,
+        )
+
+        return self._last_resolved_outlets
