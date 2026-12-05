@@ -72,9 +72,11 @@ the volume shares a sizing instrument would report.
 product size distribution all reported (Leeming et al. 2023, open access, CC BY 4.0).
 `hexamine/kinetics_from_measured_size.ipynb` fits growth and nucleation to it on the
 refactored crystallizer with `ParameterEstimation`, and shows step by step what a
-measured crystal size adds to a concentration curve. Its data were read from the
-figures of the paper and are in the folder with the scripts that read them; see
-`hexamine/README.md`.
+measured crystal size adds to a concentration curve. `hexamine_m6.py` wraps that case
+in the shared WP1 calibration-record, replay, derivative/refinement check, profile
+bound, and experiment-design (`rank_experiments`) CLI workflow. Its data were read
+from the figures of the paper and are in the folder with the scripts that read them;
+see `hexamine/README.md`.
 
 A new dataset needs a layout description per text-file kind and a dataset
 description; `caffeine/`, `azithromycin/` and `oaba/` are the examples, each with
