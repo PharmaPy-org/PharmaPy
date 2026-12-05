@@ -67,6 +67,7 @@ from PharmaPy.jac_module import DEFAULT_OUTPUT_RTOL, numerical_jac_central
 
 
 CASE = Path(__file__).with_name("hexamine")
+PUBLISHED_RECORDS_DIR = CASE / "records"
 CASE_ID = "hexamine_ethanol_batch_cooling"
 MODEL_NAME = "examples.pat.hexamine_m6:predict_run"
 SHARING_STATEMENT = (
@@ -1969,6 +1970,7 @@ def replay_hexamine(
     seed: str | None = None,
     verify_checkout: bool = True,
     checkout_root: Path | None = None,
+    allow_revision_change: bool = False,
 ) -> ParameterEstimation:
     """Verify source, provenance, and embedded observations, then replay fit.
 
@@ -1979,7 +1981,7 @@ def replay_hexamine(
     record : CalibrationRecord
         Loaded calibration record created by this workflow.
     revision : str
-        Expected Git commit hash.
+        Expected Git commit hash of the current checkout.
     seed : {'lognormal', 'measured'}, optional
         Optional explicit seed-model assertion. Raises ``ValueError`` if it
         conflicts with the seed model stored in ``record``.
@@ -1988,6 +1990,11 @@ def replay_hexamine(
         replaying. Pass False only for isolated temporary-directory fixtures.
     checkout_root : pathlib.Path, optional
         Optional explicit Git root forwarded to ``verify_source``.
+    allow_revision_change : bool, optional
+        If False (default), require ``record.model.revision == revision``.
+        Set True when replaying a published record committed at an earlier
+        revision on a clean successor checkout; all data-hash, solver-setting,
+        and embedded-observation checks remain enforced.
 
     Returns
     -------
@@ -1998,9 +2005,10 @@ def replay_hexamine(
     Raises
     ------
     ValueError
-        If checkout verification, case/model identity, revision, seed model,
-        input hashes, solver settings, parameter structure, or embedded
-        observations fail validation.
+        If checkout verification, case/model identity, revision (when
+        ``allow_revision_change`` is False), seed model, input hashes, solver
+        settings, parameter structure, or embedded observations fail
+        validation.
     PharmaPy.Records.RerunMismatchError
         If replayed parameters deviate from recorded values beyond ``REPLAY_RTOL``.
     """
@@ -2008,8 +2016,12 @@ def replay_hexamine(
         verify_source(revision, root=checkout_root)
     if record.case != CASE_ID or record.model.name != MODEL_NAME:
         raise ValueError("The record belongs to a different case or model.")
-    if record.model.revision != revision:
-        raise ValueError("Pass the source revision recorded by the hexamine fit.")
+    if not allow_revision_change and record.model.revision != revision:
+        raise ValueError(
+            "Pass the source revision recorded by the hexamine fit "
+            f"({record.model.revision}), or pass --allow-revision-change to "
+            "replay a published record on a later clean checkout."
+        )
     if len(record.transformations) != 1:
         raise ValueError("The hexamine record requires one input provenance entry.")
     inputs = record.transformations[0].parameters
@@ -2098,6 +2110,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--revision", required=True, help="Full source Git revision of this checkout"
+    )
+    parser.add_argument(
+        "--allow-revision-change",
+        action="store_true",
+        help=(
+            "Allow --replay of a published record created on an earlier Git "
+            "commit while still enforcing clean checkout, input hashes, and "
+            "embedded observation checks."
+        ),
     )
     artifacts = parser.add_mutually_exclusive_group(required=True)
     artifacts.add_argument(
@@ -2202,6 +2223,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             options.revision,
             seed=options.seed,
             verify_checkout=False,
+            allow_revision_change=options.allow_revision_change,
         )
         current_env = environment_identity(root)
         recorded_env = (
@@ -2214,7 +2236,15 @@ def main(argv: Sequence[str] | None = None) -> None:
             if recorded_env == current_env
             else "environment metadata differs from record"
         )
-        print(f"Reproduced the hexamine fit in {options.replay} ({env_note}).")
+        rev_note = (
+            f"exact revision {options.revision[:7]}"
+            if record.model.revision == options.revision
+            else f"recorded {record.model.revision[:7]} replayed on {options.revision[:7]}"
+        )
+        print(
+            f"Reproduced the hexamine fit in {options.replay} "
+            f"({rev_note}; {env_note})."
+        )
         return
 
     seed_model = "lognormal" if options.seed is None else options.seed
