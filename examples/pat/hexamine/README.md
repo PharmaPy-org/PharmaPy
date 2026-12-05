@@ -105,6 +105,20 @@ Pass `--seed measured` to repeat the calibration, profile bound, replay, and
 experiment-design ranking with the digitized Figure 6 measured seed distributions.
 On `--replay`, `--seed` is optional; if supplied, it must match the record.
 
+Published calibration records for both seed models live under
+`examples/pat/hexamine/records/` (`hexamine_lognormal.json` and
+`hexamine_measured.json`). Because a committed record stores the Git commit
+that produced it rather than the later commit that adds the JSON file, replay
+a published record on a clean successor checkout with `--allow-revision-change`
+(all clean-checkout, SHA-256 input, solver-setting, and embedded-observation
+checks remain enforced):
+
+```bash
+pixi run -e assimulo python -m examples.pat.hexamine_m6 \
+    --revision "$(git rev-parse HEAD)" --allow-revision-change \
+    --replay examples/pat/hexamine/records/hexamine_lognormal.json
+```
+
 ### Calibration and identifiability contract
 
 - **Model and solver:** refactored `BatchCrystallizer` with 5-moment

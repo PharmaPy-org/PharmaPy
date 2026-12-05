@@ -366,6 +366,93 @@ def test_cli_seed_default_and_replay_seed_or_solver_conflict(tmp_path):
         )
 
 
+@pytest.mark.unit
+def test_replay_allow_revision_change_default_and_guard(tmp_path):
+    assert (
+        hexamine_m6.parse_args(["--revision", "abc", "--replay", "r.json"]).allow_revision_change
+        is False
+    )
+    assert (
+        hexamine_m6.parse_args(
+            ["--revision", "abc", "--replay", "r.json", "--allow-revision-change"]
+        ).allow_revision_change
+        is True
+    )
+
+    case = copytree(hexamine_m6.CASE, tmp_path / "hexamine")
+    record_path = tmp_path / "hexamine.json"
+    _make_record_fixture(case, "earlier_commit_sha", seed_model="lognormal").save(record_path)
+    loaded = CalibrationRecord.load(record_path)
+
+    # Default strict replay rejects a different checkout revision.
+    with pytest.raises(ValueError, match="source revision recorded by the hexamine fit"):
+        hexamine_m6.replay_hexamine(
+            case, loaded, "later_commit_sha", verify_checkout=False
+        )
+
+    # allow_revision_change=True skips only the commit-hash equality check and
+    # still rejects conflicting seed models and tampered source bytes.
+    with pytest.raises(ValueError, match="conflicts with record seed_model"):
+        hexamine_m6.replay_hexamine(
+            case,
+            loaded,
+            "later_commit_sha",
+            seed="measured",
+            verify_checkout=False,
+            allow_revision_change=True,
+        )
+
+
+@pytest.mark.unit
+def test_published_hexamine_records_match_case_sources_and_observations():
+    measurements, model_inputs = hexamine_m6.case_inputs(hexamine_m6.CASE)
+    expected_hashes = measurements | model_inputs
+    expected_fits = {
+        "lognormal": (-7.44949, 1.54005, 4.09e4),
+        "measured": (-7.61429, 1.66770, 7.66e4),
+    }  # (log10_G_ref [log10(m/s)], g [-], nominal 95% upper J_ref [1/m**3/s])
+
+    for seed_model, (exp_log_g, exp_order, exp_j_upper) in expected_fits.items():
+        path = hexamine_m6.PUBLISHED_RECORDS_DIR / f"hexamine_{seed_model}.json"
+        assert path.is_file(), f"Missing published calibration record {path}"
+        record = CalibrationRecord.load(path)
+        assert record.case == hexamine_m6.CASE_ID
+        assert record.model.name == hexamine_m6.MODEL_NAME
+        assert len(record.model.revision) == 40
+        assert tuple(record.output_names or ()) == hexamine_m6.OUTPUT_NAMES
+        assert tuple(p.name for p in record.parameters) == tuple(hexamine_m6.PARAMETER_UNITS)
+        assert tuple(p.optimized for p in record.parameters) == (True, True, False)
+        assert record.parameters[2].seed == hexamine_m6.FIXED_LOG10_J_REF
+        assert record.parameters[0].fitted == pytest.approx(exp_log_g, abs=5.0e-4)
+        assert record.parameters[1].fitted == pytest.approx(exp_order, abs=5.0e-3)
+
+        assert len(record.transformations) == 1
+        params = record.transformations[0].parameters
+        assert params["seed_model"] == seed_model
+        recorded_hashes = {src.name: src.sha256 for src in record.sources}
+        recorded_hashes.update(params["source_sha256"])
+        assert recorded_hashes == expected_hashes
+
+        case_data = hexamine_m6.load_case(hexamine_m6.CASE, seed_model)
+        hexamine_m6._verify_embedded_experiments(record, case_data)
+
+        model_solver = record.solver.model_solver
+        assert model_solver["rtol"] == hexamine_m6.CVODE_OPTIONS["rtol"]
+        assert model_solver["atol"] == hexamine_m6.CVODE_OPTIONS["atol"]
+        assert model_solver["inventory_rtol"] == hexamine_m6.BALANCE_RTOL
+        diag = model_solver["diagnostics"]
+        assert diag["numerical_directions_resolved"] is True
+        assert diag["nucleation_profile"]["joint_identifiable"] is False
+        assert "log10_J_ref" in diag["nucleation_profile"]["joint_unresolved_parameters"]
+        assert diag["nucleation_profile"]["nominal_95_upper_J_ref_1_m3_s"] == pytest.approx(
+            exp_j_upper, rel=2.0e-2
+        )
+        design = diag["experiment_design"]
+        assert list(design.keys())[0] == "low_seed_fast_cool"
+        assert design["low_seed_fast_cool"]["within_observed_supersaturation_envelope"] is False
+        assert design["high_seed_slow_cool"]["within_observed_supersaturation_envelope"] is True
+
+
 @pytest.mark.assimulo
 @pytest.mark.integration
 @pytest.mark.parametrize(
