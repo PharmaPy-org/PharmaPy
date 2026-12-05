@@ -1316,10 +1316,17 @@ class Evaporator(_StructuralPresenceMixin):
             Liquid inventory [mol] with temperature [K], pressure [Pa], and
             mole fractions [-]. Internal nitrogen post-processing uses this
             path to preserve the terminal state and original charge.
+
+        Notes
+        -----
+        ``paths`` pairs the phase database with the nitrogen properties
+        shipped as package data (``PharmaPy/data/evaporator``), so the
+        database resolves in installed distributions as well as in a
+        source checkout.
         """
         path_comp = phase.path_data
-        path_inert = '/data/evaporator/props_nitrogen.json'
-        path_inert = str(Path(__file__).parents[1]) + path_inert
+        path_inert = str(Path(__file__).parent / 'data' / 'evaporator'
+                         / 'props_nitrogen.json')
         paths = [path_comp, path_inert]
         self.paths = paths
 

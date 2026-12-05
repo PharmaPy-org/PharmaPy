@@ -73,8 +73,9 @@ CLOSED_FORM_RTOL = 1e-12  # [-]
 # Units: mw [g/mol], t_crit [K], rho_liq and rho_solid [kg/m**3], Antoine
 # p_vap A [-], B [K], C [K] of log10(p/[Pa]) = A - B/(T + C), henry_constant
 # [Pa] on a liquid mole-fraction basis, surf_tension [N/m]. "gas" is
-# nitrogen-like (Henry constant of data/evaporator/props_nitrogen.json) and
-# "gas_without_henry" oxygen-like; both are supercritical at VLE_TEMP.
+# nitrogen-like (Henry constant of
+# PharmaPy/data/evaporator/props_nitrogen.json) and "gas_without_henry"
+# oxygen-like; both are supercritical at VLE_TEMP.
 ANTOINE = {
     "solvent": (10.24, 1595.8, -46.7),
     "solute": (9.0, 3000.0, -50.0),
@@ -1079,7 +1080,7 @@ def test_metadata_keys_do_not_warn(tmp_path):
 
 
 @pytest.mark.parametrize("relative_path, expected", [
-    ("data/evaporator/props_nitrogen.json", []),
+    ("PharmaPy/data/evaporator/props_nitrogen.json", []),
     ("tests/Flowsheet/data/compound_database.json", []),
     ("tests/integration/data/pfr_test_pure_comp.json", []),
     ("workshop_data/Case_study_1/compounds_ziegler.json", []),
