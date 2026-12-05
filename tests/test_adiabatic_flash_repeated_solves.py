@@ -22,8 +22,9 @@ Fixtures:
 
 * The issue reproduction: a synthetic light/heavy binary (the numerical
   contract fixture of the issue, not calibrated data; units in
-  ``BINARY``) with the packaged nitrogen (data/evaporator/props_nitrogen.json,
-  critical temperature 126.14 K), 100 mol at 370 K and 1 atm with mole
+  ``BINARY``) with the packaged nitrogen
+  (PharmaPy/data/evaporator/props_nitrogen.json, critical temperature
+  126.14 K), 100 mol at 370 K and 1 atm with mole
   fractions 0.40/0.55/0.05, seeded from the feed. Its subcritical control
   is the binary alone at 350 K, flashed at 300 Pa.
 * The flowsheet: the shipped five-species database with the packaged
@@ -50,8 +51,8 @@ from PharmaPy.Streams import LiquidStream
 
 pytestmark = pytest.mark.unit
 
-NITROGEN_PATH = (Path(__file__).resolve().parents[1] / 'data' / 'evaporator'
-                 / 'props_nitrogen.json')
+NITROGEN_PATH = (Path(__file__).resolve().parents[1] / 'PharmaPy' / 'data'
+                 / 'evaporator' / 'props_nitrogen.json')
 # Issue #319 synthetic binary: mw [g/mol], t_crit and tref_hvap [K],
 # rho_liq [kg/m**3], constant cp_liq [J/mol/K], delta_hvap [J/mol], and
 # p_vap = [A, B, C] of log10(P/Pa) = A - B/(T + C), B and C in K.
