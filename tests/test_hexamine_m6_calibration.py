@@ -1,0 +1,537 @@
+"""Hexamine WP1 adoption tests: provenance, replay, diagnostics, and design.
+
+Covers core (Assimulo-free) contracts for ``examples.pat.hexamine_m6``:
+
+- Figure 4 working solubility/ramp recovery and 5-min observation loading across
+  both ``lognormal`` and ``measured`` seed treatments;
+- ``measurement_diagnostics`` residual metrics and shape/finiteness/empty guards;
+- derivative-disagreement sanitization before ``get_identifiability``;
+- ``verify_source`` clean-checkout enforcement including untracked module
+  shadowing under ``PharmaPy/`` and ``examples/pat/`` (via real temp Git repos);
+- ``replay_hexamine`` rejection of tampered on-disk CSVs, tampered or reordered
+  embedded ``Experiment`` observations, conflicting ``--seed`` flags, and
+  mismatched CVode settings.
+
+Assimulo-marked integration tests verify native 3-parameter handoff, CVode
+``solver_options`` sensitivity, end-to-end ``fit -> check_derivatives ->
+observable_refinement -> get_identifiability -> capture_record -> save/load ->
+replay -> design_experiments``, and the joint 3-parameter nucleation screen.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from shutil import copytree
+from subprocess import run as run_process
+
+import numpy as np
+import pytest
+
+from examples.pat import hexamine_m6
+from PharmaPy.Records import (
+    CalibrationRecord,
+    DataSource,
+    ModelRevision,
+    ParameterRecord,
+    SolverSettings,
+    Transformation,
+)
+
+
+def _init_temp_git_repo(repo: Path) -> str:
+    """Create a real minimal Git repository with tracked PharmaPy layout files."""
+    (repo / "PharmaPy").mkdir(parents=True)
+    (repo / "examples" / "pat").mkdir(parents=True)
+    (repo / "PharmaPy" / "stub_module.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (repo / "examples" / "pat" / "stub_case.py").write_text("CASE = 1\n", encoding="utf-8")
+    (repo / "pyproject.toml").write_text("[project]\nname = 'stub'\n", encoding="utf-8")
+    (repo / "pixi.lock").write_text("version: 6\n", encoding="utf-8")
+    run_process(["git", "init", "-q"], cwd=repo, check=True)
+    run_process(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    run_process(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
+    run_process(["git", "add", "."], cwd=repo, check=True)
+    run_process(["git", "commit", "-q", "-m", "Initial fixture"], cwd=repo, check=True)
+    return run_process(
+        ["git", "rev-parse", "HEAD"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _make_record_fixture(
+    case_dir: Path, revision: str, seed_model: str = "lognormal"
+) -> CalibrationRecord:
+    """Build a valid CalibrationRecord fixture for core tampering boundary tests."""
+    case_data = hexamine_m6.load_case(case_dir, seed_model)
+    experiments = hexamine_m6.build_experiments(case_data)
+    measurements, model_inputs = hexamine_m6.case_inputs(case_dir)
+    # Representative interior growth estimates [log10(m/s), -] and fixed
+    # negligible nucleation [log10(1/m**3/s)] matching the hexamine schema.
+    params = (
+        ParameterRecord(
+            "log10_G_ref",
+            "log10(m/s)",
+            hexamine_m6.GROWTH_INITIAL_THETA[0],
+            lower=hexamine_m6.JOINT_LOWER_BOUNDS[0],
+            upper=hexamine_m6.JOINT_UPPER_BOUNDS[0],
+            optimized=True,
+            fitted=-7.45,
+        ),
+        ParameterRecord(
+            "g",
+            "1",
+            hexamine_m6.GROWTH_INITIAL_THETA[1],
+            lower=hexamine_m6.JOINT_LOWER_BOUNDS[1],
+            upper=hexamine_m6.JOINT_UPPER_BOUNDS[1],
+            optimized=True,
+            fitted=1.54,
+        ),
+        ParameterRecord(
+            "log10_J_ref",
+            "log10(1/m^3/s)",
+            hexamine_m6.FIXED_LOG10_J_REF,
+            optimized=False,
+        ),
+    )
+    solver = SolverSettings(
+        method="scipy",
+        options={"x_scale": list(hexamine_m6.GROWTH_X_SCALE), "max_nfev": 60},
+        derivatives={"jacobian": "finite_difference", "dx_finitediff": "default"},
+        outcome={"success": True, "message": "fixture"},
+        model_solver={
+            "name": "Assimulo CVode",
+            **hexamine_m6.CVODE_OPTIONS,
+            "inventory_rtol": hexamine_m6.BALANCE_RTOL,
+        },
+    )
+    return CalibrationRecord(
+        hexamine_m6.CASE_ID,
+        experiments,
+        params,
+        [
+            DataSource(name, "literature", hexamine_m6.SHARING_STATEMENT, sha256=digest)
+            for name, digest in measurements.items()
+        ],
+        ModelRevision(hexamine_m6.MODEL_NAME, revision=revision),
+        transformations=[
+            Transformation(
+                "Hexamine fixture provenance.",
+                fields=("concentration", "size"),
+                parameters={"seed_model": seed_model, "source_sha256": model_inputs},
+            )
+        ],
+        solver=solver,
+        output_names=hexamine_m6.OUTPUT_NAMES,
+    )
+
+
+@pytest.mark.unit
+def test_load_case_recovers_solubility_ramps_and_preserves_digitized_observations():
+    case_lognormal = hexamine_m6.load_case(hexamine_m6.CASE, "lognormal")
+    case_measured = hexamine_m6.load_case(hexamine_m6.CASE, "measured")
+
+    assert tuple(case_lognormal.runs) == ("A", "B", "C", "D", "E")
+    # Working solubility recovered from Figure 4 matches the paper's text points:
+    # 0.0267 kg/kg at 15 C and ~0.0507 kg/kg near 42 C, with RMSE < 2e-4 kg/kg.
+    assert case_lognormal.solubility.rmse_kg_per_kg < hexamine_m6.SOLUBILITY_RECOVERY_MAX_RMSE
+    sat_15 = float(case_lognormal.solubility.saturated_ratio(15.0 + hexamine_m6.ZERO_CELSIUS))
+    sat_42 = float(case_lognormal.solubility.saturated_ratio(42.0 + hexamine_m6.ZERO_CELSIUS))
+    assert sat_15 == pytest.approx(0.0267, abs=5.0e-4)
+    assert sat_42 == pytest.approx(hexamine_m6.SOLUTE_MASS / hexamine_m6.SOLVENT_MASS, abs=1.0e-3)
+
+    # Cooling rates recovered from Figure 4 without hard-coding (SI Table S4:
+    # runs A, B, C at 0.20 C/min; runs D, E at 0.30 C/min).
+    for name, expected_rate in (("A", 0.20), ("B", 0.20), ("C", 0.20), ("D", 0.30), ("E", 0.30)):
+        _, rate_c_min = case_lognormal.solubility.ramps[name]  # [C/min]
+        assert rate_c_min == pytest.approx(expected_rate, abs=0.015)
+
+    # Independent interpolation check against raw digitized CSVs and NaN size mask.
+    for name in hexamine_m6.ALL_RUNS:
+        run = case_lognormal.runs[name]
+        raw = np.genfromtxt(
+            hexamine_m6.CASE / "digitized" / f"run_{name.lower()}_concentration.csv",
+            delimiter=",",
+            skip_header=2,
+        )
+        expected_grid = np.arange(
+            hexamine_m6.SAMPLE_STEP_S, float(raw[-1, 0]), hexamine_m6.SAMPLE_STEP_S
+        )  # [s]
+        expected_conc = np.interp(expected_grid, raw[:, 0], raw[:, 1])  # [kg/kg]
+        np.testing.assert_array_equal(run.concentration.x, expected_grid)
+        np.testing.assert_array_equal(run.concentration.values, expected_conc)
+        assert run.concentration.units == "kg/kg"
+        assert run.concentration.x_units == "s"
+        assert np.all(run.concentration.uncertainty == hexamine_m6.SIGMA_CONCENTRATION)
+        assert np.isnan(run.size.values[:-1]).all()
+        assert run.size.values[-1] == hexamine_m6.RUN_SPECS[name]["product_um"]
+        assert run.size.units == "um"
+        assert np.all(run.size.uncertainty == hexamine_m6.SIGMA_SIZE)
+
+    assert not np.array_equal(
+        case_lognormal.runs["A"].concentration.x,
+        case_lognormal.runs["D"].concentration.x,
+    )
+    # Measured seed has a fine crystal tail, giving a much larger seed count mu_0.
+    assert case_measured.runs["A"].seed_moments[0] > case_lognormal.runs["A"].seed_moments[0]
+    with pytest.raises(ValueError, match="Choose a seed model"):
+        hexamine_m6.load_case(hexamine_m6.CASE, "invalid_seed")
+
+
+@pytest.mark.unit
+def test_measurement_diagnostics_nominal_and_invalid_boundaries():
+    case_data = hexamine_m6.load_case(hexamine_m6.CASE, "lognormal")
+    conc_obs = case_data.runs["A"].concentration
+    size_obs = case_data.runs["A"].size
+
+    # Known alternating-plus-offset residual pattern: bias = +0.0005, alternating +/-0.0005.
+    deltas = np.where(np.arange(conc_obs.values.size) % 2 == 0, 0.0010, 0.0000)  # [kg/kg]
+    metrics = hexamine_m6.measurement_diagnostics(conc_obs, conc_obs.values + deltas)
+    assert metrics["count"] == conc_obs.values.size
+    assert metrics["bias"] == pytest.approx(float(np.mean(deltas)), rel=1e-12)
+    assert metrics["rmse"] == pytest.approx(float(np.sqrt(np.mean(deltas ** 2))), rel=1e-12)
+    assert metrics["variance_vs_stated"] == pytest.approx(
+        float(np.mean((deltas / hexamine_m6.SIGMA_CONCENTRATION) ** 2)), rel=1e-12
+    )
+    assert metrics["adjacent_residual_correlation"] == pytest.approx(-1.0, abs=1e-12)
+
+    # Single observed point (filtered product size): undefined autocorrelation & sign changes.
+    size_pred = np.full(size_obs.values.shape, 437.0)  # [um]
+    size_metrics = hexamine_m6.measurement_diagnostics(size_obs, size_pred)
+    assert size_metrics["count"] == 1
+    assert size_metrics["bias"] == pytest.approx(437.0 - size_obs.values[-1], rel=1e-12)
+    assert size_metrics["adjacent_residual_correlation"] is None
+    assert size_metrics["sign_changes"] is None
+
+    # Shape guard: reject (n, 1) that would silently broadcast into (n, n),
+    # and reject empty predictions.
+    with pytest.raises(ValueError, match="1-D with shape"):
+        hexamine_m6.measurement_diagnostics(conc_obs, conc_obs.values[:, None])
+    with pytest.raises(ValueError, match="1-D with shape"):
+        hexamine_m6.measurement_diagnostics(conc_obs, np.array([], dtype=float))
+
+    # Non-finite prediction at an observed row must fail explicitly.
+    bad_pred = conc_obs.values.copy()
+    bad_pred[0] = np.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        hexamine_m6.measurement_diagnostics(conc_obs, bad_pred)
+
+    # Measurement itself rejects all-NaN observation series at construction.
+    with pytest.raises(ValueError, match="all NaN"):
+        hexamine_m6.Measurement(
+            "size",
+            size_obs.x,
+            np.full_like(size_obs.values, np.nan),
+            uncertainty=hexamine_m6.SIGMA_SIZE,
+            units="um",
+            x_units="s",
+        )
+
+
+@pytest.mark.unit
+def test_sanitize_jacobian_rtol_guards_large_and_nan_disagreements():
+    raw = np.array([1.2e-3, 6.15, np.nan, 0.0], dtype=float)  # [-]
+    bounded, clamped = hexamine_m6._sanitize_jacobian_rtol(raw)
+    assert bounded.shape == raw.shape
+    assert np.all((bounded > 0.0) & (bounded < 1.0))
+    assert bounded[0] == pytest.approx(1.2e-3)
+    assert bounded[1] == hexamine_m6.MAX_VALID_JACOBIAN_RTOL
+    assert bounded[2] == hexamine_m6.MAX_VALID_JACOBIAN_RTOL
+    assert bounded[3] == float(np.finfo(float).eps)
+    assert clamped == {"1": 6.15, "2": None}
+
+
+@pytest.mark.unit
+def test_verify_source_rejects_untracked_shadowing_and_tracked_edits(tmp_path):
+    repo = tmp_path / "repo"
+    head = _init_temp_git_repo(repo)
+
+    assert hexamine_m6.verify_source(head, root=repo) == repo.resolve()
+    with pytest.raises(ValueError, match="current full Git revision"):
+        hexamine_m6.verify_source("0" * 40, root=repo)
+
+    # Untracked package directory under PharmaPy/ could shadow tracked imports.
+    shadow_dir = repo / "PharmaPy" / "shadow_pkg"
+    shadow_dir.mkdir()
+    shadow_file = shadow_dir / "__init__.py"
+    shadow_file.write_text("# shadow\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="tracked and untracked edits"):
+        hexamine_m6.verify_source(head, root=repo)
+
+    shadow_file.unlink()
+    shadow_dir.rmdir()
+    assert hexamine_m6.verify_source(head, root=repo) == repo.resolve()
+
+    # Tracked modification under examples/pat/ must also fail verification.
+    (repo / "examples" / "pat" / "stub_case.py").write_text("CASE = 2\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="tracked and untracked edits"):
+        hexamine_m6.verify_source(head, root=repo)
+
+
+@pytest.mark.unit
+def test_replay_rejects_tampered_source_file_before_solver(tmp_path):
+    case = copytree(hexamine_m6.CASE, tmp_path / "hexamine")
+    revision = "fixture_revision"
+    record_path = tmp_path / "hexamine.json"
+    _make_record_fixture(case, revision).save(record_path)
+
+    # Append a newline to keep the CSV valid while changing its SHA-256 digest.
+    csv_path = case / "digitized" / "run_a_concentration.csv"
+    with csv_path.open("a", encoding="utf-8") as handle:
+        handle.write("\n")
+
+    with pytest.raises(ValueError, match="run_a_concentration.csv: the bytes differ"):
+        hexamine_m6.replay_hexamine(
+            case,
+            CalibrationRecord.load(record_path),
+            revision,
+            verify_checkout=False,
+        )
+
+
+@pytest.mark.unit
+def test_replay_rejects_tampered_or_reordered_embedded_observations(tmp_path):
+    case = copytree(hexamine_m6.CASE, tmp_path / "hexamine")
+    revision = "fixture_revision"
+    record_path = tmp_path / "hexamine.json"
+    _make_record_fixture(case, revision).save(record_path)
+    base_payload = json.loads(record_path.read_text(encoding="utf-8"))
+
+    # 1. Tamper an embedded concentration value while on-disk files stay untouched.
+    tampered_value = json.loads(json.dumps(base_payload))
+    tampered_value["experiments"][0]["measurements"][0]["values"][0] += 0.005
+    p_val = tmp_path / "tampered_value.json"
+    p_val.write_text(json.dumps(tampered_value), encoding="utf-8")
+    with pytest.raises(ValueError, match="embedded observation values differ"):
+        hexamine_m6.replay_hexamine(
+            case, CalibrationRecord.load(p_val), revision, verify_checkout=False
+        )
+
+    # 2. Tamper an embedded uncertainty value while on-disk files stay untouched.
+    tampered_unc = json.loads(json.dumps(base_payload))
+    tampered_unc["experiments"][0]["measurements"][0]["uncertainty"][0] *= 2.0
+    p_unc = tmp_path / "tampered_unc.json"
+    p_unc.write_text(json.dumps(tampered_unc), encoding="utf-8")
+    with pytest.raises(ValueError, match="embedded uncertainties differ"):
+        hexamine_m6.replay_hexamine(
+            case, CalibrationRecord.load(p_unc), revision, verify_checkout=False
+        )
+
+    # 3. Reorder embedded experiments (D before A) while on-disk files stay untouched.
+    reordered = json.loads(json.dumps(base_payload))
+    reordered["experiments"] = list(reversed(reordered["experiments"]))
+    p_ord = tmp_path / "reordered.json"
+    p_ord.write_text(json.dumps(reordered), encoding="utf-8")
+    with pytest.raises(ValueError, match="Record experiment keys"):
+        hexamine_m6.replay_hexamine(
+            case, CalibrationRecord.load(p_ord), revision, verify_checkout=False
+        )
+
+    # 4. Swap output_names column mapping while on-disk files stay untouched.
+    swapped_out = json.loads(json.dumps(base_payload))
+    swapped_out["output_names"] = list(reversed(swapped_out["output_names"]))
+    p_swap = tmp_path / "swapped_outputs.json"
+    p_swap.write_text(json.dumps(swapped_out), encoding="utf-8")
+    with pytest.raises(ValueError, match="Record output_names"):
+        hexamine_m6.replay_hexamine(
+            case, CalibrationRecord.load(p_swap), revision, verify_checkout=False
+        )
+
+
+@pytest.mark.unit
+def test_cli_seed_default_and_replay_seed_or_solver_conflict(tmp_path):
+    parsed = hexamine_m6.parse_args(["--revision", "abc", "--replay", "rec.json"])
+    assert parsed.seed is None
+
+    case = copytree(hexamine_m6.CASE, tmp_path / "hexamine")
+    revision = "fixture_revision"
+    record_path = tmp_path / "hexamine.json"
+    _make_record_fixture(case, revision, seed_model="lognormal").save(record_path)
+    loaded = CalibrationRecord.load(record_path)
+
+    with pytest.raises(ValueError, match="conflicts with record seed_model"):
+        hexamine_m6.replay_hexamine(
+            case, loaded, revision, seed="measured", verify_checkout=False
+        )
+
+    # Altered solver rtol must be rejected before replay.
+    payload = json.loads(record_path.read_text(encoding="utf-8"))
+    payload["solver"]["model_solver"]["rtol"] = 1e-4
+    bad_solver = tmp_path / "bad_solver.json"
+    bad_solver.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="model solver settings differ"):
+        hexamine_m6.replay_hexamine(
+            case, CalibrationRecord.load(bad_solver), revision, verify_checkout=False
+        )
+
+
+@pytest.mark.assimulo
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("slot", "perturbed_value"),
+    [
+        (0, -7.15),  # faster growth rate -> lower dissolved concentration
+        (1, 1.25),   # lower growth order -> faster growth below dC_ref, slower above
+        (2, 6.5),    # active nucleation -> smaller mean size & more crystals
+    ],
+    ids=["log10_G_ref", "growth_order", "log10_J_ref"],
+)
+def test_predict_run_handoff_uses_all_three_kinetic_coordinates(slot, perturbed_value):
+    pytest.importorskip("assimulo")
+    case_data = hexamine_m6.load_case(hexamine_m6.CASE, "lognormal")
+    run = case_data.runs["A"]
+    times = run.concentration.x[[0, run.concentration.x.size // 2, -1]]  # [s]
+
+    baseline = np.array([-7.45, 1.54, 0.0], dtype=float)  # [log10(m/s), -, log10(1/m**3/s)]
+    perturbed = baseline.copy()
+    perturbed[slot] = perturbed_value
+
+    base_out = hexamine_m6.predict_run(baseline, times, "A", case_data=case_data)
+    pert_out = hexamine_m6.predict_run(perturbed, times, "A", case_data=case_data)
+    assert base_out.shape == (3, 2)
+    assert pert_out.shape == (3, 2)
+    assert not np.allclose(base_out, pert_out, rtol=1e-4, atol=0.0)
+
+    # Physical sign checks at the final sample point.
+    if slot == 0:
+        assert pert_out[-1, 0] < base_out[-1, 0]
+    elif slot == 2:
+        assert pert_out[-1, 1] < base_out[-1, 1]
+
+
+@pytest.mark.assimulo
+@pytest.mark.integration
+def test_solver_options_control_cvode_integration():
+    pytest.importorskip("assimulo")
+    case_data = hexamine_m6.load_case(hexamine_m6.CASE, "lognormal")
+    run = case_data.runs["A"]
+    times = run.concentration.x[[0, run.concentration.x.size // 2, -1]]  # [s]
+    params = np.array([-7.45, 1.54, 0.0], dtype=float)
+
+    tight = hexamine_m6.predict_run(
+        params, times, "A", case_data=case_data, solver_options=hexamine_m6.CVODE_OPTIONS
+    )
+    loose = hexamine_m6.predict_run(
+        params,
+        times,
+        "A",
+        case_data=case_data,
+        solver_options={"rtol": 1.0e-3, "atol": 1.0e-5},
+    )
+    # Loose vs tight CVode options must produce distinct numerical outputs while
+    # remaining physically consistent on the same trajectory.
+    assert np.max(np.abs(tight - loose)) > 0.0
+    np.testing.assert_allclose(tight, loose, rtol=1.0e-2, atol=0.0)
+
+
+@pytest.mark.assimulo
+@pytest.mark.integration
+@pytest.mark.slow
+def test_public_calibration_refinement_replay_and_design_end_to_end(tmp_path):
+    pytest.importorskip("assimulo")
+    case_data = hexamine_m6.load_case(hexamine_m6.CASE, "lognormal")
+    revision = "end_to_end_fixture"
+
+    # Start near the converged growth point to keep Assimulo CI runtime modest
+    # while still exercising full SciPy convergence, Jacobian, record, and replay.
+    estimator, experiments = hexamine_m6.fit_hexamine(
+        case_data, initial_theta=(-7.46, 1.56, hexamine_m6.FIXED_LOG10_J_REF)
+    )
+    assert tuple(estimator.name_params) == ("log10_G_ref", "g")
+    assert tuple(estimator.name_params_total) == ("log10_G_ref", "g", "log10_J_ref")
+
+    derivatives = estimator.check_derivatives(
+        rel_step=hexamine_m6.CENTRAL_RELATIVE_STEP,
+        param_scale=list(hexamine_m6.GROWTH_PARAM_SCALE),
+        bounds=hexamine_m6.GROWTH_BOUNDS,
+    )
+    assert np.all(derivatives.relative_error < 2.0e-2)
+
+    refinement = hexamine_m6.observable_refinement(derivatives, case_data)
+    assert set(refinement) == {"A", "D"}
+    for run_metrics in refinement.values():
+        assert run_metrics["max"] < 1.0e-5
+
+    bounded_rtol, clamped = hexamine_m6._sanitize_jacobian_rtol(derivatives.relative_error)
+    assert clamped == {}
+    output_scale = max(
+        max(entry["max"] for entry in refinement.values()),
+        float(np.finfo(float).eps),
+    )
+    fit = estimator.get_identifiability(
+        include_mse=True,
+        output_rtol=output_scale,
+        jacobian_rtol=bounded_rtol,
+        param_scale=list(hexamine_m6.GROWTH_PARAM_SCALE),
+    )
+    assert fit.identifiable is True
+    assert fit.active_bounds == ()
+    assert np.all(fit.standard_errors > 0.0)
+
+    # Experiment design over three contrasting plans spanning observed & high dC.
+    subset_plans = {
+        key: hexamine_m6.CANDIDATE_PLANS[key]
+        for key in ("baseline_repeat_a", "high_seed_slow_cool", "low_seed_fast_cool")
+    }
+    report, summaries = hexamine_m6.design_experiments(
+        fit, case_data, plans=subset_plans
+    )
+    assert all(entry.status == "ranked" for entry in report.candidates)
+    assert report.candidates[0].name == "low_seed_fast_cool"
+    assert (
+        summaries["low_seed_fast_cool"]["log_information_gain"]
+        > summaries["baseline_repeat_a"]["log_information_gain"]
+        > 0.0
+    )
+    assert summaries["high_seed_slow_cool"]["within_observed_supersaturation_envelope"] is True
+    assert summaries["low_seed_fast_cool"]["within_observed_supersaturation_envelope"] is False
+    for info in summaries.values():
+        assert info["predicted_uncertainty_volume_ratio"] == pytest.approx(
+            np.exp(-0.5 * info["log_information_gain"]), rel=1e-12
+        )
+
+    # Record -> save -> load -> deterministic replay round-trip.
+    record = hexamine_m6.capture_record(
+        case_data,
+        revision,
+        experiments,
+        estimator,
+        diagnostics={"refinement": refinement, "experiment_design": summaries},
+        environment={"python": "fixture"},
+    )
+    record_path = tmp_path / "hexamine_fit.json"
+    record.save(record_path)
+    loaded = CalibrationRecord.load(record_path)
+    replayed = hexamine_m6.replay_hexamine(
+        hexamine_m6.CASE,
+        loaded,
+        revision,
+        seed="lognormal",
+        verify_checkout=False,
+    )
+    np.testing.assert_allclose(
+        replayed.params_convg,
+        estimator.params_convg,
+        rtol=hexamine_m6.REPLAY_RTOL,
+        atol=0.0,
+    )
+
+
+@pytest.mark.assimulo
+@pytest.mark.integration
+@pytest.mark.slow
+def test_joint_three_parameter_screen_flags_nucleation_unresolved_and_bounds_upper_limit():
+    pytest.importorskip("assimulo")
+    case_data = hexamine_m6.load_case(hexamine_m6.CASE, "lognormal")
+    result = hexamine_m6.assess_nucleation_limit(
+        case_data,
+        initial_theta=(-7.45, 1.54, 1.0),
+        profile_values=(0.0, 4.0, 5.0),
+    )
+    assert result["joint_identifiable"] is False
+    assert "log10_J_ref" in result["joint_unresolved_parameters"]
+    assert result["profile_all_converged"] is True
+    lower_nom, upper_nom = result["nominal_95_interval_log10_J_ref"]
+    assert lower_nom is None
+    assert upper_nom is not None and 4.0 < upper_nom < 5.0
