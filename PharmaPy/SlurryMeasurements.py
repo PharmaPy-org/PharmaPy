@@ -4,8 +4,10 @@ A crystallizer result is first brought to a `SlurryState`: crystal moments on
 a total basis in SI lengths, dissolved solute and solvent masses, and slurry
 volume. The predictions are functions of that state only, so they do not
 depend on which model produced it. One adapter per model layout builds the
-state. This module defines no experiment or measurement objects; those are
-``PharmaPy.ParamEstim.Experiment`` and ``Measurement``.
+state. A size distribution in the classes of an instrument is predicted by
+``PharmaPy.SizeDistributions``. This module defines no experiment or
+measurement objects; those are ``PharmaPy.ParamEstim.Experiment`` and
+``Measurement``.
 """
 from __future__ import annotations
 
@@ -14,6 +16,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from PharmaPy.Errors import PharmaPyValueError
+from PharmaPy.SizeDistributions import cell_faces
 
 METERS_PER_MICROMETER = 1e-6  # [m/um], exact
 # The crystal volume is shape_factor * mu_3, so orders 0 to 3 are needed.
@@ -218,6 +221,73 @@ def state_from_specific_moments(time, moments_per_volume, species_mass,
                * slurry_volume[:, np.newaxis])  # [m**k]
     return SlurryState(time, moments, species_mass[:, solute_index],
                        species_mass[:, solvent_index], slurry_volume)
+
+
+def state_from_number_density(time, number_density, sizes, species_mass,
+                              slurry_volume, solute_index: int,
+                              solvent_index: int,
+                              moment_count: int = MINIMUM_MOMENT_COUNT
+                              ) -> SlurryState:
+    """Build the slurry state from a number density on a size grid.
+
+    This is the result layout of
+    ``PharmaPy.Crystallizers_Refactored.BatchCrystallizer`` with
+    ``OneDFVMMechanism``: ``result.distrib_solid0``,
+    ``result.mass_j_liquid0`` and ``result.vessel_vol``.
+
+    Parameters
+    ----------
+    time : array-like
+        Output times [s], shape ``(n_times,)``.
+    number_density : array-like
+        Number density per slurry volume [#/(um m**3)], shape
+        ``(n_times, n_cells)``.
+    sizes : array-like
+        Grid nodes [um], shape ``(n_cells,)``: the ``x_grid`` of the
+        mechanism.
+    species_mass : array-like
+        Mass of every species in the liquid [kg], shape
+        ``(n_times, n_species)``.
+    slurry_volume : array-like
+        Volume of liquid plus crystals [m**3], shape ``(n_times,)``.
+    solute_index, solvent_index : int
+        Positions of the solute and the solvent among the species.
+    moment_count : int, optional
+        Number of moments to form, orders 0 to ``moment_count - 1``. Default
+        4; 5 adds the order that `mean_size` needs for the volume mean.
+
+    Returns
+    -------
+    SlurryState
+        The state, with total moments in SI lengths.
+
+    Raises
+    ------
+    PharmaPyValueError
+        If the shapes disagree, the grid or the species positions are
+        invalid, or fewer than four moments are asked for.
+
+    Notes
+    -----
+    Moment k is the sum of ``density * size**k * width`` over the cells of
+    ``PharmaPy.SizeDistributions.cell_faces``, as the mechanism forms it.
+    """
+    number_density = np.asarray(number_density, dtype=float)
+    sizes = np.asarray(sizes, dtype=float)
+    if moment_count < MINIMUM_MOMENT_COUNT:
+        raise PharmaPyValueError(
+            "At least four moments are needed for the crystal volume; got "
+            f"{moment_count}.")
+    widths = np.diff(cell_faces(sizes))  # [um]
+    if number_density.ndim != 2 or number_density.shape[1] != sizes.size:
+        raise PharmaPyValueError(
+            f"Number density of shape {number_density.shape} does not have "
+            f"one column for each of {sizes.size} cells.")
+    powers = sizes[:, np.newaxis] ** np.arange(moment_count)  # [um**k]
+    moments_per_volume = (number_density * widths) @ powers  # [um**k/m**3]
+    return state_from_specific_moments(
+        time, moments_per_volume, species_mass, slurry_volume, solute_index,
+        solvent_index)
 
 
 def dissolved_ratio(state: SlurryState) -> np.ndarray:

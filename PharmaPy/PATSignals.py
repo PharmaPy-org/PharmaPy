@@ -1,16 +1,22 @@
-"""Signals of the dissolved solute from spectra of a process-analytical-technology probe.
+"""Signals from the probes of process-analytical technology.
 
-`band_height` reduces a spectrum to the height of one band above a straight
-baseline, for a solute with a band the solvent leaves free. `SpectralScore` uses
+From IR spectra, two signals of the dissolved solute. `band_height` reduces a spectrum to the height of one band above a straight
+baseline, for a solute with a band the solvent leaves free; `band_candidates`
+proposes such bands from spectra of known states. `SpectralScore` uses
 the whole spectrum, for a solute without such a band: it is fitted on a run with
 stretches of known state and then applied to the spectra of any run. Neither
 signal is a concentration; a calibration against known compositions gives one.
+
+From chord-length counts of FBRM, the statistics the instrument software
+reports: `chord_band_counts` and `weighted_mean_chord`.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 import numpy as np
+
+from PharmaPy.PATReaders import rebin_matrix
 
 COMPONENT_COUNT = 4  # direction, reference, offset, tilt
 
@@ -79,6 +85,177 @@ def band_height(axis: np.ndarray, spectra: np.ndarray, peak: float, baseline: tu
     fraction = (axis[at_peak] - axis[first]) / (axis[second] - axis[first])  # [-]
     line = spectra[..., first] + fraction * (spectra[..., second] - spectra[..., first])
     return spectra[..., at_peak] - line
+
+
+@dataclass(frozen=True)
+class BandCandidate:
+    """A band proposed for `band_height`, with what spectra of known states say about it.
+
+    Parameters
+    ----------
+    peak : float
+        Position of the band [cm-1].
+    baseline : tuple of (float, float)
+        Baseline anchors [cm-1], the lower wavenumber first.
+    step : float
+        Band height with more solute dissolved minus the height with less [-]
+        (absorbance).
+    noise : float
+        Standard deviation of the band height over the spectra of an unchanging
+        state [-] (absorbance).
+    low_height : float
+        Band height in the state with less dissolved solute [-] (absorbance). When
+        that state is the solvent alone, a value far from zero means the solvent
+        has a band there.
+    level : float
+        Absorbance at the peak with more solute dissolved [-].
+    per_kelvin : float
+        Change of the band height with temperature at constant composition [1/K];
+        NaN when no such spectra were given.
+    """
+
+    peak: float
+    baseline: tuple[float, float]
+    step: float
+    noise: float
+    low_height: float
+    level: float
+    per_kelvin: float
+
+    @property
+    def signal_to_noise(self) -> float:
+        """Return the step over the noise.
+
+        Returns
+        -------
+        float
+            ``step / noise`` [-]; infinite when the noise is zero.
+        """
+        return self.step / self.noise if self.noise > 0.0 else float("inf")
+
+
+def _foot(values: np.ndarray, start: int, direction: int) -> int | None:
+    """Return the index where a curve stops falling on one side of a peak.
+
+    Parameters
+    ----------
+    values : numpy.ndarray
+        The curve, shape ``(n_points,)``.
+    start : int
+        Index of the peak.
+    direction : int
+        ``+1`` or ``-1``: the side to walk down.
+
+    Returns
+    -------
+    int or None
+        Index of the first point whose next point is not lower. None when the
+        curve is still falling at the end of the array, so no foot is seen.
+    """
+    index = start
+    while 0 <= index + direction < values.size and values[index + direction] < values[index]:
+        index += direction
+    return None if index in (0, values.size - 1) else index
+
+
+def band_candidates(axis: np.ndarray, low: np.ndarray, high: np.ndarray, steady: np.ndarray, *,
+                    clear_solution: np.ndarray | None = None, temperature: np.ndarray | None = None,
+                    window: tuple[float, float] | None = None,
+                    maximum_absorbance: float | None = None) -> list[BandCandidate]:
+    """Propose bands for `band_height` from spectra of known states.
+
+    Parameters
+    ----------
+    axis : numpy.ndarray
+        Spectral axis [cm-1], shape ``(n_points,)``, increasing or decreasing.
+    low : numpy.ndarray
+        Spectrum with less solute dissolved [-] (absorbance), shape ``(n_points,)``:
+        the solvent alone or a slurry.
+    high : numpy.ndarray
+        Spectrum with more solute dissolved [-], shape ``(n_points,)``, taken with
+        the same probe contact: the whole charge dissolved.
+    steady : numpy.ndarray
+        Two or more spectra of one unchanging state [-], shape
+        ``(n_spectra, n_points)``. The scatter of a band height over them is its
+        noise.
+    clear_solution : numpy.ndarray, optional
+        Spectra of one composition without solid at several temperatures [-], shape
+        ``(n_clear, n_points)``. Given together with ``temperature``.
+    temperature : numpy.ndarray, optional
+        Temperature of each clear-solution spectrum [K] or [C], shape ``(n_clear,)``.
+    window : tuple of (float, float), optional
+        Lower and upper limit [cm-1] for the peak position, both included.
+    maximum_absorbance : float, optional
+        Largest absolute absorbance of ``high`` at a peak [-]. Peaks above it lie on
+        bands too strong for a linear response and are left out.
+
+    Returns
+    -------
+    list of BandCandidate
+        One entry per band found, the largest signal over noise first. Empty when
+        ``high`` has no band above ``low``.
+
+    Raises
+    ------
+    ValueError
+        If the shapes disagree, fewer than two steady spectra are given, only one
+        of ``clear_solution`` and ``temperature`` is given, the clear solution
+        spans one temperature, or the window limits do not increase.
+
+    Notes
+    -----
+    ASSUMPTION: a band of the solute is a point where ``high - low`` is higher
+    than both neighbors, and its baseline anchors are the two points where that
+    difference stops falling on either side. A peak whose side is still falling at
+    the end of the axis is left out.
+
+    The list is a proposal to look at, not a decision. The ranking knows only the
+    spectra it was given: a band can rank first and still fail on another run, at
+    another temperature or after a change of probe contact. The two states often
+    differ in temperature as well as in composition; ``per_kelvin`` times that
+    difference is the part of ``step`` that temperature alone explains.
+    """
+    axis, low, high = (np.asarray(values, dtype=float) for values in (axis, low, high))
+    steady = np.asarray(steady, dtype=float)
+    if axis.ndim != 1 or low.shape != axis.shape or high.shape != axis.shape:
+        raise ValueError("Shapes disagree: axis %s, low %s, high %s." % (axis.shape, low.shape, high.shape))
+    if steady.ndim != 2 or steady.shape[0] < 2 or steady.shape[1] != axis.size:
+        raise ValueError("The steady spectra must be two or more of %d points each; got shape %s." % (axis.size, steady.shape))
+    if (clear_solution is None) != (temperature is None):
+        raise ValueError("Give the clear-solution spectra and their temperatures together.")
+    if clear_solution is not None:
+        clear_solution, temperature = np.asarray(clear_solution, dtype=float), np.asarray(temperature, dtype=float)
+        if clear_solution.ndim != 2 or clear_solution.shape[1] != axis.size or temperature.shape != (clear_solution.shape[0],):
+            raise ValueError("Expected clear-solution spectra of shape (n_clear, %d) and one temperature each; got %s and %s."
+                             % (axis.size, clear_solution.shape, temperature.shape))
+        if not np.ptp(temperature) > 0.0:
+            raise ValueError("The clear-solution spectra must span at least two temperatures.")
+    if window is not None and not window[0] < window[1]:
+        raise ValueError("The window limits must increase; got %g to %g cm-1." % (window[0], window[1]))
+
+    difference = high - low  # [-]
+    is_peak = (difference[1:-1] > difference[:-2]) & (difference[1:-1] > difference[2:])
+    candidates = []
+    for at_peak in np.flatnonzero(is_peak) + 1:
+        position = float(axis[at_peak])  # [cm-1]
+        if window is not None and not window[0] <= position <= window[1]:
+            continue
+        if maximum_absorbance is not None and abs(high[at_peak]) > maximum_absorbance:
+            continue
+        feet = [_foot(difference, int(at_peak), direction) for direction in (-1, 1)]
+        if None in feet:
+            continue
+        low_anchor, high_anchor = sorted(float(axis[foot]) for foot in feet)  # [cm-1]
+        anchors = (low_anchor, high_anchor)
+        low_height = float(band_height(axis, low, position, anchors))  # [-]
+        per_kelvin = float("nan")  # [1/K]
+        if clear_solution is not None:
+            per_kelvin = float(np.polyfit(temperature, band_height(axis, clear_solution, position, anchors), 1)[0])
+        candidates.append(BandCandidate(
+            peak=position, baseline=anchors, step=float(band_height(axis, high, position, anchors)) - low_height,
+            noise=float(np.std(band_height(axis, steady, position, anchors), ddof=1)), low_height=low_height,
+            level=float(high[at_peak]), per_kelvin=per_kelvin))
+    return sorted(candidates, key=lambda candidate: candidate.signal_to_noise, reverse=True)
 
 
 @dataclass(frozen=True)
@@ -482,3 +659,126 @@ class SpectralScore:
         moved = self.at_reference(wavenumber, spectra, temperature)
         reference = moved[_selection(dissolved, moved.shape[0], "dissolved")].mean(axis=0)  # [-]
         return score_terms(self.wavenumber[self.usable], moved, reference, self.direction)
+
+
+def log_channel_edges(lower: float = 1.0, upper: float = 1000.0, count: int = 100) -> np.ndarray:
+    """Return logarithmically spaced chord-length channel edges.
+
+    Parameters
+    ----------
+    lower, upper : float, optional
+        First and last edge [um]. Defaults 1 and 1000 um, the grid of the iC FBRM
+        export.
+    count : int, optional
+        Number of channels [-]. Default 100.
+
+    Returns
+    -------
+    numpy.ndarray
+        Edges [um], shape ``(count + 1,)``.
+
+    Raises
+    ------
+    ValueError
+        If the limits are not positive and increasing or ``count`` is below 1.
+    """
+    if not 0.0 < lower < upper or count < 1:
+        raise ValueError("log_channel_edges needs 0 < lower < upper and count >= 1.")
+    return lower * (upper / lower) ** (np.arange(count + 1) / count)
+
+
+def geometric_midpoints(edges: np.ndarray) -> np.ndarray:
+    """Return the geometric mean of each pair of neighboring channel edges.
+
+    Parameters
+    ----------
+    edges : numpy.ndarray
+        Positive channel edges [um], shape ``(n_channels + 1,)``.
+
+    Returns
+    -------
+    numpy.ndarray
+        Channel midpoints [um], shape ``(n_channels,)``; the midpoints the iC FBRM
+        export prints for its logarithmic grid.
+
+    Raises
+    ------
+    ValueError
+        If the edges are not one-dimensional and positive, or fewer than two.
+    """
+    edges = np.asarray(edges, dtype=float)
+    if edges.ndim != 1 or edges.size < 2 or np.any(edges <= 0.0):
+        raise ValueError("Channel edges must be two or more positive values in one dimension; got shape %s." % (edges.shape,))
+    return np.sqrt(edges[:-1] * edges[1:])
+
+
+def chord_band_counts(counts: np.ndarray, channel_edges: np.ndarray, band_edges: np.ndarray) -> np.ndarray:
+    """Sum unweighted chord counts into chord-length bands.
+
+    Parameters
+    ----------
+    counts : numpy.ndarray
+        Counts per channel [counts], shape ``(n_samples, n_channels)``.
+    channel_edges : numpy.ndarray
+        Edges of those channels [um], shape ``(n_channels + 1,)``, increasing.
+    band_edges : numpy.ndarray
+        Edges of the bands [um], shape ``(n_bands + 1,)``, increasing.
+
+    Returns
+    -------
+    numpy.ndarray
+        Counts per band [counts], shape ``(n_samples, n_bands)``. A channel that
+        straddles a band edge is split by overlapping length; counts outside the
+        bands are dropped.
+
+    Raises
+    ------
+    ValueError
+        If either set of edges is not strictly increasing, or the counts do not
+        have one column per channel.
+    """
+    counts = np.asarray(counts, dtype=float)
+    matrix = rebin_matrix(channel_edges, band_edges)  # [-]
+    if counts.ndim != 2 or counts.shape[1] != matrix.shape[0]:
+        raise ValueError("Counts of shape %s do not have one column for each of %d channels." % (counts.shape, matrix.shape[0]))
+    return counts @ matrix
+
+
+def weighted_mean_chord(counts: np.ndarray, midpoints: np.ndarray, weight_power: float = 2.0) -> np.ndarray:
+    """Return the length-weighted mean chord of each sample.
+
+    Parameters
+    ----------
+    counts : numpy.ndarray
+        Counts per channel [counts], shape ``(n_samples, n_channels)``.
+    midpoints : numpy.ndarray
+        Channel midpoints [um], shape ``(n_channels,)``.
+    weight_power : float, optional
+        Power ``p`` of the chord length used as weight [-]. Default 2, the
+        "square weight" of iC FBRM; 0 gives the unweighted mean.
+
+    Returns
+    -------
+    numpy.ndarray
+        ``sum(n L**(p + 1)) / sum(n L**p)`` [um], shape ``(n_samples,)``. NaN for a
+        sample without counts.
+
+    Raises
+    ------
+    ValueError
+        If the counts do not have one column per midpoint.
+
+    Notes
+    -----
+    A chord length is not a crystal size: the mean follows the size of crystals
+    of one shape, but its value depends on the shape and on the optics.
+    """
+    counts, midpoints = np.asarray(counts, dtype=float), np.asarray(midpoints, dtype=float)
+    if counts.ndim != 2 or midpoints.shape != (counts.shape[1],):
+        raise ValueError("Counts of shape %s do not have one column for each of %d midpoints." % (counts.shape, midpoints.size))
+    weights = counts * midpoints ** weight_power  # [counts um**p]
+    total = weights.sum(axis=1)
+    mean = np.full(total.shape, np.nan)  # [um]
+    filled = total > 0
+    mean[filled] = (weights[filled] * midpoints).sum(axis=1) / total[filled]
+    return mean

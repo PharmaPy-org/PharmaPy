@@ -1,4 +1,4 @@
-"""FBRM statistics and the table writer of ``examples/pat``, and the IR band height of ``PharmaPy.PATSignals``.
+"""FBRM statistics and the IR band height of ``PharmaPy.PATSignals``, and the table writer of ``examples/pat``.
 
 Vendor expectations are the statistics iC FBRM stored for samples 401, 2001 and
 4001 of run 2026-10-23, and absorbances printed in the iC IR export of that run.
@@ -9,8 +9,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from examples.pat import fbrm_statistics, table_layout
-from PharmaPy import PATReaders
+from examples.pat import table_layout
+from PharmaPy import PATReaders, PATSignals
 from PharmaPy.PATSignals import band_height
 
 pytestmark = pytest.mark.unit
@@ -29,11 +29,11 @@ MEAN_TOLERANCE = 5e-4  # [-]
 def test_band_counts_and_mean_chord_match_the_statistics_stored_by_the_vendor():
     raw = PATReaders.read_ic_fbrm(FIXTURES / "fbrm_three_samples.icFbrm").counts
     raw_edges = PATReaders.raw_channel_edges()
-    log_edges = fbrm_statistics.log_channel_edges()
+    log_edges = PATSignals.log_channel_edges()
 
-    bands = fbrm_statistics.band_counts(raw, raw_edges, np.array([1.0, 10.0, 100.0, 1000.0]))
-    log_counts = fbrm_statistics.band_counts(raw, raw_edges, log_edges)
-    mean = fbrm_statistics.weighted_mean_chord(log_counts, fbrm_statistics.geometric_midpoints(log_edges))
+    bands = PATSignals.chord_band_counts(raw, raw_edges, np.array([1.0, 10.0, 100.0, 1000.0]))
+    log_counts = PATSignals.chord_band_counts(raw, raw_edges, log_edges)
+    mean = PATSignals.weighted_mean_chord(log_counts, PATSignals.geometric_midpoints(log_edges))
 
     assert np.all(np.abs(bands - STORED_BAND_COUNTS) / STORED_BAND_COUNTS < BAND_TOLERANCE)
     np.testing.assert_allclose(mean, STORED_SQUARE_WEIGHTED_MEAN, rtol=MEAN_TOLERANCE)
@@ -45,25 +45,49 @@ def test_log_channel_grid_matches_the_export_header():
     export_edges = np.array([float(value) for value in rows[2][4:105]])  # [um]
     export_midpoints = np.array([float(value) for value in rows[3][4:104]])  # [um]
 
-    edges = fbrm_statistics.log_channel_edges()
+    edges = PATSignals.log_channel_edges()
 
     # The export prints five significant digits.
     np.testing.assert_allclose(edges, export_edges, rtol=1e-4)
-    np.testing.assert_allclose(fbrm_statistics.geometric_midpoints(edges), export_midpoints, rtol=1e-4)
+    np.testing.assert_allclose(PATSignals.geometric_midpoints(edges), export_midpoints, rtol=1e-4)
     assert edges.shape == (101,)
 
 
 def test_log_channel_edges_rejects_invalid_limits():
     with pytest.raises(ValueError, match="0 < lower < upper"):
-        fbrm_statistics.log_channel_edges(lower=0.0)
+        PATSignals.log_channel_edges(lower=0.0)
+
+
+def test_a_channel_across_a_band_edge_is_split_by_length():
+    # Channels 0 to 10 and 10 to 30 um into bands 0 to 20 and 20 to 25 um: the first
+    # band takes the first channel and half of the second, the next a quarter of it.
+    counts = np.array([[4.0, 6.0], [0.0, 8.0], [2.0, 0.0]])  # [counts], three samples
+
+    bands = PATSignals.chord_band_counts(counts, [0.0, 10.0, 30.0], [0.0, 20.0, 25.0])
+
+    np.testing.assert_allclose(bands, [[7.0, 1.5], [4.0, 2.0], [2.0, 0.0]], rtol=1e-14)
+
+
+def test_chord_statistics_refuse_inputs_that_do_not_fit():
+    counts = np.ones((3, 2))  # [counts]
+    with pytest.raises(ValueError, match=r"shape \(3, 2\) do not have one column for each of 3 channels"):
+        PATSignals.chord_band_counts(counts, [0.0, 10.0, 30.0, 50.0], [0.0, 20.0])
+    with pytest.raises(ValueError, match="source_edges must be a one-dimensional, strictly increasing"):
+        PATSignals.chord_band_counts(counts, [0.0, 30.0, 10.0], [0.0, 20.0])
+    with pytest.raises(ValueError, match=r"shape \(3, 2\) do not have one column for each of 3 midpoints"):
+        PATSignals.weighted_mean_chord(counts, [10.0, 20.0, 40.0])
+    with pytest.raises(ValueError, match=r"two or more positive values in one dimension; got shape \(3,\)"):
+        PATSignals.geometric_midpoints([0.0, 10.0, 30.0])
+    with pytest.raises(ValueError, match=r"two or more positive values in one dimension; got shape \(1,\)"):
+        PATSignals.geometric_midpoints([10.0])
 
 
 def test_weighted_mean_chord_follows_its_definition():
     counts = np.array([[1.0, 3.0, 0.0], [0.0, 0.0, 0.0], [2.0, 0.0, 2.0]])  # [counts]
     midpoints = np.array([10.0, 20.0, 40.0])  # [um]
 
-    square = fbrm_statistics.weighted_mean_chord(counts, midpoints)
-    unweighted = fbrm_statistics.weighted_mean_chord(counts, midpoints, weight_power=0.0)
+    square = PATSignals.weighted_mean_chord(counts, midpoints)
+    unweighted = PATSignals.weighted_mean_chord(counts, midpoints, weight_power=0.0)
 
     # Row 0: (1*10**3 + 3*20**3) / (1*10**2 + 3*20**2) = 25000 / 1300.
     # Row 2: (2*10**3 + 2*40**3) / (2*10**2 + 2*40**2) = 130000 / 3400.

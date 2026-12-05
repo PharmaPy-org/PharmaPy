@@ -21,10 +21,8 @@ tables are read back through a layout like any other file.
 
 | Module | Purpose |
 |---|---|
-| `fbrm_statistics.py` | Counts per chord-length band and the weighted mean chord, defined as iC FBRM reports them. Against the statistics stored by the vendor software for the four caffeine runs: 10 to 100 um band within 0.6 %, 100 to 1000 um band within 3 %, square-weighted mean within 0.02 %. The band below 10 um was compared on three samples only (within 0.05 %). |
 | `calibrate_band.py` | Applies the band-height calibration of `PharmaPy.PATCalibration` to a described dataset: `python -m examples.pat.calibrate_band "<dataset folder>"`. The `band_calibration` block of the description names the table and columns, the runs, the reference run with solvent-only spectra, and the time windows of known composition. Its `solute_ratio` returns the dissolved solute per solvent [kg/kg] of a run over time. |
-| `solubility.py` | Solubility against temperature in van't Hoff form, `ln(ratio) = intercept + slope / T`, with its fit and its inverse. |
-| `fit_solubility.py` | Fits that curve to a described dataset: `python -m examples.pat.fit_solubility "<dataset folder>"`. Each spectrum taken on a heating ramp while solid is still present gives one point. The `solubility` block of the description gives the time window and the solid signal with its threshold. Run it after `calibrate_band.py`. The points are a lower bound of the solubility, because dissolution lags the heating. |
+| `fit_solubility.py` | Fits the van't Hoff solubility curve of `PharmaPy.Solubility`, `ln(ratio) = intercept + slope / T`, to a described dataset: `python -m examples.pat.fit_solubility "<dataset folder>"`. Each spectrum taken on a heating ramp while solid is still present gives one point. The `solubility` block of the description gives the time window and the solid signal with its threshold. Run it after `calibrate_band.py`. The points are a lower bound of the solubility, because dissolution lags the heating. |
 | `reduce_runs.py` | Turns the raw run folders of a described dataset into its reduced tables: `python -m examples.pat.reduce_runs "<dataset folder>" "<folder that holds the run folders>"`. Each run folder holds one `.iCIR` and one `.icFbrm` file, or their vendor CSV exports (see below), and the thermostat log; the description names the log, its layout, the FBRM bands and the IR signal. That signal is the height of one band (`ir_band`) or the whole-spectrum score (`ir_score`), which needs all runs and is written last. |
 | `batch_cooling.py` | Simulates the seeded batch cooling crystallization of a described dataset on the legacy `BatchCryst` or the refactored `BatchCrystallizer`, and returns the slurry state at the requested measurement times: `python -m examples.pat.batch_cooling "<dataset folder>" <run id> <legacy or refactored>`. The description supplies the charge, the seed, the solid, the property database and starting values of the kinetics. Needs the Assimulo solver stack. |
 | `dataset.py` | Reads a dataset description and its reduced tables. A dataset folder holds `runs.json`, one `reduced_<kind>.layout.json` per kind of table, and `reduced/<run>_<kind>.csv`. The description names the solute and the solvent and gives their charged masses. |
@@ -33,12 +31,23 @@ The two IR signals of the dissolved solute are in the package, `PharmaPy.PATSign
 
 - `band_height`, the height of a spectral band above a straight line through two
   anchor points. Band and anchors are inputs; they belong to the compound and solvent.
+  `band_candidates` proposes them from spectra of known states (solvent or slurry,
+  dissolved charge, and a stretch where nothing changes), ranked by the step of the
+  band height over its noise. Both notebooks below show its list beside the band
+  chosen by eye; the first entry is that band in both.
 - `SpectralScore`, the dissolved-solute score of whole spectra, for a solute without a
   band clear of the solvent. It is fitted on a reference run: spectra are moved to a
   reference temperature with a linear temperature effect per spectral point, and their
   difference from the dissolved charge is split into the score along the
   dissolved-minus-slurry direction and three terms for a change of probe contact:
   scale, offset and tilt. The fitted score is then applied to any run.
+
+The chord-length statistics of FBRM are in the same module: `chord_band_counts`, the
+counts per chord-length band, and `weighted_mean_chord`, both defined as iC FBRM
+reports them. Against the statistics stored by the vendor software for the four
+caffeine runs: 10 to 100 um band within 0.6 %, 100 to 1000 um band within 3 %,
+square-weighted mean within 0.02 %. The band below 10 um was compared on three
+samples only (within 0.05 %).
 
 `spectrum_to_signal.ipynb` shows, figure by figure, how a spectrum becomes the band
 height (caffeine) and the whole-spectrum score (azithromycin).
@@ -53,11 +62,23 @@ caffeine and the score of azithromycin, and tests how far each can be trusted. I
 needs no raw files.
 
 The model side of these signals is in the package: `PharmaPy.SlurryMeasurements`
-predicts the dissolved solute per solvent, the solute in the solid and a
-particle-count signal from a crystallizer result.
+predicts the dissolved solute per solvent, the solute in the solid, mean sizes and a
+particle-count signal from a crystallizer result, and `PharmaPy.SizeDistributions`
+turns a measured or lognormal size distribution of a seed into the moments or the
+number density a population balance starts from, and a result on a size grid into
+the volume shares a sizing instrument would report.
+
+`hexamine/` is a published case with the seed, the concentration over time and the
+product size distribution all reported (Leeming et al. 2023, open access, CC BY 4.0).
+`hexamine/kinetics_from_measured_size.ipynb` fits growth and nucleation to it on the
+refactored crystallizer with `ParameterEstimation`, and shows step by step what a
+measured crystal size adds to a concentration curve. Its data were read from the
+figures of the paper and are in the folder with the scripts that read them; see
+`hexamine/README.md`.
 
 A new dataset needs a layout description per text-file kind and a dataset
-description; `caffeine/` and `azithromycin/` are the examples. Someone, or an assistant, writes the
+description; `caffeine/`, `azithromycin/` and `oaba/` are the examples, each with
+its reduced tables. Someone, or an assistant, writes the
 layout once by looking at the file; from then on reading is deterministic.
 
 ## Native-file readers

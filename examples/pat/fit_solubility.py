@@ -24,7 +24,9 @@ from pathlib import Path
 
 import numpy as np
 
-from . import calibrate_band, dataset, solubility
+from PharmaPy import Solubility
+
+from . import calibrate_band, dataset
 
 RESULT_NAME = "solubility.json"
 
@@ -86,15 +88,15 @@ def _curve(temperature: np.ndarray, ratio: np.ndarray, charge: float) -> dict:
     -------
     dict
         ``intercept`` [-], ``slope_K`` [K], ``scatter`` [-] (see
-        `solubility.fit_vant_hoff`), ``count``, the fitted range
+        `Solubility.fit_vant_hoff`), ``count``, the fitted range
         ``minimum_temperature_K`` and ``maximum_temperature_K`` [K], and
         ``charge_saturation_temperature_K``, the temperature at which the curve
         equals the charge [K].
     """
-    intercept, slope, scatter = solubility.fit_vant_hoff(temperature, ratio)
+    intercept, slope, scatter = Solubility.fit_vant_hoff(temperature, ratio)
     return {"intercept": intercept, "slope_K": slope, "scatter": scatter, "count": int(temperature.size),
             "minimum_temperature_K": float(temperature.min()), "maximum_temperature_K": float(temperature.max()),
-            "charge_saturation_temperature_K": float(solubility.saturation_temperature(charge, intercept, slope))}
+            "charge_saturation_temperature_K": float(Solubility.saturation_temperature(charge, intercept, slope))}
 
 
 def fit(case: Path) -> dict:

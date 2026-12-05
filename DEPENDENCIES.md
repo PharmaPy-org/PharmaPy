@@ -29,6 +29,15 @@ Contributors who need IPOPT parameter estimation may install `cyipopt` from
 conda-forge in a separate environment; PharmaPy does not currently provide a
 locked cyipopt feature or pip extra.
 
+`pyclapeyron`, `JuliaCall`, and a compatible Julia 1.10 runtime are optional
+prototype dependencies used only by the exploratory
+`PharmaPy._clapeyron_density.single_phase_density` helper (#353). They are
+deliberately absent from the locked pixi environments, `environment.yml`, and
+pip extras so core imports and the missing-wrapper fallback remain
+backend-free. Contributors evaluating the prototype should set up an isolated
+environment following
+[`doc/online_docs/examples/clapeyron_density/README.md`](doc/online_docs/examples/clapeyron_density/README.md).
+
 pixi is the recommended developer/CI environment manager: its `[tool.pixi]`
 configuration in `pyproject.toml` provides a `default` (core, Assimulo-free),
 an `assimulo` (full backend), and a `docs` (documentation toolchain)

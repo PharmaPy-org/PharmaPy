@@ -19,18 +19,24 @@ Direct enumeration gives the D-optimal choice within the supplied plans
 for one additional run.
 
 The score maximizes the pooled log determinant in the fitted parameter
-units. With a full-rank baseline, the reported gain is the log of the
-determinant ratio, and :math:`\exp(-\mathrm{gain}/2)` is the predicted
-joint uncertainty volume relative to the baseline. A plan can also
-restore numerical rank to a deficient baseline. In that case the pool
-uses the numerically resolved directions from the baseline and the
-candidate's whitened sensitivities. The candidate is evaluated on the
-unresolved directions independently of the strength of the retained
-directions. Numerical null modes of the candidate are excluded from the
-gain calculation. A determinant ratio is undefined
-when the baseline is singular. Unrankable and failed plans carry an
-explicit status and diagnostic. A report with no ranked entry has no
-recommendation.
+units. With a full-rank, identifiable baseline, the reported gain is the log
+of the determinant ratio, and :math:`\exp(-\mathrm{gain}/2)` is the predicted
+joint uncertainty volume relative to the baseline. Baseline rank respects the
+calibration report's ``resolution_floor``, ``unresolved_parameters``, and
+``zero_information``: directions at or below the sensitivity resolution floor
+are treated as unresolved rather than full-rank baseline information. A plan
+can restore numerical rank to a deficient or partially unresolved baseline. In
+that case the pool uses the resolved baseline directions (discarding
+untrustworthy baseline directions) and the candidate's whitened sensitivities,
+certifying rank repair in an observation-coordinate-invariant way from the
+principal angles between the candidate row space and the baseline subspaces
+(bounded by the report's resolution floor and Gram-matrix roundoff) and the
+Sylvester rank bound. The candidate is evaluated on the unresolved directions independently of the strength of the retained directions. Numerical
+null modes of the candidate are excluded from the gain calculation. A
+determinant ratio is undefined when the baseline is singular or not
+identifiable.
+Unrankable and failed plans carry an explicit status and diagnostic. A report
+with no ranked entry has no recommendation.
 
 Use ``get_identifiability(include_mse=False)`` when the calibration
 noise is absolute. Use ``include_mse=True`` when the calibration
@@ -50,9 +56,12 @@ Executable decay example
 The feasible controls in this example are a fixed initial concentration
 of 2 mol/L and two concentration observations per candidate, in the
 0.5–4 s range spanned by the positive calibration times. These are design
-assumptions for the fixture. Every candidate uses the absolute hot-run
-standard deviation of 0.02 mol/L. The fit uses relative calibration
-weights, so this example combines two distinct noise declarations.
+assumptions for the fixture. Both the calibration (``include_mse=True``)
+and the prospective candidates (``relative_noise=True``) use the nominal
+hot-run uncertainty ``hot_std = 0.02 mol/L`` as a relative weight, so the
+prospective covariance is scaled by the same estimated residual mean square
+``s²`` (giving an implied hot-run standard deviation of
+``hot_std * sqrt(s²)`` ≈ 0.0115 mol/L).
 
 .. testcode::
 
@@ -138,10 +147,10 @@ weights, so this example combines two distinct noise declarations.
    initial = 2.0  # [mol/L], hot-run control used for every new plan
    schedules = {'early': (0.5, 1.0), 'middle': (1.5, 2.5),
                 'late': (3.0, 4.0)}  # [s], feasible times for two observations
-   covariance = np.eye(2) * hot_std**2  # [(mol/L)**2]
+   covariance = np.eye(2) * hot_std**2  # [(mol/L)**2], relative noise basis
    candidates = [
        CandidateExperiment(name, prediction_derivatives(times, initial),
-                           covariance)
+                           covariance, relative_noise=True)
        for name, times in schedules.items()
    ]
    design = rank_experiments(fit, candidates, parameter_units={'k': '1/s'},
@@ -156,7 +165,7 @@ weights, so this example combines two distinct noise declarations.
 
    ['middle', 'late', 'early']
    (1.5, 2.5) s
-   Predicted local uncertainty volume ratio: 0.902
+   Predicted local uncertainty volume ratio: 0.769
 
 Forwarding a calibration to PyDex
 ---------------------------------
@@ -218,7 +227,8 @@ constraints for the application.
    grid = np.unique(np.concatenate(tuple(schedules.values())))  # [s]
    designer.ti_controls_candidates = np.array([[initial]])  # [mol/L]
    designer.sampling_times_candidates = grid[None, :]  # [s]
-   designer.error_cov = np.array([[hot_std**2]])  # [(mol/L)**2]
+   # Scale nominal variance by the estimated calibration MSE to match relative_noise=True.
+   designer.error_cov = np.array([[hot_std**2 * fit.residual_mean_square]])  # [(mol/L)**2]
    designer.initialize()
    designer.set_prior_fim(prior, nominal)
 

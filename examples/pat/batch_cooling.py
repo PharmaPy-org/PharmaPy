@@ -21,13 +21,13 @@ import json
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Mapping
+from typing import Callable
 
 import numpy as np
 
-from PharmaPy import SlurryMeasurements
+from PharmaPy import SizeDistributions, SlurryMeasurements, Solubility
 
-from . import dataset, solubility
+from . import dataset
 
 MODELS = ("legacy", "refactored")
 MOMENT_COUNT = 4  # orders 0 to 3: the least that gives the crystal volume
@@ -125,7 +125,7 @@ def load_case(case: Path, run_id: str, treatment: str) -> tuple[CoolingCase, dic
 
     def saturated_ratio(temp):
         """Return the solute per solvent at saturation [kg/kg] at a temperature [K]."""
-        return solubility.saturated_ratio(temp, curve["intercept"], curve["slope_K"])
+        return Solubility.saturated_ratio(temp, curve["intercept"], curve["slope_K"])
 
     inputs = CoolingCase(
         database=str(case / description["properties"]["file"]),
@@ -183,8 +183,10 @@ def _seed_moments(inputs: CoolingCase) -> np.ndarray:
         Total moments, order k in [m**k], shape ``(MOMENT_COUNT,)``: the number of
         crystals that holds the seed mass, times the seed size to the power k.
     """
-    number = inputs.seed_mass / (inputs.solute_density * inputs.shape_factor * inputs.seed_size ** 3)  # [-]
-    return number * inputs.seed_size ** np.arange(MOMENT_COUNT)
+    moments = SizeDistributions.moments_from_volume(
+        [inputs.seed_size * MICROMETERS_PER_METER], [1.0], inputs.seed_mass / inputs.solute_density,
+        inputs.shape_factor, MOMENT_COUNT)  # [um**k]
+    return moments / MICROMETERS_PER_METER ** np.arange(MOMENT_COUNT)
 
 
 def _species(inputs: CoolingCase) -> tuple[int, int, list, list]:
@@ -243,8 +245,7 @@ def _rows_of(reported: np.ndarray, requested: np.ndarray) -> np.ndarray:
     return rows
 
 
-def simulate(inputs: CoolingCase, kinetics: dict, times, model: str, *,
-             solver_options: Mapping | None = None) -> SlurryMeasurements.SlurryState:
+def simulate(inputs: CoolingCase, kinetics: dict, times, model: str) -> SlurryMeasurements.SlurryState:
     """Simulate the crystallization and return the slurry state at the requested times.
 
     Parameters
@@ -262,10 +263,6 @@ def simulate(inputs: CoolingCase, kinetics: dict, times, model: str, *,
     model : str
         ``"legacy"`` for ``BatchCryst`` or ``"refactored"`` for
         ``BatchCrystallizer``; both with the method of moments and CVode.
-    solver_options : mapping, optional
-        Assimulo CVode options, such as relative tolerance [-] or
-        absolute tolerances in solver state units. The legacy path defaults
-        to continuous reporting to retrieve requested rows.
 
     Returns
     -------
@@ -275,8 +272,7 @@ def simulate(inputs: CoolingCase, kinetics: dict, times, model: str, *,
     Raises
     ------
     ValueError
-        If the model is unknown, the times are not positive and increasing,
-        or the legacy path is asked to disable continuous reporting.
+        If the model is unknown or the times are not positive and increasing.
     RuntimeError
         If the solver does not return a requested time.
 
@@ -290,9 +286,6 @@ def simulate(inputs: CoolingCase, kinetics: dict, times, model: str, *,
 
     if model not in MODELS:
         raise ValueError("Unknown model %r; choose one of %s." % (model, list(MODELS)))
-    options = dict(solver_options or {})
-    if model == "legacy" and not options.setdefault("report_continuously", True):
-        raise ValueError("Legacy batch cooling requires continuous reporting for requested rows.")
     times = np.asarray(times, dtype=float)
     if times.ndim != 1 or times.size == 0 or times[0] <= 0.0 or np.any(np.diff(times) <= 0.0):
         raise ValueError("Output times must be positive and strictly increasing.")
@@ -318,7 +311,8 @@ def simulate(inputs: CoolingCase, kinetics: dict, times, model: str, *,
             SolidPhase(inputs.database, temp=start_temperature, moments=moments, kv=inputs.shape_factor,
                        mass_frac=solid_fractions, num_mom=MOMENT_COUNT))
         unit.Kinetics = CrystKinetics(solub_fn=saturated_fraction, **rates)
-        reported, states = unit.solve_unit(time_grid=grid, verbose=False, sundials_opts=options)[:2]
+        reported, states = unit.solve_unit(time_grid=grid, verbose=False,
+                                           sundials_opts={"report_continuously": True})[:2]
         rows = _rows_of(np.asarray(reported, dtype=float), times)
         return SlurryMeasurements.state_from_total_moments(
             times, np.asarray(states)[rows], solute_index, solvent_index, inputs.shape_factor, MOMENT_COUNT)
@@ -337,12 +331,8 @@ def simulate(inputs: CoolingCase, kinetics: dict, times, model: str, *,
         owning_phase=solid, target_components=inputs.solute, solvent_name=inputs.solvent,
         moments_init=moments * MICROMETERS_PER_METER ** np.arange(MOMENT_COUNT) / slurry_volume,  # [um**k/m**3]
         kv=inputs.shape_factor, density=inputs.solute_density)
-    unit = BatchCrystallizer(
-        integrator=AssimuloBackend(options=options),
-        controller=SimpleTemperatureController(
-            temp_func=lambda time: float(inputs.temperature(time))
-        ),
-    )
+    unit = BatchCrystallizer(integrator=AssimuloBackend(), controller=SimpleTemperatureController(
+        temp_func=lambda time: float(inputs.temperature(time))))
     unit.Phases = [liquid, solid]
     unit.CrystKinetics = CrystKinetics(solub_fn=saturated_fraction, solubility_basis="mass_per_mass_solution", **rates)
     reported, _ = unit.solve_unit(time_grid=grid, verbose=False)
