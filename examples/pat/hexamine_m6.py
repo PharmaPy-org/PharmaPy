@@ -2109,6 +2109,80 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def build_diagnostics(
+    *,
+    derivatives: DerivativeCheck,
+    refinement: Mapping[str, Mapping[str, float]],
+    output_scale: float,
+    clamped_indices: Mapping[str, float | None],
+    residuals: Mapping[str, Mapping[str, Any]],
+    fit: IdentifiabilityReport,
+    nucleation_profile: Mapping[str, Any] | None = None,
+    design_summary: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Assemble JSON-serializable numerical, residual, and design diagnostics.
+
+    Parameters
+    ----------
+    derivatives : DerivativeCheck
+        Derivative check at the accepted growth parameters.
+    refinement : mapping
+        Per-run CVode 100x refinement relative changes [-].
+    output_scale : float
+        Sampled output relative error scale [-] passed to ``get_identifiability``.
+    clamped_indices : mapping of str to float or None
+        Derivative indices clamped inside ``(0, 1)``, if any.
+    residuals : mapping
+        Per-run concentration and product-size residual diagnostics.
+    fit : IdentifiabilityReport
+        Identifiability report for the accepted growth parameters.
+    nucleation_profile : mapping, optional
+        Output of ``assess_nucleation_limit``, when computed.
+    design_summary : mapping, optional
+        Output summary of ``design_experiments``, when computed.
+
+    Returns
+    -------
+    dict
+        Plain JSON-serializable diagnostics mapping stored under
+        ``model_solver['diagnostics']`` in ``CalibrationRecord``.
+    """
+    rel_steps = np.asarray(derivatives.rel_step, dtype=float).ravel()  # [-]
+    return {
+        "stencil_relative_output_changes": {
+            run_name: {metric: float(val) for metric, val in metrics.items()}
+            for run_name, metrics in refinement.items()
+        },
+        "reference_stencil_relative_step": {
+            name: float(step)
+            for name, step in zip(GROWTH_PARAMETER_UNITS, rel_steps)
+        },
+        "relative_derivative_disagreement": {
+            name: (None if not np.isfinite(err) else float(err))
+            for name, err in zip(GROWTH_PARAMETER_UNITS, derivatives.relative_error)
+        },
+        "clamped_derivative_indices": dict(clamped_indices),
+        "sampled_output_relative_error_scale": float(output_scale),
+        "residuals": {run_name: dict(val) for run_name, val in residuals.items()},
+        "residual_variance_multiplier": float(fit.residual_mean_square),
+        "numerical_directions_resolved": bool(fit.identifiable),
+        "active_bounds": (
+            list(fit.active_bounds) if fit.active_bounds is not None else None
+        ),
+        "precision_assumption": (
+            "Local linearization with MSE-scaled independent concentration "
+            "(0.0005 kg/kg) and product-size (35 um) uncertainties; serial "
+            "autocorrelation in concentration residuals makes true intervals wider."
+        ),
+        "nucleation_profile": (
+            None if nucleation_profile is None else dict(nucleation_profile)
+        ),
+        "experiment_design": (
+            {} if design_summary is None else {k: dict(v) for k, v in design_summary.items()}
+        ),
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     """Run hexamine calibration, profiling, design ranking, or deterministic replay.
 
@@ -2255,27 +2329,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     else:
         print("Candidate experiment ranking requires an identifiable interior growth fit.")
 
-    diagnostics = {
-        "stencil_relative_output_changes": refinement,
-        "reference_stencil_relative_step": float(derivatives.rel_step),
-        "relative_derivative_disagreement": {
-            name: (None if not np.isfinite(err) else float(err))
-            for name, err in zip(GROWTH_PARAMETER_UNITS, derivatives.relative_error)
-        },
-        "clamped_derivative_indices": clamped,
-        "sampled_output_relative_error_scale": output_scale,
-        "residuals": residuals,
-        "residual_variance_multiplier": float(fit.residual_mean_square),
-        "numerical_directions_resolved": bool(fit.identifiable),
-        "active_bounds": list(fit.active_bounds) if fit.active_bounds is not None else None,
-        "precision_assumption": (
-            "Local linearization with MSE-scaled independent concentration "
-            "(0.0005 kg/kg) and product-size (35 um) uncertainties; serial "
-            "autocorrelation in concentration residuals makes true intervals wider."
-        ),
-        "nucleation_profile": nucleation_profile,
-        "experiment_design": design_summary,
-    }
+    diagnostics = build_diagnostics(
+        derivatives=derivatives,
+        refinement=refinement,
+        output_scale=output_scale,
+        clamped_indices=clamped,
+        residuals=residuals,
+        fit=fit,
+        nucleation_profile=nucleation_profile,
+        design_summary=design_summary,
+    )
     record = capture_record(
         case_data,
         options.revision,

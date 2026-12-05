@@ -83,3 +83,88 @@ measured seed distribution, which has a tail of fine crystals, growth alone ends
 at about 288 um against a measured 408 and 479 um, and the fitted growth rate is a third
 lower. The model has no agglomeration and no size-dependent growth, so it cannot
 say what removes the fine crystals.
+
+## WP1 calibration, provenance replay and experiment design
+
+`examples/pat/hexamine_m6.py` runs the hexamine case through the shared WP1
+calibration, provenance, identifiability, and experiment-design interfaces
+(`CalibrationRecord`, `ParameterEstimation`, and `ExperimentDesign.rank_experiments`)
+using the locked Assimulo environment and a clean source revision. The first
+command writes the calibration record outside the checkout; the second verifies
+the Git checkout, every digitized input SHA-256, embedded observations, and
+solver settings, and reproduces the accepted growth parameters.
+
+```bash
+pixi run -e assimulo python -m examples.pat.hexamine_m6 \
+    --seed lognormal --revision "$(git rev-parse HEAD)" --record /tmp/hexamine-lognormal.json
+pixi run -e assimulo python -m examples.pat.hexamine_m6 \
+    --seed lognormal --revision "$(git rev-parse HEAD)" --replay /tmp/hexamine-lognormal.json
+```
+
+Pass `--seed measured` to repeat the calibration, profile bound, replay, and
+experiment-design ranking with the digitized Figure 6 measured seed distributions.
+On `--replay`, `--seed` is optional; if supplied, it must match the record.
+
+### Calibration and identifiability contract
+
+- **Model and solver:** refactored `BatchCrystallizer` with 5-moment
+  `MomentsPopulationBalance`, recovered Figure 4 working quadratic solubility
+  and linear cooling ramps (recovery RMSE `9e-5 kg/kg`), and Assimulo CVode at
+  `rtol = 1e-8`, `atol = 1e-10`. Every simulated trajectory enforces solute and
+  solvent mass closure within `1e-6` relative tolerance.
+- **Fit and holdout roles:** sieved-seed runs `A` and `D` are fitted jointly to
+  their 5-min ATR-FTIR concentration curves (`sigma = 0.0005 kg/kg`) and
+  filtered product volume-mean diameters (`sigma = 35 um`, attached at the final
+  concentration timestamp). Milled-seed runs `B`, `C`, and `E` are held out as
+  validation checks and retain their documented agglomeration shortfall.
+- **Three-parameter screen vs. replayable growth record:** a joint 3-parameter
+  fit (`log10_G_ref`, `g`, `log10_J_ref` at `dC_ref = 0.003 kg/kg`, fixed
+  `n = 2.6`) drives nucleation into the flat negligible floor where
+  `get_identifiability` flags `log10_J_ref` unresolved (`identifiable = False`),
+  and `profile_parameter` establishes a nominal 95 % upper bound
+  (`J_ref <= 4.09e4 1/m^3/s` for `lognormal`, `<= 7.66e4 1/m^3/s` for `measured`,
+  with no lower bound). Holding `log10_J_ref = 0.0` fixed via
+  `optimize_flags = [True, True, False]` yields an identifiable, deterministically
+  replayable growth calibration while preserving all three physical parameters
+  in `CalibrationRecord`.
+
+| Quantity | `--seed lognormal` | `--seed measured` |
+| --- | --- | --- |
+| `log10_G_ref` [`log10(m/s)`] | `-7.4495` (cond. SE `0.0187`, deriv. err `6.3e-3`) | `-7.6143` (cond. SE `0.0267`, deriv. err `6.0e-3`) |
+| `G_ref` at `0.003 kg/kg` [`m/s`] | `3.55e-8` (`8.8x` below literature) | `2.43e-8` (`12.9x` below literature) |
+| Growth order `g` [`-`] | `1.540` (cond. SE `0.14`, deriv. err `7.7e-4`) | `1.668` (cond. SE `0.20`, deriv. err `1.0e-3`) |
+| Residual mean square (`MSE`) / param corr | `1.067` / `0.395` | `1.861` / `0.400` |
+| CVode 100x refinement max rel. change (ref. stencil) | `8.6e-8` (`A`), `8.6e-8` (`D`) | `7.4e-8` (`A`), `1.1e-7` (`D`) |
+| Run `A` / `D` conc RMSE [`kg/kg`] (lag-1 `r`) | `0.0004` (`0.68`) / `0.0006` (`0.91`) | `0.0005` (`0.73`) / `0.0007` (`0.92`) |
+| Run `A` / `D` predicted product [`um`] (meas. `407.7` / `478.5`) | `437` / `436` | `287` / `287` |
+| Nominal 95 % profile upper `J_ref` [`1/m^3/s`] | `<= 4.09e4` | `<= 7.66e4` |
+
+### Experiment-design recommendation and validity limits
+
+`design_experiments` evaluates five physically feasible sieved-seed candidate
+cooling, seed-mass, and sizing plans at the accepted growth fit using central
+finite differences and `ExperimentDesign.rank_experiments` (D-optimal,
+`relative_noise = True` under the fitted MSE scale):
+
+- **`low_seed_fast_cool`** (`0.5 g` sieved seed, `40 C` seeding, `0.45 C/min`,
+  `108 min`, 21 concentration + 1 final size sample): highest D-optimal gain
+  (`+1.97` lognormal / `+1.79` measured; predicted joint uncertainty volume
+  `0.37x` / `0.41x`). **Validity caveat:** its predicted peak supersaturation
+  (`0.0066` / `0.0063 kg/kg`) exceeds the `0.005 kg/kg` upper end observed in
+  runs A–E, so executing it risks crossing into unmodeled nucleation onset or
+  metastable-zone breach (which also makes it a strong diagnostic for whether
+  nucleation activates near the profile upper limit).
+- **`high_seed_slow_cool`** (`3.0 g` sieved seed, `40 C` seeding, `0.15 C/min`,
+  `255 min`, 51 concentration + 1 final size sample): highest-ranked candidate
+  strictly **inside** the observed supersaturation envelope (`peak dC = 0.0019`
+  / `0.0020 kg/kg`; gain `+0.92` / `+0.92`, volume ratio `0.63x`).
+- **`repeat_d_with_mid_size`** (`+0.81` / `+0.80`), **`cool_seed_fast_ramp`**
+  (`+0.78` / `+0.75`), and **`baseline_repeat_a`** (`+0.75` / `+0.77`) follow
+  in both seed treatments.
+
+All covariance, profile, and D-optimal forecasts are local, conditional on the
+fixed seed description, recovered working solubility, `n = 2.6`, and independent
+error weights; strong lag-1 autocorrelation (`0.68–0.92`) in the 5-min averaged
+concentration residuals means true intervals are wider and experimental
+confirmation is required before treating predicted gains as realized precision.
+This workflow contributes to #351, #352, #355, #358, #359, #360, and #370.

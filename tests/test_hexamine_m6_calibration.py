@@ -491,13 +491,40 @@ def test_public_calibration_refinement_replay_and_design_end_to_end(tmp_path):
             np.exp(-0.5 * info["log_information_gain"]), rel=1e-12
         )
 
-    # Record -> save -> load -> deterministic replay round-trip.
+    # Record -> save -> load -> deterministic replay round-trip using the exact
+    # CLI diagnostics payload builder so JSON serialization is exercised end-to-end.
+    full_params = np.array(
+        [
+            estimator.params_convg[0],
+            estimator.params_convg[1],
+            hexamine_m6.FIXED_LOG10_J_REF,
+        ],
+        dtype=float,
+    )
+    run_a = case_data.runs["A"]
+    pred_a = hexamine_m6.predict_run(full_params, run_a.concentration.x, "A", case_data=case_data)
+    diagnostics = hexamine_m6.build_diagnostics(
+        derivatives=derivatives,
+        refinement=refinement,
+        output_scale=output_scale,
+        clamped_indices=clamped,
+        residuals={
+            "A": {
+                "concentration": hexamine_m6.measurement_diagnostics(
+                    run_a.concentration, pred_a[:, 0]
+                ),
+                "size": hexamine_m6.measurement_diagnostics(run_a.size, pred_a[:, 1]),
+            }
+        },
+        fit=fit,
+        design_summary=summaries,
+    )
     record = hexamine_m6.capture_record(
         case_data,
         revision,
         experiments,
         estimator,
-        diagnostics={"refinement": refinement, "experiment_design": summaries},
+        diagnostics=diagnostics,
         environment={"python": "fixture"},
     )
     record_path = tmp_path / "hexamine_fit.json"
