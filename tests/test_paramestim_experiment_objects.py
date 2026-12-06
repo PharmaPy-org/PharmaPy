@@ -46,6 +46,10 @@ FD_TRUNCATION_FACTOR = 1.0  # [-], multiplies h * |d2y/dk2|
 # and h = 3e-4 1/s; 1e-8 leaves a decade of margin.
 FD_ROUNDOFF_ATOL = 1e-8  # [state unit / (1/s)]
 FD_STEP_FACTOR = 1e-3  # [-], sqrt(1e-6) relative step of dx_jac_p
+# CPython 3.9, 3.10 and 3.11+ property-setter diagnostics, respectively.
+STD_PROPERTY_ERROR = (
+    r"^(can't set attribute( 'std')?|"
+    r"property 'std' of 'Measurement' object has no setter)$")
 
 
 def decay_model(params, time_s, initial_mol_l, product_mol_l=0.0,
@@ -443,6 +447,28 @@ def test_per_sample_uncertainty_ignores_missing_samples(keyword):
     assert estimator.num_data_total == 2
 
 
+@pytest.mark.parametrize('message, accepted', [
+    ("can't set attribute", True),
+    ("can't set attribute 'std'", True),
+    ("property 'std' of 'Measurement' object has no setter", True),
+    ("can't set attribute 'uncertainty'", False),
+    ("property 'uncertainty' of 'Measurement' object has no setter", False),
+    ("property 'std' of 'Other' object has no setter", False),
+    ("can't set attribute 'std' unexpectedly", False),
+])
+def test_std_property_error_names_the_correct_attribute(message, accepted):
+    """Accept supported CPython messages without matching another attribute.
+
+    Parameters
+    ----------
+    message : str
+        Property-assignment diagnostic to match.
+    accepted : bool
+        Whether it identifies the supported read-only ``std`` property error.
+    """
+    assert bool(re.fullmatch(STD_PROPERTY_ERROR, message)) is accepted
+
+
 @pytest.mark.parametrize('keyword', ['std', 'uncertainty'])
 @pytest.mark.parametrize('per_sample', [False, True])
 def test_measurement_std_alias_returns_immutable_normalized_uncertainty(
@@ -466,8 +492,9 @@ def test_measurement_std_alias_returns_immutable_normalized_uncertainty(
     assert measurement.std is measurement.uncertainty
     assert measurement.std.shape == times.shape
     np.testing.assert_array_equal(measurement.std, expected)
-    with pytest.raises(AttributeError, match='has no setter'):
-        measurement.std = expected
+    with pytest.raises(AttributeError, match=STD_PROPERTY_ERROR):
+        measurement.std = 2 * expected  # [mol/L]; a distinct attempted replacement
+    np.testing.assert_array_equal(measurement.std, expected)
     with pytest.raises(ValueError, match='read-only'):
         measurement.std[0] = 0.0
     with pytest.raises(ValueError, match='cannot set WRITEABLE flag'):
