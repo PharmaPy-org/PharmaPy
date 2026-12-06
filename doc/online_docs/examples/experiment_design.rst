@@ -181,12 +181,7 @@ parameter-relative coordinate system requires nonzero nominal values.
 Recompute the calibration handoff when the nominal fit changes.
 
 The optional continuation below requires Python 3.12 or newer and the
-fork at the revision linked above. A full executed walkthrough (browsable
-HTML, downloadable PDF, Jupyter notebook, and locked ``uv`` script) is
-published in the
-`PharmaPy Tutorial Gallery (pydex-decay) <https://pharmapy-org.github.io/PharmaPy-teaching/pydex-decay/>`__
-(`PDF <https://pharmapy-org.github.io/PharmaPy-teaching/pydex-decay/pydex-decay.pdf>`__).
-It compares the information of one
+fork at the revision linked above. It compares the information of one
 whole run per plan through PyDex's public ``eval_fim`` method.
 Use the union of sample times on a single PyDex control point and give
 each sample in the chosen plan one unit of effort. This represents a
@@ -194,7 +189,11 @@ whole schedule because the two errors are independent. The example
 checks matrix agreement with PharmaPy in PyDex's coordinates. PyDex can
 also optimize allocation across
 candidates. That involves specifying an effort budget and experimental
-constraints for the application.
+constraints for the application. A full executed walkthrough (browsable
+HTML, downloadable PDF, Jupyter notebook, and locked ``uv`` script) is
+published in the
+`PharmaPy Tutorial Gallery (pydex-decay) <https://pharmapy-org.github.io/PharmaPy-teaching/pydex-decay/>`__
+(`PDF <https://pharmapy-org.github.io/PharmaPy-teaching/pydex-decay/pydex-decay.pdf>`__).
 
 .. code-block:: python
    :name: pydex-handoff-example
