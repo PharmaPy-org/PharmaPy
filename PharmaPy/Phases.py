@@ -216,6 +216,132 @@ def getPropsPhaseMix(phases, basis='mass'):
     return cp, rho, enthalpy, vfrac_phases, mfrac_phases
 
 
+# Coefficients of the packed-bed porosity model in packed_bed_porosity.
+# Yu, Zou, and Standish (1996), attributed in commit 9b646f2: sphericity
+# correction of the equivalent packing diameter and the interaction functions
+# of the modified linear packing model.
+PACKING_SPHERICITY_DEFAULT = 0.7  # [-], existing particle-shape assumption
+PACKING_DIAMETER_SPHERICITY_EXPONENT = 2.785  # [-]
+PACKING_DIAMETER_SPHERICITY_RATE = 2.946  # [-]
+PACKING_LARGE_INTERACTION_COEFF = 0.4  # [-]
+PACKING_LARGE_INTERACTION_EXPONENT = 3.7  # [-]
+PACKING_SMALL_INTERACTION_EXPONENT = 3.3  # [-]
+PACKING_SMALL_INTERACTION_COEFF = 2.8  # [-]
+PACKING_SMALL_INTERACTION_INNER_EXPONENT = 2.7  # [-]
+# Jeschar porosity of uniform spheres, 0.375 + 0.34 * mean_size / diam_filter.
+JESCHAR_POROSITY_INTERCEPT = 0.375  # [-]
+JESCHAR_POROSITY_SLOPE = 0.34  # [-]
+
+
+def packed_bed_porosity(x_distrib, distrib, mom_zero, mom_one, kv,
+                        diam_filter: float = 1, sphericity=None) -> float:
+    """Estimate packed-bed porosity with the existing linear packing model.
+
+    Parameters
+    ----------
+    x_distrib : array-like
+        Size grid [um], shape (num_sizes,).
+    distrib : array-like
+        Number distribution on ``x_distrib``, shape (num_sizes,), in a
+        number per micrometre on any common basis: [#/um] for a whole
+        phase or [#/(um m**3)] per volume of slurry. Only its normalized
+        volume weights enter, so the basis cancels.
+    mom_zero : float
+        Zeroth moment of the distribution, on the same basis [#] or
+        [#/m**3].
+    mom_one : float
+        First moment of the distribution, on the same basis [m] or
+        [m/m**3]; ``mom_one / mom_zero`` is the mean size [m].
+    kv : float
+        Volumetric shape factor [-].
+    diam_filter : float, optional
+        Filter diameter [m]; default 1 m is the existing reference bed.
+    sphericity : float, optional
+        Particle sphericity [-]; default ``PACKING_SPHERICITY_DEFAULT``.
+        A positive value is required for packing diameters.
+
+    Returns
+    -------
+    float
+        Pore fraction of total packed-bed volume [-].
+
+    Raises
+    ------
+    ValueError
+        If the distribution represents zero, negative, or nonfinite
+        particle volume and therefore cannot define normalized weights.
+
+    Notes
+    -----
+    This is the body of ``SolidPhase.getPorosity``, which calls it with the
+    phase's own grid, moments and shape factor, so that a caller holding
+    those quantities elsewhere, such as a refactored population-balance
+    mechanism, evaluates the same model. Repository commit 9b646f2
+    attributes the model and its empirical coefficients to Yu, Zou, and
+    Standish (1996). It does not establish a calibrated range. The initial
+    porosity is the Jeschar relation for uniform spheres. Common diameter
+    scaling cancels in pairwise size ratios, and ``kv`` does not affect
+    normalized volume weights.
+    """
+    x_dist = x_distrib * 1e-6  # [m], exact um-to-m conversion
+
+    if sphericity is None:
+        sphericity = PACKING_SPHERICITY_DEFAULT  # [-]
+
+    del_x_dist = np.diff(x_dist)  # [m]
+    node_x_dist = (x_dist[:-1] + x_dist[1:]) / 2  # [m]
+    node_CSD = (distrib[:-1] + distrib[1:]) / 2  # basis of distrib
+
+    # Volume of crystals in each bin
+    vol_cry = node_CSD * del_x_dist * (kv * node_x_dist**3)  # [m**4/um], per-um CSD with meter grid; common factor cancels
+    total_volume = np.sum(vol_cry)  # [m**4/um], same common scale as bin volumes
+    if not np.isfinite(total_volume) or total_volume <= 0:
+        raise ValueError("Porosity requires a finite positive particle volume")
+    frac_vol_cry = vol_cry / total_volume  # [-], common kv cancels exactly
+
+    vol_particle = kv * node_x_dist**3  # [m**3]
+    d_part_sphere = (6 * vol_particle / np.pi)**(1/3)  # [m]
+    d_part_equiv_pack = d_part_sphere / (
+        sphericity**PACKING_DIAMETER_SPHERICITY_EXPONENT
+        * np.exp(PACKING_DIAMETER_SPHERICITY_RATE * (1 - sphericity)))  # [m]
+
+    # Initial porosity
+    D_mean = mom_one/(mom_zero + eps)  # [m]
+    E_0_Jeschar = (JESCHAR_POROSITY_INTERCEPT
+                   + JESCHAR_POROSITY_SLOPE * D_mean/diam_filter)  # [-]
+
+    initial_porosity = E_0_Jeschar
+
+    V = 1/(1 - initial_porosity) * np.ones_like(node_x_dist)  # [-], specific volume at the initial porosity
+
+    # Evaluate specific volume using modified linear packing model
+    num_x = len(node_x_dist)
+    V_T_node = np.zeros(num_x)  # [-]
+
+    for i in range(num_x):
+
+        r = d_part_equiv_pack[:i] / d_part_equiv_pack[i]  # [-]
+        g_r = ((1 - r)**2 + PACKING_LARGE_INTERACTION_COEFF * r
+               * (1 - r)**PACKING_LARGE_INTERACTION_EXPONENT)  # [-]
+        V_large_j = V[:i] - (V[:i] - 1) * g_r - V[i]
+        sum_V_large_term = sum(V_large_j * frac_vol_cry[:i])
+
+        r_inv = r = d_part_equiv_pack[i] / d_part_equiv_pack[i + 1:]  # [-]
+        f_r = ((1 - r_inv)**PACKING_SMALL_INTERACTION_EXPONENT
+               + PACKING_SMALL_INTERACTION_COEFF * r_inv
+               * (1 - r_inv)**PACKING_SMALL_INTERACTION_INNER_EXPONENT)  # [-]
+        V_small_j = V[i + 1:] * (1 - f_r) - V[i]
+        sum_V_small_term = sum(V_small_j * frac_vol_cry[i + 1:])
+
+        V_T_node[i] = V[i] + sum_V_large_term + sum_V_small_term
+
+    V_T = max(V_T_node)  # [-]
+
+    porosity = 1 - 1/V_T  # [-]
+
+    return porosity
+
+
 class LiquidPhase(ThermoPhysicalManager):
     """Liquid holdup with a composition, an amount and an intensive state.
 
@@ -3725,7 +3851,9 @@ class SolidPhase(ThermoPhysicalManager):
         diameter uses the phase-owned volume factor ``kv`` [-]. Common
         diameter scaling cancels in pairwise size ratios, and ``kv`` does not
         affect normalized volume weights. A zero or invalid particle volume
-        cannot define packing and raises ValueError.
+        cannot define packing and raises ValueError. The model is
+        ``packed_bed_porosity``, evaluated with this phase's grid, moments
+        and shape factor.
         """
 
         if distrib is None:
@@ -3735,61 +3863,9 @@ class SolidPhase(ThermoPhysicalManager):
         else:
             mom_zero, mom_one = self.getMoments(mom_num=(0, 1))
 
-        x_dist = self.x_distrib * 1e-6  # [m], exact um-to-m conversion
-
-        if sphericity is None:
-            sphericity = 0.7  # [-], existing particle-shape assumption
-
-        # Yu, Zou, and Standish (1996), attributed in commit 9b646f2.
-        kv = self.kv  # [-], phase-owned volumetric shape coefficient
-
-        del_x_dist = np.diff(x_dist)
-        node_x_dist = (x_dist[:-1] + x_dist[1:]) / 2
-        node_CSD = (distrib[:-1] + distrib[1:]) / 2
-
-        # Volume of crystals in each bin
-        vol_cry = node_CSD * del_x_dist * (kv * node_x_dist**3)  # [m**4/um], per-um CSD with meter grid; common factor cancels
-        total_volume = np.sum(vol_cry)  # [m**4/um], same common scale as bin volumes
-        if not np.isfinite(total_volume) or total_volume <= 0:
-            raise ValueError("Porosity requires a finite positive particle volume")
-        frac_vol_cry = vol_cry / total_volume  # [-], common kv cancels exactly
-
-        vol_particle = kv * node_x_dist**3
-        d_part_sphere = (6 * vol_particle / np.pi)**(1/3)
-        d_part_equiv_pack = d_part_sphere / (sphericity**2.785 *
-                                             np.exp(2.946 * (1 - sphericity)))
-
-        # Initial porosity
-        D_mean = mom_one/(mom_zero + eps)
-        E_0_Jeschar = 0.375 + 0.34 * D_mean/diam_filter  # average porosity of packing of uniform sized spheres [-]
-
-        initial_porosity = E_0_Jeschar
-
-        V = 1/(1 - initial_porosity) * np.ones_like(node_x_dist)  # Specific Volume for initial porosity
-
-        # Evaluate specific volume using modified linear packing model
-        num_x = len(node_x_dist)
-        V_T_node = np.zeros(num_x)
-
-        for i in range(num_x):
-
-            r = d_part_equiv_pack[:i] / d_part_equiv_pack[i]
-            g_r = (1 - r)**2 + 0.4*r*(1 - r)**3.7
-            V_large_j = V[:i] - (V[:i] - 1) * g_r - V[i]
-            sum_V_large_term = sum(V_large_j * frac_vol_cry[:i])
-
-            r_inv = r = d_part_equiv_pack[i] / d_part_equiv_pack[i + 1:]
-            f_r = (1 - r_inv)**3.3 + 2.8*r_inv*(1 - r_inv)**2.7
-            V_small_j = V[i + 1:] * (1 - f_r) - V[i]
-            sum_V_small_term = sum(V_small_j * frac_vol_cry[i + 1:])
-
-            V_T_node[i] = V[i] + sum_V_large_term + sum_V_small_term
-
-        V_T = max(V_T_node)
-
-        porosity = 1 - 1/V_T
-
-        return porosity
+        return packed_bed_porosity(
+            self.x_distrib, distrib, mom_zero, mom_one, self.kv,
+            diam_filter=diam_filter, sphericity=sphericity)  # [-]
 
     def _stored_fractions(self, prop_name: str = 'cp_solid') -> tuple:
         """Return the stored composition for a mixture value of a property.
