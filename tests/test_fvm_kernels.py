@@ -957,6 +957,56 @@ def test_agglomerates_crowding_the_last_size_class_are_reported(top, crowded):
         assert os.path.samefile(reports[0].filename, __file__)
 
 
+# The short grid above: crystals up to SEED_MAX_SIZE on CROWDED_NUM_CELLS
+# geometric cells that end at CROWDED_TOP, where the last cell holds 0.187 %
+# of the crystal volume by the end of the solve.
+CROWDED_TOP = 150.0  # [um]
+SEED_MAX_SIZE = 60.0  # [um]
+CROWDED_NUM_CELLS = 60
+
+
+@pytest.mark.integration
+def test_a_result_assembled_outside_retrieve_results_is_reviewed():
+    """review_results reviews a result that retrieve_results did not build.
+
+    A coupled solve that integrates several vessels as one system builds
+    each vessel's result from the solver history itself, then calls
+    review_results. The crowded last cell is reported as after a standalone
+    solve: once, in the same words, attributed to the caller.
+    """
+    sizes = np.geomspace(1.0, CROWDED_TOP, CROWDED_NUM_CELLS)  # [um]
+    counts = np.where(sizes <= SEED_MAX_SIZE, _spread_counts(sizes),
+                      0.0)  # [#/m**3]
+    beta = FINAL_TAU / (np.sum(counts) * RUNTIME)  # [m**3/s]
+    vessel, _, _ = _build(counts, ConstantKernel(beta), sizes=sizes,
+                          integrator=ScipyBackend(
+                              method="LSODA",
+                              options={"rtol": SOLVER_TOL,
+                                       "atol": SOLVER_ATOL}))
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        time, states = vessel.solve_unit(runtime=RUNTIME, verbose=False)
+    solved = [warning for warning in caught
+              if "last size class held" in str(warning.message)]
+    assert len(solved) == 1
+
+    history = vessel.build_solver_history(time, states)
+    outputs = vessel.find_output_states_from_replay(time, history)
+    result = vessel.build_dynamic_result(time, history, outputs)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        vessel.review_results(result)
+    reviewed = [warning for warning in caught
+                if "last size class held" in str(warning.message)]
+
+    assert len(reviewed) == 1
+    assert reviewed[0].category is RuntimeWarning
+    assert str(reviewed[0].message) == str(solved[0].message)
+    assert os.path.samefile(reviewed[0].filename, __file__)
+
+
 def test_the_largest_share_over_the_solve_is_reported():
     # A solved history whose last cell holds 0.5 % of the crystal volume
     # midway and none at either end, as breakage could leave it.

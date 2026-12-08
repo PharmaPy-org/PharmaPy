@@ -184,20 +184,14 @@ class _BaseCrystallizer(MultiPhaseVessel):
         self.integrator.set_linear_solver("dense")
         self.integrator.request_max_step(self.NUCLEATION_STEP_CAP)
 
-    def retrieve_results(self, time, solver_states):
-        """Store the solution, then let the intraphase processes review it.
+    def review_results(self, result):
+        """Let the intraphase processes review the solved trajectory.
 
         Parameters
         ----------
-        time : array-like
-            Integration times [s].
-        solver_states : array-like
-            Solver states at those times, as the integrator returns them.
-
-        Returns
-        -------
-        object
-            The result of ``MultiPhaseVessel.retrieve_results``.
+        result : DynamicResult
+            A finished result of this vessel, as ``build_dynamic_result``
+            makes it.
 
         Warns
         -----
@@ -205,15 +199,51 @@ class _BaseCrystallizer(MultiPhaseVessel):
             From a process mechanism's ``review_solution``, such as
             ``FVMKernelSources.review_solution`` when agglomerates crowd the
             last size class.
+
+        Notes
+        -----
+        ``MultiPhaseVessel.retrieve_results`` calls this on the result it
+        stores, and so does a coupled solve that assembles the result
+        itself, so both get the same review. Each reviewing mechanism is
+        handed the solver history ``_solver_history_of`` reads back from
+        ``result``.
         """
-        result = super().retrieve_results(time, solver_states)
+        super().review_results(result)
 
         for process in self.intraphase_processes:
             review = getattr(process.mechanism, 'review_solution', None)
             if review is not None:
-                review(process, self.build_solver_history(time, solver_states))
+                review(process, self._solver_history_of(result))
 
-        return result
+    def _solver_history_of(self, result):
+        """Return the solver states a result holds, keyed by ``StateKey``.
+
+        Parameters
+        ----------
+        result : DynamicResult
+            A finished result of this vessel.
+
+        Returns
+        -------
+        dict
+            ``{StateKey: numpy.ndarray}`` for every solver state, each of
+            shape ``(num_times,)`` or ``(num_times, dim)`` in its own
+            units, and the times [s] under ``'time'``: the layout of
+            ``build_solver_history``.
+
+        Notes
+        -----
+        ``build_dynamic_result`` stores the arrays of the solver history
+        under their formatted names, so these are the very arrays the
+        result was built from.
+        """
+        collection = self.solver_state_collection
+
+        history = {key: getattr(result, collection.format_key(key))
+                   for key in collection.keys}
+        history['time'] = result.time
+
+        return history
 
     def _merge_by_family(self, arrivals):
         """Merge a transfer, refusing crystals a mechanism cannot be charged with.
