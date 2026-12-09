@@ -506,15 +506,21 @@ class _BaseCryst(StructuralPresenceMixin):
         A species is present from the start if its liquid concentration
         [kg/m**3] is nonzero, if it is the crystallizing target, whose
         dissolution can bring it into a liquid that holds none, or if it is
-        the liquid's named solvent (``name_solv``), whose concentration the
-        liquid recomputes from its volume closure on every update, so that
-        it is part of the liquid by construction (issue #425). Feeds add
-        their species during the solve (``initialize_states`` and
-        ``unit_model``).
+        the liquid's active ideal-mixing solvent (``name_solv`` without
+        ``bulk_density``), whose concentration the liquid recomputes from its
+        volume closure on every update, so that it is part of the liquid by
+        construction (issue #425). A ``bulk_density`` charge with zero initial
+        solvent is not re-completed on updates and therefore does not force
+        the absent solvent to be structurally present. Feeds add their species
+        during the solve (``initialize_states`` and ``unit_model``).
         """
         num_species = len(self.Liquid_1.name_species)  # [-]
-        solvent = np.zeros(num_species)  # [-], flag of the named solvent
-        ind_solv = getattr(self.Liquid_1, 'ind_solv', None)
+        solvent = np.zeros(num_species)  # [-], flag of an ideal-mixing solvent
+        ind_solv = (
+            self.Liquid_1._ideal_solvent_index()
+            if hasattr(self.Liquid_1, '_ideal_solvent_index')
+            else getattr(self.Liquid_1, 'ind_solv', None)
+        )
         if ind_solv is not None:
             solvent[ind_solv] = 1.0
         self._start_presence(num_species, self.Liquid_1.mass_conc,
