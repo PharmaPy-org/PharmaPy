@@ -1,0 +1,17 @@
+{
+  "hexamine": {
+    "mw": 140.186,
+    "rho_solid": 1330.0,
+    "rho_liq": 1330.0,
+    "cp_solid": [204.2],
+    "cp_liq": [204.2],
+    "source": "Leeming et al., Ind. Eng. Chem. Res. 2023, 62, 11067, Supporting Information Table S2. mw [g/mol]: 0.140186 kg/mol. rho_solid [kg/m3]: crystal mass density 1330, which the paper takes from Rohani and Bourne 1990. rho_liq [kg/m3]: ASSUMPTION, the dissolved solute keeps the crystal density (ideal mixing); it only sets the liquid volume. cp [J/mol/K]: mass specific heat -402.78 + 6.1976 T [J/kg/K] at 300 K times the molar mass; the polynomial's temperature unit (kelvin) is inferred. Not used while the temperature is prescribed."
+  },
+  "ethanol": {
+    "mw": 46.07,
+    "rho_liq": 793.1,
+    "cp_liq": [112.4],
+    "p_vap": [10.25248661241373, 1598.673, -46.424],
+    "source": "mw [g/mol]: Leeming et al. 2023, Supporting Information Table S2 (0.04607 kg/mol). rho_liq [kg/m3]: the measured liquid mass density of Table S2, 1172.3 - 1.8681 T + 0.002 T**2, at 298.15 K, the middle of the 7 to 40 C range of the runs; taking T in kelvin is inferred (in Celsius it gives 1127 kg/m3, which no ethanol solution has), and the table does not say whether the liquid is the solvent or the solution. Held constant in the model; it only sets the liquid volume. cp [J/mol/K] and p_vap coefficients: workshop_data/Case_study_1/pure_component_database.json of this repository; required by the liquid phase, not used while the temperature is prescribed and the vessel is closed."
+  }
+}
