@@ -1960,6 +1960,61 @@ class MultiPhaseVessel():
 
         return resolved_inlets,operating_conditions
 
+    def resolve_current_inlets(
+        self,
+        time: float,
+        completed_state: dict[StateKey],
+    ) -> StreamConditions:
+        """
+        Resolve the inlets exactly as the right-hand side does at one point.
+
+        For code that runs outside the right-hand side, chiefly state-event
+        functions, which are handed no resolved streams. The inlet
+        connections' own streams are only the configured templates, whereas
+        the feed the balances use follows an upstream unit's outlet
+        trajectory, a ``DynamicInlet`` and any controller override. It is
+        resolved here by the same ``get_operating_conditions`` call that
+        ``material_balances`` makes.
+
+        Parameters
+        ----------
+        time : float
+            Time at which the feed is evaluated [s].
+        completed_state : dict[StateKey, Any]
+            Vessel state at ``time`` as ``complete_state`` returns it: every
+            solver and controller state, each in its own units. The vessel
+            phases must already reflect it (``update_phases_from_state``),
+            as they do inside ``evaluate_events``.
+
+        Returns
+        -------
+        StreamConditions
+            One ``ResolvedStreamConnection`` per inlet connection, in
+            connection order. Each phase transfer carries the feed arriving
+            at ``time``: ``vol_flow`` [m**3/s] and ``species_flow``, the
+            per-species flow on the vessel basis (``mass_j_flow`` [kg/s] for
+            the default ``basis='mass_j'``).
+
+        Notes
+        -----
+        Side effects are those of every right-hand side evaluation, which
+        runs the same call at each trial point the integrator tries: the
+        controller's ``observe`` and ``compute_operating_conditions`` run
+        twice, the inlet trajectories are evaluated at ``time`` (memoized
+        per time), and the vessel's inlet workspace streams are overwritten
+        in place. Outlets are not resolved, so the outlet workspaces and the
+        positivity limiter are untouched. The operating conditions computed
+        on the way are discarded.
+
+        The returned streams are those workspaces, valid until the next
+        inlet resolution; copy them to keep them.
+        """
+
+        resolved_inlets, _ = self.get_operating_conditions(
+            time, completed_state)
+
+        return resolved_inlets
+
     def iter_mechanisms(self):
         """
         Every mechanism attached to this vessel, each yielded once.
