@@ -475,7 +475,7 @@ def test_nitrogen_database_missing_henry_data(unit_class):
     """
     root = Path(__file__).resolve().parents[1]
     paths = [str(root / 'tests/Flowsheet/data/compound_database.json'),
-             str(root / 'data/evaporator/props_nitrogen.json')]
+             str(root / 'PharmaPy/data/evaporator/props_nitrogen.json')]
     temperature = 550.0  # [K], supplied missing-Henry-data reproducer
     pressure = 2.586e6  # [Pa], supplied rounded pressure
     x_liq = np.array([0., 1., 0., 0., 0., 0.])  # [-], pure subcritical B
