@@ -6,8 +6,7 @@ BatchReactor/SemiBatchReactor/ContinuousReactor → solve_unit → DynamicResult
 Biological equations and operating conditions come from inputs. Native PharmaPy
 objects supply material/energy balances, integration, observations and estimation.
 Start with a [standalone example](../../../examples/bioreactors/README.md) or the
-[input templates](templates/README.md). [Acceptance evidence](ACCEPTANCE.md)
-maps requirements to implementation and tests.
+[input templates](templates/README.md).
 
 ## 1. Choose the biological model
 
