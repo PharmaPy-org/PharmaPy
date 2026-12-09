@@ -185,7 +185,8 @@ def test_static_mixer_connects_to_liquid_units(thermo_path, destination_kind):
 
 @pytest.mark.unit
 def test_holdup_single_species_retrieval_keeps_terminal_vector():
-    path = str(Path(__file__).resolve().parents[1] / 'data/evaporator/props_nitrogen.json')
+    path = str(Path(__file__).resolve().parents[1]
+               / 'PharmaPy/data/evaporator/props_nitrogen.json')
     temperature = 78.0  # [K], nitrogen database vaporization reference, liquid fixture
     unit = ContinuousHoldup()
     unit.Phases = LiquidPhase(path, mass=HOLDUP_MASS, mass_frac=[1.], temp=temperature)
