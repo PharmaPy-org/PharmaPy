@@ -87,7 +87,7 @@ Retired CHO, hybridoma and duplicate demonstration folders, old campaign outputs
 and installation/regression-refresh helpers have been removed. Generic tests use derived synthetic fixtures; captured numerical failure states
 remain under `tests/Bioreactor/fixtures` where active tests need them. Removed
 organism-specific inputs are not evidence of biological validation. Synthetic benchmark inputs and mathematical references are maintained in
-[reconciliation test fixtures](../../tests/Bioreactor/fixtures/reconciliation/README.md). The [validation ladder](../../PharmaPy/Bioreactors/TECHNICAL_SUMMARY.md#qualification-and-limits)
+[reconciliation test fixtures](../../tests/Bioreactor/fixtures/reconciliation/README.md). The [validation ladder](../../doc/online_docs/bioreactors/USER_GUIDE.md#7-verify-before-scientific-use)
 records the qualification scope; numerical correctness does not establish general
 biological predictivity. Published figures and historical generated evidence are excluded; source citations remain.
 
