@@ -10,7 +10,7 @@ include requirements-assimulo.txt
 include environment.yml
 include .readthedocs.yaml
 
-recursive-include data *.json *.csv
+recursive-include PharmaPy/data *.json *.csv
 recursive-include tests *.py *.json *.csv
 recursive-include workshop_data *.json *.csv *.png
 recursive-include doc *.py *.rst *.ipynb *.png Makefile make.bat

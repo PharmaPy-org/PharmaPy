@@ -24,6 +24,7 @@ import json
 import os
 from pathlib import Path, PureWindowsPath
 import pickle
+from shutil import copytree, ignore_patterns
 import stat
 import subprocess
 import sys
@@ -1611,7 +1612,6 @@ def test_experiment_sets_are_validated_as_parameter_estimation_does():
     ({'sources': ['guide']}, TypeError,
      "sources entries must be DataSource; got str"),
     ({'sources': SOURCES * 2}, ValueError, "DataSource names must be unique"),
-    ({'parameters': []}, ValueError, "parameters must hold at least one"),
     ({'parameters': [{'name': 'k'}]}, TypeError,
      "parameters entries must be ParameterRecord; got dict"),
     ({'parameters': [ParameterRecord('k', '1/s', 0.1),
@@ -1858,13 +1858,15 @@ def test_model_revision_detects_the_installed_version_by_default():
 FOREIGN_VERSION = '9.9.9'  # version label of the synthetic distribution
 
 
-def run_with_foreign_distribution(tmp_path, editable_directory):
+def run_with_foreign_distribution(
+        tmp_path: Path, editable_directory: Path,
+        source_tree: Path) -> tuple[str, str, str]:
     """Report the detected version beside a foreign editable distribution.
 
     A child process puts a synthetic ``pharmapy_sim-9.9.9.dist-info``
     first on ``sys.path``, so ``importlib.metadata`` finds it before any
-    installed copy, while ``PharmaPy`` is imported from this tree. The test
-    process itself is not changed.
+    installed copy, while ``PharmaPy`` is imported from the selected source
+    tree. The test process itself is not changed.
 
     Parameters
     ----------
@@ -1873,6 +1875,8 @@ def run_with_foreign_distribution(tmp_path, editable_directory):
     editable_directory : pathlib.Path
         Directory named by the distribution's PEP 610 editable
         ``direct_url.json``.
+    source_tree : pathlib.Path
+        Project directory containing the package to import in the subprocess.
 
     Returns
     -------
@@ -1893,7 +1897,7 @@ def run_with_foreign_distribution(tmp_path, editable_directory):
     script = textwrap.dedent(f"""
         import sys
         sys.path.insert(0, {str(site)!r})
-        sys.path.insert(1, {str(ROOT)!r})
+        sys.path.insert(1, {str(source_tree)!r})
         from importlib import metadata
         import PharmaPy
         from PharmaPy.Records import ModelRevision
@@ -1908,7 +1912,31 @@ def run_with_foreign_distribution(tmp_path, editable_directory):
                             env=environment, capture_output=True, text=True,
                             check=False)
     assert result.returncode == 0, result.stderr
-    return tuple(result.stdout.split())
+    # Split on lines, not on whitespace: the last printed value is a
+    # directory path that may contain spaces (e.g. a OneDrive checkout).
+    return tuple(result.stdout.splitlines())
+
+
+@pytest.fixture(scope='module')
+def spaced_source_tree(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Copy the package once into a source directory containing spaces.
+
+    Parameters
+    ----------
+    tmp_path_factory : pytest.TempPathFactory
+        Factory for a temporary module-scoped directory.
+
+    Returns
+    -------
+    pathlib.Path
+        Source directory for importing the real package in subprocesses.
+    """
+    source_tree = (
+        tmp_path_factory.mktemp('calibration') / 'checkout with spaces'
+    )
+    copytree(ROOT / 'PharmaPy', source_tree / 'PharmaPy',
+             ignore=ignore_patterns('__pycache__'))
+    return source_tree
 
 
 @pytest.mark.parametrize('editable, expected', [
@@ -1917,12 +1945,14 @@ def run_with_foreign_distribution(tmp_path, editable_directory):
     ('tree', FOREIGN_VERSION),  # exactly this project directory
 ])
 def test_installed_version_requires_the_distribution_of_this_tree(
-        tmp_path, editable, expected):
-    directory = {'parent': ROOT.parent, 'unrelated': tmp_path,
-                 'tree': ROOT}[editable]
-    version, recorded, package = run_with_foreign_distribution(tmp_path,
-                                                               directory)
-    assert Path(package).resolve() == (ROOT / 'PharmaPy').resolve()
+        tmp_path, editable, expected, spaced_source_tree):
+    """Check editable-install identity when the source path has spaces."""
+    directory = {'parent': spaced_source_tree.parent, 'unrelated': tmp_path,
+                 'tree': spaced_source_tree}[editable]
+    version, recorded, package = run_with_foreign_distribution(
+        tmp_path, directory, spaced_source_tree)
+    assert Path(package).resolve() == (
+        spaced_source_tree / 'PharmaPy').resolve()
     assert version == FOREIGN_VERSION
     assert recorded == expected
 
@@ -2323,3 +2353,47 @@ def test_records_compare_by_exact_json(first, second):
     assert one != other
     assert CalibrationRecord.from_json(one.to_json()) == one
     assert CalibrationRecord.from_json(other.to_json()) == other
+
+
+# Parameter-free forward records retain provenance without inventing a fit.
+def test_parameter_free_forward_record_round_trip(tmp_path):
+    """Round-trip a forward record without inventing estimation parameters.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Isolated directory for the serialized native record.
+    """
+    record = CalibrationRecord(**record_arguments(parameters=[]))
+    path = tmp_path / "forward.json"
+    record.save(path)
+    restored = CalibrationRecord.load(path)
+    assert restored.to_dict() == record.to_dict()
+    assert restored.parameters == ()
+    assert restored.fitted_values is None
+    assert restored.solver is None
+    np.testing.assert_array_equal(
+        restored.experiments["hot"].measurements["c_A"].values, HOT_CA)
+    with pytest.raises(ValueError, match="parameter-free forward record"):
+        restored.estimation_inputs()
+    with pytest.raises(ValueError, match="has no solver settings"):
+        restored.optimizer_inputs()
+    with pytest.raises(ValueError, match="has no solver settings"):
+        restored.rerun(decay, rtol=REPLAY_RTOL, atol=REPLAY_ATOL)
+
+
+@pytest.mark.parametrize("claims", [
+    {"solver": SolverSettings("LM")},
+    {"covariance": [], "covariance_include_mse": True},
+    {"covariance_include_mse": False},
+])
+def test_parameter_free_record_rejects_fit_claims(claims):
+    """Reject optimizer or parameter-covariance claims without parameters.
+
+    Parameters
+    ----------
+    claims : dict
+        Native solver settings or parameter covariance metadata to reject.
+    """
+    with pytest.raises(ValueError, match="parameter-free forward record"):
+        CalibrationRecord(**record_arguments(parameters=[], **claims))

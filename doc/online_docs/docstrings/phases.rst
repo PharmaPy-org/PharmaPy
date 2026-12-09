@@ -13,6 +13,10 @@ Single Phases
    :undoc-members:
    :show-inheritance:
 
+.. autoclass:: PharmaPy.Phases.BulkLiquidDensity
+   :members:
+   :show-inheritance:
+
 Mixed Phases
 ===============
 
