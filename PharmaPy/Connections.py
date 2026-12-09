@@ -18,6 +18,47 @@ import numpy as np
 import copy
 
 
+def _drop_repeated_times(t_inlet: np.ndarray, y_inlet):
+    """Keep only the last sample of each run of repeated upstream times.
+
+    Parameters
+    ----------
+    t_inlet : numpy.ndarray
+        Upstream times [s], shape (num_upstream_times,), nondecreasing.
+    y_inlet : array-like
+        Values with time on the first axis, shape
+        (num_upstream_times, ...), in their physical units.
+
+    Returns
+    -------
+    t_inlet : numpy.ndarray
+        Upstream times [s] with each repeated time kept once; the input
+        itself when no time repeats.
+    y_inlet : array-like
+        The value rows kept, the last of each repeated time; the input
+        itself when no time repeats.
+
+    Notes
+    -----
+    A solve that locates a state event can report the event time twice,
+    and a downstream unit receives that history as its inlet. Interpolation
+    needs strictly increasing times: local Newton interpolation divides by
+    the time steps and ``CubicSpline`` refuses equal knots, so a repeated
+    time gave a NaN feed or an error. The last row of a repeated time is
+    the state after the event. A history whose time and value rows differ
+    in number is returned as given, for the interpolation to reject.
+    """
+    if np.ndim(y_inlet) == 0 or np.shape(y_inlet)[0] != len(t_inlet):
+        return t_inlet, y_inlet
+
+    keep = np.append(np.diff(t_inlet) != 0, True)  # last of each run
+
+    if keep.all():
+        return t_inlet, y_inlet
+
+    return t_inlet[keep], np.asarray(y_inlet)[keep]
+
+
 def interpolate_inputs(time: Union[float, np.ndarray],
                        t_inlet: Union[float, np.ndarray],
                        y_inlet: np.ndarray,
@@ -61,9 +102,13 @@ def interpolate_inputs(time: Union[float, np.ndarray],
     final upstream sample ``y_inlet[-1]`` (in a floating dtype), not a
     polynomial evaluation that could lose it to round-off or node-window
     choice. Earlier times extrapolate, so callers requiring measured support
-    must validate the beginning of their evaluation interval.
+    must validate the beginning of their evaluation interval. A repeated
+    upstream time, which a solve that locates an event can report, keeps
+    only its last sample (``_drop_repeated_times``).
     """
     t_inlet = np.atleast_1d(t_inlet)  # [s], scalar times represent one sample
+    if len(t_inlet) > 1:
+        t_inlet, y_inlet = _drop_repeated_times(t_inlet, y_inlet)
     if len(t_inlet) == 1:
         if np.ndim(y_inlet) == 0 or len(y_inlet) != 1:
             raise ValueError(
