@@ -48,7 +48,7 @@ FINAL_TIME = UPSTREAM_TIME[-1]  # [s]
 QUERY_TIME = np.array([7.5, -0.5, 2.5, 6.0, 5.5, 0.5, 9.0])
 
 NITROGEN_PATH = str(Path(__file__).resolve().parents[1]
-                    / 'data/evaporator/props_nitrogen.json')
+                    / 'PharmaPy/data/evaporator/props_nitrogen.json')
 NITROGEN_TEMP = 78.0  # [K], liquid nitrogen fixture used by holdup tests
 STREAM_FLOW = 1.0  # [kg/s], nonzero to avoid the zero-amount warning
 

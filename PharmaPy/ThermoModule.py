@@ -3409,44 +3409,61 @@ class ThermoPhysicalManager:
             return gamma
 
     def get_UNIFACParams(self, dataframes=False):
-        """ Get UNIFAC-Dortmund constants by specifying the indexes of the groups
-            present in the mixture
+        """Read the UNIFAC-Dortmund parameters of the database's groups.
 
-            Parameters
-            ----------
-            group_idx : list of tuples
-                list containing 2-tuples, which describe the main and secondary
-                group index (without repetition) for each group in the mixture.
+        Parameters
+        ----------
+        dataframes : bool, optional
+            Return pandas objects labelled by the group tuples instead of
+            NumPy arrays. Default False.
 
-            Returns
-            -------
+        Returns
+        -------
+        list
+            ``[r_k, q_k, a_matrix, b_matrix, c_matrix]`` in
+            ``unifac_groups`` order: group volume ``r_k`` and surface
+            ``q_k`` parameters [-], shape ``(num_groups,)``, and group
+            interaction coefficients ``a_matrix`` [K], ``b_matrix`` [-] and
+            ``c_matrix`` [1/K], shape ``(num_groups, num_groups)``, whose
+            entry ``[m, n]`` enters
+            ``psi_mn = exp(-(a_mn + b_mn T + c_mn T**2) / T)``; entries
+            between groups of one main group are zero. Series and
+            DataFrames indexed by the group tuples when ``dataframes`` is
+            True.
 
-            Example
-            -------
-                For a water ethanol mixture, group_idx would be:
+        Raises
+        ------
+        AttributeError
+            If the database declares no ``unifac_groups``.
+        KeyError
+            If a group, or a pair of main groups, is missing from the
+            shipped tables.
 
-                    >>> water_ethanol = [(7, 16), (1, 1), (1, 2), (5, 14)]
+        Notes
+        -----
+        ``unifac_groups`` lists (main, secondary) group numbers without
+        repetition. For a water-ethanol mixture it is
+        ``[(7, 16), (1, 1), (1, 2), (5, 14)]``: water, then the CH3, CH2 and
+        OH(p) groups of ethanol [1]. The tables ``unifac_rk_qk.csv`` and
+        ``unifac_interaction_params.csv`` are package data
+        (``PharmaPy/data/thermodynamics``), so they resolve in installed
+        distributions as well as in a source checkout.
 
-                The first tuple (7, 16) corresponds to water, and the next three
-                conform ethanol: [CH3, CH2 and OH(p)]. For information on the
-                group numbers, refer to [1]
-
-            References
-            ----------
-            [1] Gmehling, J.; Li, J.; Schiller, M. Ind. Eng. Chem. Res. 1993,
+        References
+        ----------
+        [1] Gmehling, J.; Li, J.; Schiller, M. Ind. Eng. Chem. Res. 1993,
             32 (1), 178–193.
-
         """
         group_tuples = self.unifac_groups
         group_idx = np.array(self.unifac_groups)
 
         # Import data
-        root = str(pathlib.Path(__file__).parents[1]) + '/data/thermodynamics/'
-        interac_path = root + 'unifac_interaction_params.csv'
+        root = pathlib.Path(__file__).parent / 'data' / 'thermodynamics'
+        interac_path = root / 'unifac_interaction_params.csv'
 
         interac_data = pd.read_csv(interac_path, index_col=(0, 1))
 
-        rq_path = root + 'unifac_rk_qk.csv'
+        rq_path = root / 'unifac_rk_qk.csv'
         rk_qk = pd.read_csv(rq_path, index_col=(2, 0))
 
         # Create empty arrays
