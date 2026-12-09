@@ -46,6 +46,23 @@ Assimulo test job is intentionally informational and independent of that
 two-platform matrix, so failures in the external solver stack do not block core
 tests and its Linux signal is still reported if another platform fails.
 
+## macOS callback guards
+
+The `macOS callback guards` job executes the resident-memory launcher tests and
+real CVode/IDA callback tests on macOS 15 ARM64. It uses the manual conda-forge
+setup with Python 3.11, NumPy 1.26.4 and Assimulo 3.4.3; this lane is not a pixi
+lockfile environment. The platform and solver imports are checked before pytest
+so missing Assimulo cannot silently skip the guard tests. To reproduce the
+test selection in a provisioned macOS environment:
+
+```bash
+python -m pytest tests/test_callback_launcher_guard.py tests/test_solver_callback_failures.py -v
+```
+
+The launcher uses sampled resident memory on macOS, where the address-space
+limit used by the Linux callback probes is unsuitable. CPU, wall-clock and
+callback-call budgets remain separate safeguards.
+
 ## Real cyipopt parameter-estimation tests
 
 The optional optimizer regressions exercise real IPOPT solves for correlated
