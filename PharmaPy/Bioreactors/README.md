@@ -1,7 +1,4 @@
-# Bioreactor input and kinetic contracts
+# Bioreactors
 
-The combined schema-3 declaration keeps model choices, physical inputs and
-numerical settings separate. `normalize_forward_inputs` validates it without
-mutating its input; rule-graph providers evaluate named rates with explicit
-output units. The synthetic batch declaration illustrates these inputs;
-native assembly follows in a later increment.
+See the [user guide](../../doc/online_docs/bioreactors/USER_GUIDE.md) for the
+input contracts, supported models and numerical controls in this slice.
