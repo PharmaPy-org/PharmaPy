@@ -22,12 +22,26 @@ without Assimulo. Attempting to construct an Assimulo-backed problem or solver
 without that optional dependency raises an installation error at the solver
 boundary.
 
+The focused macOS callback CI lane uses a separate manual conda environment
+with Python 3.11, NumPy 1.26.4 and Assimulo 3.4.3; it does not extend the pixi
+platform matrix or install an optional solver in the core lane. See
+`TESTING.md` for its test command.
+
 cyipopt is an optional optimizer binding used only by
 `ParameterEstimation.optimize_fn(method="IPOPT")`. It is deliberately absent
 from the core environment so the installation-error fallback remains covered.
 Contributors who need IPOPT parameter estimation may install `cyipopt` from
 conda-forge in a separate environment; PharmaPy does not currently provide a
 locked cyipopt feature or pip extra.
+
+`pyclapeyron`, `JuliaCall`, and a compatible Julia 1.10 runtime are optional
+prototype dependencies used only by the exploratory
+`PharmaPy._clapeyron_density.single_phase_density` helper (#353). They are
+deliberately absent from the locked pixi environments, `environment.yml`, and
+pip extras so core imports and the missing-wrapper fallback remain
+backend-free. Contributors evaluating the prototype should set up an isolated
+environment following
+[`doc/online_docs/examples/clapeyron_density/README.md`](doc/online_docs/examples/clapeyron_density/README.md).
 
 pixi is the recommended developer/CI environment manager: its `[tool.pixi]`
 configuration in `pyproject.toml` provides a `default` (core, Assimulo-free),
