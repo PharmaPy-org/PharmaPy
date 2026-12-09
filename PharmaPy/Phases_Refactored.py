@@ -1891,7 +1891,9 @@ class BasePhase(ThermoPhysicalManager):
         Raises
         ------
         NotImplementedError
-            If ``legacy_phase`` has no refactored counterpart.
+            If ``legacy_phase`` has no refactored counterpart, or if it is a
+            ``bulk_density`` :class:`PharmaPy.Phases.LiquidPhase` still on the
+            authoritative concentration basis (tracked under #353).
         """
         import PharmaPy.Mechanisms as mech
 
@@ -1909,6 +1911,15 @@ class BasePhase(ThermoPhysicalManager):
             raise NotImplementedError(
                 f"No refactored equivalent of {name} is known")
 
+        if (target_cls is LiquidPhase
+                and getattr(legacy_phase, '_bulk_density', None) is not None
+                and getattr(legacy_phase, 'concentration_basis', False)):
+            raise NotImplementedError(
+                "Converting a bulk-density LiquidPhase on the authoritative "
+                "concentration basis via from_legacy is not yet supported "
+                "(tracked under #353)."
+            )
+
         kwargs = dict(
             path_thermo=getattr(legacy_phase, 'path_data', None),
             temp=legacy_phase.temp,
@@ -1917,7 +1928,11 @@ class BasePhase(ThermoPhysicalManager):
             mass_frac=np.asarray(legacy_phase.mass_frac).copy(),
         )
 
-        ind_solv = getattr(legacy_phase, 'ind_solv', None)
+        ind_solv = (
+            legacy_phase._ideal_solvent_index()
+            if hasattr(legacy_phase, '_ideal_solvent_index')
+            else getattr(legacy_phase, 'ind_solv', None)
+        )
 
         if ind_solv is not None and target_cls is LiquidPhase:
             kwargs['name_solv'] = legacy_phase.name_species[ind_solv]
