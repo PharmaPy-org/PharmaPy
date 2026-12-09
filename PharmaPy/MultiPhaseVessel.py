@@ -12,7 +12,7 @@ from PharmaPy.ProcessControl_Refactored import Controller
 from PharmaPy.Results import DynamicResult
 from PharmaPy.IntegratorBackends import default_integrator
 from PharmaPy.Connections import interpolate_inputs
-from PharmaPy.Errors import PharmaPyValueError
+from PharmaPy.Errors import InventoryTrialError, PharmaPyValueError
 
 
 
@@ -2340,7 +2340,8 @@ class MultiPhaseVessel():
         completed_state : dict
             Native completed state.
         limiter_dt : float, optional
-            Depletion horizon [s]. Zero or negative disables throttling.
+            Depletion horizon [s]. Zero disables throttling; negative or
+            nonfinite values are invalid.
             Default 1.0.
 
         Returns
@@ -2465,16 +2466,21 @@ class MultiPhaseVessel():
             material-rate error allowance is nonfinite.
         RuntimeError
             After transfer/outlet scaling, non-inlet contributions consume
-            an empty or negative trial inventory without sufficient supply,
+            an empty inventory without sufficient supply,
             beyond the arithmetic-roundoff allowance and explicitly declared
             numerical source budgets.
+        InventoryTrialError
+            The same deficit occurs at a negative trial inventory. An active
+            Assimulo callback requests a new trial rather than treating that
+            evaluation as proof of physical infeasibility.
 
         Notes
         -----
         This is a rate-feasibility check, not an acceptance test for solver
         states. Adaptive solvers can evaluate slightly negative trial states.
-        Such a state must not be rejected solely for remaining negative
-        with zero or positive net rate. For positive inventories, fast
+        Stationary or recovering negative trials do not raise this diagnostic;
+        consuming negative trials request solver recovery. At an actual zero
+        inventory a net sink remains a physical error. For positive inventories, fast
         non-scalable kinetics remain unchanged even when a forward Euler
         projection over the transfer-limiting horizon would be negative.
         The adaptive integrator controls its own steps and state accuracy.
@@ -2540,14 +2546,18 @@ class MultiPhaseVessel():
         if limiter_dt > 0.0:
             non_inlet_rates = predicted_rates - buffer.contributions[buffer.INLET]  # [inventory units/s]
             for key, state_slice in self._positivity_groups:
-                empty = np.asarray(completed_state[key]) <= 0.0
+                inventory = np.asarray(completed_state[key])  # [native state units]
                 consuming = non_inlet_rates[state_slice] < -rate_roundoff[state_slice]
-                if np.any(empty & consuming & (
-                        predicted_rates[state_slice] < -rate_roundoff[state_slice])):
+                deficit = consuming & (predicted_rates[state_slice] < -rate_roundoff[state_slice])
+                if np.any((inventory == 0.0) & deficit):
                     raise RuntimeError(
                         "Inventory depletion at an empty inventory cannot be "
                         "corrected by transfer/outlet scaling; constrain the "
                         "mechanism or provide sufficient supply.")
+                if np.any((inventory < 0.0) & deficit):
+                    raise InventoryTrialError(
+                        "Inventory depletion at a negative trial requires a "
+                        "smaller solver step.")
         if scales is None:
             return False
 

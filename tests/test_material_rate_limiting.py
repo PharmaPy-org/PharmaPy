@@ -8,8 +8,9 @@ import pytest
 from PharmaPy.DataClasses import (IntraPhaseProcess, MaterialContributionBuffer,
                                   PhaseConnection, PhaseMapping, PhaseRef, ResolvedPhaseTransfer,
                                   StateCollection, StateKey, StateVariable, TransferResult)
-from PharmaPy.IntegratorBackends import AssimuloBackend, ScipyBackend
+from PharmaPy.IntegratorBackends import AssimuloBackend, AssimuloDAEBackend, ScipyBackend
 from PharmaPy.Kinetics import RxnKinetics
+from PharmaPy.Errors import InventoryTrialError
 from PharmaPy.Mechanisms import CrossPhaseTransferMechanism, Mechanism, ReactionMechanism
 from PharmaPy.MultiPhaseVessel import MultiPhaseVessel
 from PharmaPy.Phases_Refactored import LiquidPhase
@@ -55,6 +56,84 @@ class Conversion(Mechanism):
         rate = .5 * phase.mass_j[0]
         return TransferResult({StateKey("mass_j", process.phaseref):
                                np.array([-rate, rate, 0., 0.])}, {}, 0.)
+
+
+class PowerConversion(Conversion):
+    """Analytical equal-mass A-to-B source for starvation and trial recovery."""
+
+    def __init__(self, order):
+        """Set the synthetic mass-action exponent and track actual trial states.
+
+        Parameters
+        ----------
+        order : int
+            Exponent [-], zero for a constant sink or two for quadratic decay.
+        """
+        super().__init__()
+        self.order = order  # [-], declared synthetic kinetic exponent
+        self.minimum = np.inf  # [kg], minimum actual A trial inventory
+
+    def get_solver_state_rates(self, process, phase, completed_state, **kwargs):
+        """Evaluate the unmodified polynomial on the native trial inventory.
+
+        Parameters
+        ----------
+        process : IntraPhaseProcess
+            Owner of the species mass state [kg].
+        phase : LiquidPhase
+            Native phase supplying thermodynamic properties.
+        completed_state : dict
+            Native state mapping; species inventories are [kg].
+        **kwargs : dict
+            Additional native evaluation arguments, unused.
+
+        Returns
+        -------
+        TransferResult
+            Conservative species sources [kg/s] and zero external mass source.
+        """
+        key = StateKey('mass_j', process.phaseref)
+        amount = completed_state[key][0]  # [kg], including negative solver trials
+        self.minimum = min(self.minimum, amount)  # [kg]
+        coefficient = 1.0  # [kg**(1-order)/s], fixes a one-second initial timescale
+        rate = coefficient * amount**self.order  # [kg/s]
+        return TransferResult({key: np.array([-rate, rate, 0., 0.])}, {}, 0.)
+
+
+def power_vessel(order, amount, first_step, tolerance, backend_class=AssimuloBackend):
+    """Build a native CVode vessel for an independently soluble mass balance.
+
+    Parameters
+    ----------
+    order : int
+        Kinetic exponent [-].
+    amount : float
+        Initial A inventory [kg]; inert carrier inventory is 1 kg.
+    first_step : float
+        Requested first step [s].
+    tolerance : float
+        Relative tolerance [-]; absolute mass tolerance is tolerance * 1e-4 kg.
+
+    backend_class : type
+        Native CVode or IDA integrator class.
+
+    Returns
+    -------
+    tuple
+        Native vessel and analytical mechanism with a recorded trial minimum [kg].
+    """
+    masses = np.array([amount, 0., 0., 1.])  # [kg], A, B, spectator, inert carrier
+    phase = LiquidPhase(Path(__file__).parent / 'fixtures/native_four_species.json',
+                        mass=masses.sum(), mass_frac=masses/masses.sum(), verbose=False)
+    mechanism = PowerConversion(order)
+    phase.mechanisms = mechanism
+    options = {'rtol': tolerance, 'atol': tolerance * 1e-4,
+               'inith': first_step, 'maxh': 10.}  # [-], [kg], [s], [s]
+    options['report_continuously'] = True  # Preserve each requested reporting time.
+    unit = MultiPhaseVessel(isothermal=True, integrator=backend_class(options))
+    unit.Phases = phase
+    unit.intraphase_processes = [IntraPhaseProcess(PhaseRef('liquid', 0), mechanism)]
+    return unit, mechanism
 
 
 class Exchange(CrossPhaseTransferMechanism):
@@ -386,23 +465,79 @@ def test_nonconsuming_trial_state_is_not_rejected_or_clipped(inventory, producti
 
 @pytest.mark.parametrize("inventory", [-2.e-12, 0.])
 def test_empty_trial_inventory_still_rejects_consumption(inventory):
-    """Reject actual depletion even when the solver trial inventory is negative.
+    """Distinguish an exhausted physical pool from a consuming negative trial.
 
     Parameters
     ----------
     inventory : float
-        Empty or slightly negative trial inventory [kg]. The imposed
-        consumption points out of the physically admissible nonnegative domain.
+        Empty or slightly negative trial inventory [kg]. At zero the imposed
+        sink is infeasible; at a negative trial a native solver may retry.
     """
     unit, state, buffer = system([[inventory, 1.]])  # [kg]
     buffer.contributions[buffer.INTRAPHASE] = [-1.e-4, 1.e-4]  # [kg/s]
     original_state = {key: value.copy() for key, value in state.items()}  # [kg]
     original_rates = buffer.contributions.copy()  # [kg/s]
-    with pytest.raises(RuntimeError, match="Inventory depletion"):
+    expected_error = RuntimeError if inventory == 0. else InventoryTrialError
+    with pytest.raises(expected_error, match="Inventory depletion") as failure:
         limit(unit, state, buffer)
+    assert type(failure.value) is expected_error
     for key in state:
         np.testing.assert_array_equal(state[key], original_state[key])
     np.testing.assert_array_equal(buffer.contributions, original_rates)
+
+
+@pytest.mark.assimulo
+@pytest.mark.integration
+@pytest.mark.parametrize('backend_class', [AssimuloBackend, AssimuloDAEBackend])
+@pytest.mark.parametrize('first_step', [0.1, 2., 5.])
+@pytest.mark.parametrize('tolerance', [1e-8, 1e-10])
+def test_native_solver_recovers_consuming_negative_trials(first_step, tolerance, backend_class):
+    """Recover negative trials without changing the positive quadratic solution.
+
+    Parameters
+    ----------
+    first_step : float
+        Requested initial step [s]; values above 1 s force a negative trial.
+    tolerance : float
+        Relative error tolerance [-], refined over two decades.
+    backend_class : type
+        Real CVode or IDA backend, without replacing callbacks.
+    """
+    pytest.importorskip('assimulo')
+    unit, mechanism = power_vessel(2, 1., first_step, tolerance, backend_class)
+    times = np.array([0., 0.25, 1., 10.])  # [s], spans early and late depletion
+    expected = 1. / (1. + times)  # [kg], integrated dm/dt=-m**2/(kg*s), m0=1 kg
+    unit.solve_unit(time_grid=times, verbose=False)
+    masses = unit.result.mass_j_liquid0  # [kg], native species order
+    allowance = 100. * tolerance  # [-], accumulated/local error allowance
+    np.testing.assert_allclose(masses[:, 0], expected, rtol=allowance, atol=tolerance*1e-4)
+    np.testing.assert_allclose(masses[:, 1], 1.-expected, rtol=allowance, atol=tolerance*1e-4)
+    np.testing.assert_allclose(masses.sum(axis=1), 2., rtol=tolerance, atol=tolerance*1e-4)
+    if first_step > 1.:
+        assert mechanism.minimum < 0.  # Demonstrate the disputed trial path was entered.
+
+
+@pytest.mark.assimulo
+@pytest.mark.integration
+def test_cvode_empty_pool_consumption_remains_terminal():
+    """A genuine constant sink at zero cannot be repaired by a smaller step."""
+    pytest.importorskip('assimulo')
+    unit, _ = power_vessel(0, 0., 0.1, 1e-8)
+    with pytest.raises(RuntimeError, match='Inventory depletion at an empty inventory'):
+        unit.solve_unit(time_grid=np.array([0., 1.]), verbose=False)  # [s]
+
+
+@pytest.mark.assimulo
+@pytest.mark.integration
+def test_cvode_constant_sink_before_exhaustion_matches_exact_inventory():
+    """Preserve valid zero-order consumption before its known exhaustion time."""
+    pytest.importorskip('assimulo')
+    unit, _ = power_vessel(0, 1., 0.1, 1e-8)
+    times = np.array([0., 0.25, 0.75])  # [s], strictly before exhaustion at 1 s
+    unit.solve_unit(time_grid=times, verbose=False)
+    actual = unit.result.mass_j_liquid0  # [kg], native species order
+    np.testing.assert_allclose(actual[:, 0], 1.-times, rtol=1e-8, atol=1e-12)
+    np.testing.assert_allclose(actual[:, 1], times, rtol=1e-8, atol=1e-12)
 
 
 def test_transfer_pairing_and_reaction_rates_are_preserved():
