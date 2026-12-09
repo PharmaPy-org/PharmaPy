@@ -9,7 +9,9 @@ quadratic laws. Not-a-knot cubic splines and three-node Newton polynomials
 reproduce such laws exactly, so expectations come from the closed forms. The
 liquid stream uses the real single-species nitrogen database; no solver runs.
 A second fixture puts a negligible terminal flow next to unit-scale samples,
-so any polynomial evaluation at the final node loses it to round-off.
+so any polynomial evaluation at the final node loses it to round-off. A
+third repeats one upstream time with a stale first row, as a solve that
+locates an event reports its time twice.
 
 The deprecated module-level ``Streams.Interpolation`` and
 ``MixedPhases.Interpolation`` aliases must warn and use the corrected window.
@@ -375,3 +377,29 @@ def test_deprecated_interpolation_alias_uses_full_final_window(module, kwargs):
         value = module.Interpolation(UPSTREAM_TIME, UPSTREAM_STATES, LATE_QUERY,
                                      **kwargs)
     np.testing.assert_allclose(value, upstream_law(LATE_QUERY), rtol=RTOL, atol=0)
+
+
+# [kg/s, -, K], a stale row a repeated upstream time must drop: far from the
+# upstream law, so keeping it shows in every value interpolated near it.
+STALE_STATES = np.array([-1., -1., -1.])
+REPEATED_INDEX = 2  # [-], the 3 s node is reported twice
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('query', [2.5, QUERY_TIME])  # [s]
+def test_interpolate_inputs_uses_the_last_sample_of_a_repeated_time(query):
+    """A history that repeats a time interpolates on its last sample there.
+
+    A solve that locates a state event reports the event time twice, and a
+    downstream unit interpolates that history. Local Newton interpolation
+    (a scalar query) divided by the zero time step, and ``CubicSpline``
+    (an array query) refused the equal knots. The first of the two rows is
+    stale here, so only keeping the last reproduces the upstream law.
+    """
+    times = np.insert(UPSTREAM_TIME, REPEATED_INDEX,
+                      UPSTREAM_TIME[REPEATED_INDEX])  # [s]
+    states = np.insert(UPSTREAM_STATES, REPEATED_INDEX, STALE_STATES,
+                       axis=0)  # [kg/s, -, K], the stale row first
+
+    np.testing.assert_allclose(interpolate_inputs(query, times, states),
+                               held_law(query), rtol=RTOL)
