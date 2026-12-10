@@ -494,7 +494,19 @@ class DeliquoringStep:
         Notes
         -----
         The underlying non-dimensional formulation follows the existing
-        Wakeman deliquoring model.
+        Wakeman deliquoring model. With ``z`` the height fraction z/height
+        [-] and ``p_liq`` the liquid pressure over the threshold pressure
+        [-], Darcy's law and liquid continuity read::
+
+            q = -k_rl * d(p_liq)/dz
+            d(sat_star)/d(theta) = -dq/dz
+
+        for ``theta = t * k * p_thresh / (visc * porosity * (1 - sat_inf)
+        * height**2)`` with ``k`` the cake permeability [m**2], the
+        conversion ``solve_unit`` stores as ``theta_conv``. Both spatial
+        derivatives therefore divide by the reduced cell width. Earlier
+        releases left the pressure difference undivided, which scaled the
+        flux by 1/num_nodes (issue #273).
         ``DELIQUORING_SATURATION_FLOOR`` [-] regularizes the reciprocal-power
         capillary expression at zero and negative reduced saturation, using
         the same numerical floor as initialization. It is not a physical
@@ -516,7 +528,8 @@ class DeliquoringStep:
             self.p_gas - self.p_thresh * sat_aug**(-1 / lambd)
         ) / self.p_thresh  # [-], liquid pressure normalized by threshold pressure
 
-        dpliq_dz = np.diff(p_liq)  # [-], reduced pressure difference between faces
+        # The grid is uniform, so the cell width is also the center spacing.
+        dpliq_dz = np.diff(p_liq) / self.delta_z  # [-], gradient in z/height
 
         # Destro et al. (2021) retain Wakeman's 3.4 relative-permeability exponent.
         relative_permeability_exponent = 3.4  # [-]

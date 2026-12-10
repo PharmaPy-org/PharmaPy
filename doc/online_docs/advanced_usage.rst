@@ -1090,6 +1090,8 @@ Displacement washing uses the attached cake's packing porosity for flow, adsorpt
 
 Deliquoring checks inferred removal against initial and retained species inventories. Only arithmetic-scale negative roundoff is clipped. A larger negative removal emits a warning, preserves signed :code:`liquid_removed_species` and removal history, sets :code:`removal_diagnostics_valid=False`, and returns NaN removal composition. The transport-conservation defect tracked in `issue 29 <https://github.com/PharmaPy-org/PharmaPy/issues/29>`_ is not repaired by those diagnostics; invalid removal data must not be used as a physical effluent stream.
 
+Deliquoring drainage now converges as the axial mesh is refined. :code:`DeliquoringStep` evaluates the reduced Darcy flux from the liquid-pressure gradient in z/height; earlier releases used the pressure difference between neighboring cells, which made the flux, and so the drainage rate in physical time, 1/:code:`num_nodes` of its value (`issue 273 <https://github.com/PharmaPy-org/PharmaPy/issues/273>`_). Results change for every mesh with more than one cell: a given :code:`runtime` [s] now drains what the earlier model drained in :code:`num_nodes` times that duration, so saturation, retained liquid and removed liquid from earlier releases are not reproduced. For a 6 mm cake at 5e4 Pa and 0.5 s, the mean saturation was 0.533 with 10 cells and 0.880 with 80; it is now 0.305 and 0.294. The scheme is first-order upwind, so refine :code:`num_nodes` until the saturation profile stops changing.
+
 
 Dynamic distillation initialization
 ===================================
