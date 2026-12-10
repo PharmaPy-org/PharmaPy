@@ -7,7 +7,9 @@ Scope: the outlet flow a ``MultiPhaseVessel`` reports after a solve:
 start-up of a continuous crystallizer the positivity limiter throttles the
 outlet below what the level controller asks for. The replay and the final
 conditions resolved the outlet without the limiter, so they reported the
-request instead of what left.
+request instead of what left. Also the rest of what this unit hands on: every
+field of ``outputs``, the live ``outlet_values`` a coupled solve serves
+after each evaluation, and ``output_states_at``, the replay's single step.
 
 The expected flow is the right-hand side's own: after ``unit_model``
 evaluates a point, the vessel's material-contribution buffer holds the outlet
@@ -27,6 +29,7 @@ import numpy as np
 import pytest
 
 from PharmaPy.Crystallizers_Refactored import ContinuousCrystallizer
+from PharmaPy.DataClasses import StateKey
 from PharmaPy.Kinetics import CrystKinetics
 from PharmaPy.Mechanisms import OneDFVMMechanism
 from PharmaPy.Phases_Refactored import LiquidPhase, SolidPhase
@@ -248,3 +251,88 @@ def test_flowsheet_feeds_the_next_unit_what_left():
 
     np.testing.assert_allclose(np.ravel(arrived['vol_flow']), discharged,
                                rtol=REPORT_RTOL)
+
+
+def test_outputs_hand_on_the_result_fields_in_order():
+    """outputs carries the result's own arrays, named and ordered as before.
+
+    The population is cast to float, the outlet flow is the replayed
+    discharge, raveled; the other fields keep the result's dtype.
+    """
+    unit = _continuous_crystallizer()
+    unit.solve_unit(runtime=RUNTIME, verbose=False)
+    result = unit.result
+
+    expected = {
+        'mole_conc': np.asarray(result.mole_conc_liquid0),
+        'distrib': np.asarray(result.distrib_solid0, dtype=float),
+        'temp': np.asarray(result.global_temp),
+        'vol_flow': np.ravel(np.asarray(result.outlet_vol_flow)),
+    }
+
+    outputs = unit.outputs
+
+    assert list(outputs) == ['mole_conc', 'distrib', 'temp', 'vol_flow']
+    assert list(outputs) == unit.names_states_out
+    for name, values in expected.items():
+        assert outputs[name].dtype == values.dtype
+        np.testing.assert_array_equal(outputs[name], values)
+
+
+def test_outlet_values_are_what_left():
+    """After each evaluation, outlet_values is the outlet that left.
+
+    At every accepted point the live outlet equals the replayed outputs, and
+    its flow is the throttled one the material balance removed.
+    """
+    unit = _continuous_crystallizer()
+    time, states = unit.solve_unit(runtime=RUNTIME, verbose=False)
+    outputs = unit.outputs
+
+    discharged, requested = _discharged_and_requested(unit, time, states)
+    assert np.max(1.0 - discharged / requested) > MIN_THROTTLING
+
+    for index, (point_time, point_states) in enumerate(zip(time, states)):
+        unit.unit_model(point_time, np.asarray(point_states, dtype=float))
+        live = unit.outlet_values()
+
+        assert list(live) == list(outputs)
+        np.testing.assert_allclose(live['vol_flow'], discharged[index],
+                                   rtol=REPORT_RTOL)
+        for name, value in live.items():
+            np.testing.assert_allclose(value, outputs[name][index],
+                                       rtol=REPORT_RTOL)
+
+
+def test_output_states_at_is_one_step_of_the_replay():
+    """Stepping a replay vessel through the points reproduces the result.
+
+    find_output_states_from_replay takes exactly these steps on one pseudo,
+    so every output state agrees to the last bit; and the outlet flow is the
+    one the right-hand side discharged, not the controller's request.
+    """
+    unit = _continuous_crystallizer()
+    time, states = unit.solve_unit(runtime=RUNTIME, verbose=False)
+    collection = unit.solver_state_collection
+
+    pseudo = unit.create_pseudo()
+    stepped = {key: [] for key in unit.output_state_collection.states}
+
+    for point_time, point_states in zip(time, states):
+        outputs = pseudo.output_states_at(
+            point_time, collection.unpack(np.asarray(point_states)))
+
+        assert list(outputs) == list(stepped)
+        for key, value in outputs.items():
+            stepped[key].append(value)
+
+    for key, values in stepped.items():
+        np.testing.assert_array_equal(
+            np.asarray(values),
+            getattr(unit.result, collection.format_key(key)))
+
+    discharged, requested = _discharged_and_requested(unit, time, states)
+    assert np.max(1.0 - discharged / requested) > MIN_THROTTLING
+    np.testing.assert_allclose(
+        np.ravel(stepped[StateKey('outlet_vol_flow')]), discharged,
+        rtol=REPORT_RTOL)

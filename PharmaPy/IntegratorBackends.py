@@ -85,6 +85,27 @@ class IntegratorBackend(ABC):
             "DiffeqpyBackend, which handles them through a mass matrix."
         )
 
+    def invalidate(self):
+        """
+        Forget the compiled problem, so the next solve compiles afresh.
+
+        Notes
+        -----
+        For a unit whose solver-state layout changed after it was first
+        solved: a problem compiled for the old layout would be handed
+        vectors of the wrong length. A coupled solve that integrates several
+        vessels as one system gains solver states when it stops iterating
+        its recycle streams and solves them as algebraic states instead.
+
+        Compiling resets the unit: every backend's ``compile_integrator``
+        calls ``unit.reset()`` and then takes the initial states from the
+        unit. A ``MultiPhaseVessel`` therefore starts its next solve from
+        its saved initial state at time 0 [s], whereas a solve on a backend
+        that is still compiled continues from where the last one ended.
+        """
+
+        self._compiled = False
+
     def set_linear_solver(self, kind):
         """
         Ask for a class of linear solver by neutral name.

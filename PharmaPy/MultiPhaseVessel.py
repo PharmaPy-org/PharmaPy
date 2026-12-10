@@ -334,41 +334,84 @@ class MultiPhaseVessel():
 
         self._inlet_connections = connections
     def _create_default_connections(self,connection_attr, inlet_streams):
+        """
+        Give each stream a default connection and assign them to a port.
 
-        connections = []
+        Parameters
+        ----------
+        connection_attr : str
+            Port the connections replace: ``'inlet_connections'`` or
+            ``'outlet_connections'``.
+        inlet_streams : sequence of MixedStream or BaseStream
+            One stream per connection, in port order.
 
-        for stream in inlet_streams:
+        Notes
+        -----
+        Each connection is built by ``make_stream_connection``.
+        """
 
-            if not isinstance(stream, MixedStream):
-                stream = MixedStream(stream)
+        connections = [
+            self.make_stream_connection(stream) for stream in inlet_streams
+        ]
 
-            mappings = []
+        setattr(self,connection_attr,connections)
 
-            counts = {}
+    @staticmethod
+    def make_stream_connection(stream)->StreamConnection:
+        """
+        Return a connection carrying ``stream``, its phases mapped by family.
 
-            for phase in stream:
+        Each stream phase is mapped onto the vessel phase of the same family
+        and the same position within that family: the stream's first liquid
+        onto the vessel's first liquid, its second liquid onto the second.
 
-                phase_type = (phase.phase_family.lower())
+        Parameters
+        ----------
+        stream : MixedStream or BaseStream
+            Stream the connection carries, used as given rather than copied.
+            A single stream is wrapped in a ``MixedStream``.
 
-                idx = counts.get(phase_type, 0)
-                counts[phase_type] = idx + 1
+        Returns
+        -------
+        StreamConnection
+            The connection, with one ``PhaseMapping`` per stream phase.
 
-                ref = PhaseRef(phase_type, idx)
+        Notes
+        -----
+        Kept apart from ``_create_default_connections`` so that one port can
+        be replaced without rebuilding the others: a coupled solve that
+        integrates several vessels as one system swaps a single inlet of a
+        vessel for one fed by another vessel, while the vessel's remaining
+        inlets stay in place.
+        """
 
-                mappings.append(
-                    PhaseMapping(
-                        source_phaseref=ref,
-                        sink_phaseref=ref
-                    )
-                )
+        if not isinstance(stream, MixedStream):
+            stream = MixedStream(stream)
 
-            connections.append(
-                StreamConnection(
-                    stream=stream,
-                    phase_mappings=mappings
+        mappings = []
+
+        counts = {}
+
+        for phase in stream:
+
+            phase_type = (phase.phase_family.lower())
+
+            idx = counts.get(phase_type, 0)
+            counts[phase_type] = idx + 1
+
+            ref = PhaseRef(phase_type, idx)
+
+            mappings.append(
+                PhaseMapping(
+                    source_phaseref=ref,
+                    sink_phaseref=ref
                 )
             )
-        setattr(self,connection_attr,connections)
+
+        return StreamConnection(
+            stream=stream,
+            phase_mappings=mappings
+        )
 
     @property
     def outlet_connections(self)->list[StreamConnection]:
@@ -559,56 +602,227 @@ class MultiPhaseVessel():
 
         return names
 
+    def _outlet_fields(self):
+        """
+        Return what a downstream unit is handed, as {name: StateKey}.
+
+        Returns
+        -------
+        dict
+            ``{name: StateKey}``, in the order of ``names_states_out``. A
+            name is the inter-unit vocabulary that ``NameAnalyzer`` and
+            ``resolve_inlets`` speak; its key is where this vessel holds the
+            value. ``'mole_conc'`` [kmol/m**3] is read from the first
+            liquid; each population state, a number density
+            [#/(um m**3 slurry)] or moments [um**k/m**3 slurry], from the
+            first solid; ``'temp'`` [K] from ``global_temp``; and
+            ``'vol_flow'`` [m**3/s] from ``outlet_vol_flow`` on a continuous
+            vessel or ``'vol'`` [m**3] from ``vessel_vol`` on any other.
+
+        Notes
+        -----
+        ``outputs`` reads these fields from a finished result and
+        ``outlet_values`` from the point last evaluated, so a recorded
+        trajectory and a live coupling cannot disagree about what an outlet
+        carries.
+
+        A population is handed over as the solver holds it, per m**3 of
+        slurry, which is the basis the pre-refactor units moved between
+        units: ``MSMPR.material_balances`` feeds the received
+        ``u_inputs['Inlet']['distrib']`` straight into
+        ``tau_inv * (input_distrib - distrib)``. Dividing an absolute count
+        by the vessel volume on the way out, as was once done, would now be
+        wrong twice over.
+        """
+        fields = {'mole_conc': StateKey('mole_conc', PhaseRef('liquid', 0))}
+
+        for population_name in self._population_state_names():
+            fields[population_name] = StateKey(
+                population_name, PhaseRef('solid', 0))
+
+        fields['temp'] = StateKey('global_temp')
+
+        if self.is_continuous:
+            fields['vol_flow'] = StateKey('outlet_vol_flow')
+        else:
+            fields['vol'] = StateKey('vessel_vol')
+
+        return fields
+
     @property
     def outputs(self):
-        """Outlet trajectory as {state name: array}, which Connections
-        attaches to the transferred matter as y_upstream.
+        """
+        Return the outlet trajectory that Connections hands downstream.
 
-        Returns None before a solve, which is what the old units do and
-        what SimExec tests for."""
+        ``Connections`` attaches it to the transferred matter as
+        ``y_upstream``.
+
+        Returns
+        -------
+        dict or None
+            ``{name: numpy.ndarray}`` over ``result.time``, with the names,
+            order and units of ``_outlet_fields``: ``'mole_conc'`` of shape
+            ``(num_times, num_species)``, each population state of shape
+            ``(num_times, num_states)``, then ``'temp'`` and ``'vol_flow'``
+            or ``'vol'``, of shape ``(num_times,)``. None before a solve,
+            which is what the pre-refactor units return and what
+            ``SimulationExec`` tests for.
+
+        Notes
+        -----
+        A field the result does not hold is left out, except the flow or
+        volume: without ``outlet_vol_flow`` the configured outlet's
+        ``vol_flow`` [m**3/s] (0.0 when it has none) is repeated over the
+        time grid, and without ``vessel_vol`` the phases' current volume
+        [m**3]. A population is cast to float; every other field keeps the
+        dtype the result holds it in.
+        """
         if self.result is None:
             return None
 
         out = {}
 
-        conc = getattr(self.result, 'mole_conc_liquid0', None)
-        if conc is not None:
-            out['mole_conc'] = np.asarray(conc)
-
-        for population_name in self._population_state_names():
-            distrib = getattr(self.result,
-                              population_name + '_solid0', None)
-            if distrib is None:
-                continue
-            # The solver state is already a number DENSITY per m3 of
-            # slurry, which is the basis old PharmaPy moved between units:
-            # MSMPR.material_balances feeds the received
-            # u_inputs['Inlet']['distrib'] straight into
-            # tau_inv * (input_distrib - distrib). It used to be an absolute
-            # count and was divided by the vessel volume here; that division
-            # is now wrong twice over.
-            distrib = np.asarray(distrib, dtype=float)
-
-            out[population_name] = distrib
-
-        temp = getattr(self.result, 'global_temp', None)
-        if temp is not None:
-            out['temp'] = np.asarray(temp)
-
         num_t = len(np.asarray(self.result.time))
 
-        if self.is_continuous:
-            flow = getattr(self.result, 'outlet_vol_flow', None)
-            out['vol_flow'] = (np.full(num_t, getattr(self.Outlet, 'vol_flow', 0.0))
-                               if flow is None else np.ravel(np.asarray(flow)))
-        else:
-            vol = getattr(self.result, 'vessel_vol', None)
-            out['vol'] = (np.full(num_t, self.Phases.vol) if vol is None
-                          else np.ravel(np.asarray(vol)))
+        populations = self._population_state_names()
+
+        for name, key in self._outlet_fields().items():
+
+            value = getattr(self.result, StateCollection.format_key(key), None)
+
+            if name == 'vol_flow':
+                out[name] = (
+                    np.full(num_t, getattr(self.Outlet, 'vol_flow', 0.0))
+                    if value is None else np.ravel(np.asarray(value)))
+
+            elif name == 'vol':
+                out[name] = (np.full(num_t, self.Phases.vol) if value is None
+                             else np.ravel(np.asarray(value)))
+
+            elif value is not None:
+                out[name] = np.asarray(
+                    value, dtype=float if name in populations else None)
 
         return out
 
-    
+    def outlet_values(self):
+        """
+        Return the outlet at the point the vessel last evaluated.
+
+        The live counterpart of ``outputs``, in its vocabulary.
+
+        Returns
+        -------
+        dict
+            ``{name: value}`` with the names, order and units of
+            ``_outlet_fields``. A scalar field (``'temp'`` [K],
+            ``'vol_flow'`` [m**3/s] or ``'vol'`` [m**3]) is a float; an
+            array field (``'mole_conc'`` [kmol/m**3], a population state)
+            is a copy, shape ``(num_species,)`` or ``(num_states,)``. A
+            field this vessel does not hold is left out.
+
+        Raises
+        ------
+        RuntimeError
+            If the vessel has not evaluated its material balances since it
+            was built, last reset, or last finished a solve.
+
+        Notes
+        -----
+        A coupled solve that integrates several vessels as one system serves
+        this to the vessels this one feeds. Every value is the one the
+        right-hand side used at that point, including an outlet flow the
+        positivity limiter throttled, so a unit fed from this one receives
+        what actually left.
+
+        The point is ``_last_evaluation``, which ``material_balances``
+        records. Read it straight after an evaluation the caller made, as a
+        coupled solve does, not after a solve. Its completed state holds
+        views of the solver vector the right-hand side was handed, which an
+        integrator may reuse once the evaluation returns (SciPy's LSODA
+        hands over its own work memory), and an output state is computed
+        from the vessel's phases and the point's streams, which live in
+        reusable workspaces. The values are those of the point only until
+        the vessel is next moved or resolves its streams: in another
+        evaluation, an event function, a replay step or the final
+        conditions. A finished solve therefore clears the record
+        (``retrieve_results``), and this method raises until the vessel is
+        evaluated again.
+        """
+        point = self._last_evaluation
+
+        if point is None:
+            raise RuntimeError(
+                f"{type(self).__name__}.outlet_values needs the vessel to "
+                "have been evaluated: call unit_model at the point of "
+                "interest first."
+            )
+
+        out = {}
+
+        for name, key in self._outlet_fields().items():
+
+            value = self._state_value_at(key, point)
+
+            if value is None:
+                continue
+
+            value = np.asarray(value, dtype=float)
+
+            out[name] = float(value) if value.ndim == 0 else value.copy()
+
+        return out
+
+    def _state_value_at(self, key, point):
+        """
+        Return a solver or output state at an evaluated point.
+
+        Parameters
+        ----------
+        key : StateKey
+            State to read.
+        point : dict
+            An evaluated point, as ``material_balances`` records it in
+            ``_last_evaluation``: ``'time'`` [s], ``'completed_state'``,
+            ``'resolved_inlets'``, ``'resolved_outlets'`` and
+            ``'operating_conditions'``.
+
+        Returns
+        -------
+        object or None
+            The value, in the units its ``StateVariable`` declares, or None
+            if the vessel holds no such state.
+
+        Notes
+        -----
+        An output state is computed the way the replay computes it, from
+        the vessel's phases and the point's streams. Reading it from the
+        completed state instead would be wrong: ``complete_state`` fills an
+        output state from the phase before the phases are updated, so it
+        holds the previous evaluation's value.
+        """
+
+        completed_state = point['completed_state']
+
+        if key in self.solver_state_collection.states:
+            return completed_state[key]
+
+        variable = self.output_state_collection.states.get(key)
+
+        if variable is not None:
+            return variable.compute_value(
+                state_var=variable,
+                time=point['time'],
+                completed_state=completed_state,
+                context=self,
+                resolved_inlets=point['resolved_inlets'],
+                resolved_outlets=point['resolved_outlets'],
+                operating_conditions=point['operating_conditions'],
+            )
+
+        return completed_state.get(key)
+
+
 
     def define_material_states(self):
 
@@ -858,6 +1072,20 @@ class MultiPhaseVessel():
         )
        
     def _initialize_states(self,reset=False):
+        """
+        Start the state bookkeeping of a new vessel.
+
+        Parameters
+        ----------
+        reset : bool, optional
+            Stored as ``reset_states``. Default False.
+
+        Notes
+        -----
+        Creates the empty state collections and clears the runtime records:
+        the result, the saved initial solver state, the final outlets, the
+        last evaluated point and the event memo.
+        """
 
         self.reset_states = reset
 
@@ -879,6 +1107,11 @@ class MultiPhaseVessel():
         # positivity limiter throttled them. None until the first evaluation.
         self._last_resolved_outlets = None
 
+        # The point material_balances last evaluated (time [s], completed
+        # state, resolved streams, operating conditions), which
+        # outlet_values reads. None until the first evaluation.
+        self._last_evaluation = None
+
         # Memo for evaluate_events, keyed on the exact (time, states).
         self._event_cache_key = None
         self._event_cache_values = None
@@ -888,11 +1121,24 @@ class MultiPhaseVessel():
         
         
     def reset(self):
+        """
+        Return the vessel to its initial condition, ready for a fresh solve.
+
+        Notes
+        -----
+        Resets the controller, sets the elapsed time to 0 [s], drops the
+        result and the last evaluated point, so ``outlet_values`` refuses
+        until the vessel is evaluated again, puts the phases back to the
+        saved initial solver state, if one was saved, and resets the
+        mechanisms of the intraphase processes and phase connections.
+        Every backend's ``compile_integrator`` calls this before a solve.
+        """
 
         self.controller.reset()
 
         self.elapsed_time = 0
         self.result = None
+        self._last_evaluation = None
 
         if self._initial_solver_state is not None:
             self.update_phases_from_state(self._initial_solver_state)
@@ -1581,6 +1827,23 @@ class MultiPhaseVessel():
 
         return out
 
+    def invalidate_inlet_cache(self):
+        """
+        Forget the inlet values cached for the current time.
+
+        Notes
+        -----
+        ``_evaluate_inlet_trajectories`` caches the inlet values on the time
+        alone, which is right for a recorded upstream trajectory or a time
+        profile: neither depends on anything but the time. An inlet that is
+        coupled live to another vessel also depends on that vessel's state,
+        which changes at a fixed time whenever the integrator perturbs it,
+        for instance to form a Jacobian. A coupled solve that integrates
+        several vessels as one system therefore calls this before every
+        evaluation of the vessel, so that its inlets are evaluated afresh.
+        """
+        self._inlet_traj_cache = None
+
     def _inlet_values_at(self, source, time):
         """Inlet field values at one time, or None when the feed is static."""
         dynamic = getattr(source, "DynamicInlet", None)
@@ -2156,6 +2419,39 @@ class MultiPhaseVessel():
         completed_state:dict[StateKey],
         limiter_dt=1.0
     ):
+        """
+        Return the material rates at one point, and record the point.
+
+        Parameters
+        ----------
+        time : float
+            Time [s].
+        completed_state : dict
+            Solver and derived states keyed by ``StateKey``, with the vessel
+            phases already updated to them.
+        limiter_dt : float, optional
+            Horizon over which the positivity limiter anticipates
+            depletion [s]. Default 1.0.
+
+        Returns
+        -------
+        rates : numpy.ndarray
+            Rates of the phase-owned differential states, shape
+            ``(material_dim,)`` in the layout of
+            ``solver_state_collection.material_slices``, each in its own
+            state's units per second, such as species masses [kg/s] on the
+            default ``'mass_j'`` basis.
+        buffer : MaterialContributionBuffer
+            The contributions summed into ``rates``, after the positivity
+            limiter.
+
+        Notes
+        -----
+        The point is recorded as ``_last_evaluation``: the time, the
+        completed state, the resolved inlets, the outlets as the limiter
+        left them, and the operating conditions. ``outlet_values`` reports
+        the outlet from it.
+        """
 
         resolved_inlets,operating_conditions = self.get_operating_conditions(time,completed_state)
         # --------------------------------------------
@@ -2163,6 +2459,16 @@ class MultiPhaseVessel():
         # --------------------------------------------
         buffer = self.limit_material_rates(time,completed_state,resolved_inlets,operating_conditions,limiter_dt=limiter_dt)
 
+        # Everything outlet_values needs to report this point. The resolved
+        # outlets are the ones the limiter has already throttled, so a unit
+        # fed from this one receives what actually left.
+        self._last_evaluation = {
+            'time': time,
+            'completed_state': completed_state,
+            'resolved_inlets': resolved_inlets,
+            'resolved_outlets': self._last_resolved_outlets,
+            'operating_conditions': operating_conditions,
+        }
 
         rates = self.sum_material_contributions(buffer.contributions)
 
@@ -3450,6 +3756,36 @@ class MultiPhaseVessel():
 
         
     def retrieve_results(self, time, solver_states):
+        """
+        Store a finished solve as the vessel's result, then review it.
+
+        Parameters
+        ----------
+        time : array-like
+            Accepted output times [s], shape ``(num_times,)``.
+        solver_states : numpy.ndarray
+            Solver states at those times as the integrator returns them,
+            shape ``(num_times, num_solver_states)``.
+
+        Returns
+        -------
+        DynamicResult
+            The result, also stored as ``self.result``.
+
+        Notes
+        -----
+        The output states are replayed (``find_output_states_from_replay``),
+        the phases and the final outlets set to the last point
+        (``update_final_state``, ``update_final_conditions``), and the
+        result built (``build_dynamic_result``). ``review_results`` is then
+        handed the stored result.
+
+        The record of the last right-hand-side evaluation is cleared, so
+        ``outlet_values`` refuses to answer until the vessel is evaluated
+        again: the record holds views of the vector the integrator handed
+        that evaluation, memory the integrator may since have reused, and
+        the final conditions have moved the phases past that point.
+        """
 
         solver_history = self.build_solver_history(time,solver_states)
         output_history = self.find_output_states_from_replay(time,solver_history)
@@ -3459,8 +3795,35 @@ class MultiPhaseVessel():
         self.result = self.build_dynamic_result(time,
                     solver_history,
                     output_history)
+        self.review_results(self.result)
+
+        # Stale, and possibly aliased to reused solver memory: see Notes.
+        self._last_evaluation = None
+
         return self.result
-    
+
+    def review_results(self, result):
+        """
+        Review a finished result; a plain vessel has nothing to check.
+
+        Parameters
+        ----------
+        result : DynamicResult
+            A result as ``build_dynamic_result`` makes it, holding each
+            solver and output state under its formatted name and the times
+            [s] under ``time``.
+
+        Notes
+        -----
+        ``retrieve_results`` calls this last, once ``result`` is stored as
+        ``self.result``. A subclass that checks a solution after the fact
+        overrides it, as the crystallizers do to let their intraphase
+        processes review the trajectory, and may warn from it. A coupled
+        solve that integrates several vessels as one system builds each
+        vessel's result itself, without ``retrieve_results``, and calls this
+        on it, so that no review is skipped.
+        """
+
 
     def build_dynamic_result(
         self,
@@ -3509,7 +3872,7 @@ class MultiPhaseVessel():
     def num_species(self):
         #backward compatibility
         return self.Phases.num_species
-    def create_pseudo(self):
+    def create_pseudo(self, memo=None):
         """
         Create an independent vessel for replaying an accepted solver
         trajectory.
@@ -3518,18 +3881,47 @@ class MultiPhaseVessel():
         connections, and controller, but does not contain the integrator or
         other runtime solver objects.
 
+        Parameters
+        ----------
+        memo : dict, optional
+            ``copy.deepcopy`` memo to share with the pseudos of other
+            vessels. None, the default, starts a fresh one. An object
+            already registered under ``id(self)`` becomes the pseudo and is
+            filled in, rather than replaced.
+
         Returns
         -------
         MultiPhaseVessel
             A reset copy of this vessel, of the same type, with no
-            integrator and no outlets from a previous evaluation.
+            integrator, no outlets from a previous evaluation and no last
+            evaluated point.
+
+        Notes
+        -----
+        A coupled solve that integrates several vessels as one system
+        replays them together. It registers an empty pseudo for every vessel
+        in one memo, ``object.__new__(type(vessel))`` under ``id(vessel)``,
+        before copying any of them. A reference from one vessel to another,
+        such as a feed served from another vessel's outlet or a controller
+        that watches another vessel, is then copied pointing at that
+        vessel's pseudo, which the joint replay keeps at the right state,
+        instead of at a frozen copy of the real vessel taken at the end of
+        the run. An object the vessels share, such as a stream, is copied
+        once for all of them.
         """
 
-        pseudo = object.__new__(type(self))
+        if memo is None:
+            memo = {}
 
-        # Make self-references inside copied objects resolve to the pseudo
-        # rather than accidentally retaining a reference to the real vessel.
-        memo = {id(self): pseudo}
+        pseudo = memo.get(id(self))
+
+        if pseudo is None:
+            pseudo = object.__new__(type(self))
+
+            # Make self-references inside copied objects resolve to the
+            # pseudo rather than accidentally retaining a reference to the
+            # real vessel.
+            memo[id(self)] = pseudo
 
         # Objects that are either non-copyable or represent runtime state
         # that should not be carried into replay.
@@ -3540,6 +3932,7 @@ class MultiPhaseVessel():
             "elapsed_time",
             "outlet_conditions",
             "_last_resolved_outlets",
+            "_last_evaluation",
         }
 
         for name, value in self.__dict__.items():
@@ -3592,9 +3985,11 @@ class MultiPhaseVessel():
 
         Notes
         -----
-        Each point evaluates its outlets with ``discharged_outlets``, so the
-        outlet outputs, ``outlet_vol_flow`` among them, are what the
-        right-hand side discharged after the positivity limiter.
+        Every point, in order, is one call of ``output_states_at`` on a
+        single pseudo from ``create_pseudo``. Its outlets are evaluated with
+        ``discharged_outlets``, so the outlet outputs, ``outlet_vol_flow``
+        among them, are what the right-hand side discharged after the
+        positivity limiter.
         """
 
         pseudo = self.create_pseudo()
@@ -3610,55 +4005,16 @@ class MultiPhaseVessel():
             # -----------------------------
             # Recover solver state
             # -----------------------------
-            completed_state = {
+            solver_state = {
                 key: value[i]
                 for key, value in solver_history.items()
                 if key != "time"
             }
 
-            # -----------------------------
-            # Reconstruct controller states
-            # -----------------------------
-            completed_state = pseudo.complete_state(
-                completed_state,
-                t,
-            )
+            outputs = pseudo.output_states_at(t, solver_state)
 
-            # -----------------------------
-            # Update vessel phases
-            # -----------------------------
-            pseudo.update_phases_from_state(completed_state)
-
-            # -----------------------------
-            # Reconstruct operating conditions
-            # -----------------------------
-            resolved_inlets, operating_conditions = (pseudo.get_operating_conditions(t,completed_state))
-
-            resolved_outlets = pseudo.discharged_outlets(
-                t,
-                completed_state,
-                resolved_inlets,
-                operating_conditions,
-            )
-
-            # -----------------------------
-            # Evaluate output variables
-            # -----------------------------
-            for key, state in (
-                pseudo.output_state_collection.states.items()
-            ):
-
-                output_history[key].append(
-                    state.compute_value(
-                        state_var=state,
-                        time=t,
-                        completed_state=completed_state,
-                        context=pseudo,
-                        resolved_inlets=resolved_inlets,
-                        resolved_outlets=resolved_outlets,
-                        operating_conditions=operating_conditions,
-                    )
-                )
+            for key, value in outputs.items():
+                output_history[key].append(value)
 
         # Convert lists to arrays
         for key in output_history:
@@ -3668,6 +4024,81 @@ class MultiPhaseVessel():
             )
 
         return output_history
+
+    def output_states_at(self, time, solver_state):
+        """
+        Return every output state at one accepted point.
+
+        Parameters
+        ----------
+        time : float
+            Time of the point [s].
+        solver_state : dict
+            Solver states at ``time``, keyed by ``StateKey``, each in its
+            own state's units.
+
+        Returns
+        -------
+        dict
+            ``{StateKey: value}`` for every state of
+            ``output_state_collection``, in its order, each in the units its
+            ``StateVariable`` declares.
+
+        Notes
+        -----
+        One step of ``find_output_states_from_replay``, kept separate so
+        that a coupled solve that integrates several vessels as one system
+        replays each of them with exactly these steps rather than a copy of
+        them. The outlets are evaluated with ``discharged_outlets``, so the
+        outlet outputs are what the right-hand side discharged after the
+        positivity limiter.
+
+        It moves this vessel to the point: its phases, its controller's
+        observations and its stream workspaces. Call it on a pseudo from
+        ``create_pseudo``, not on a vessel whose state still matters.
+        """
+
+        # -----------------------------
+        # Reconstruct controller states
+        # -----------------------------
+        completed_state = self.complete_state(
+            solver_state,
+            time,
+        )
+
+        # -----------------------------
+        # Update vessel phases
+        # -----------------------------
+        self.update_phases_from_state(completed_state)
+
+        # -----------------------------
+        # Reconstruct operating conditions
+        # -----------------------------
+        resolved_inlets, operating_conditions = (
+            self.get_operating_conditions(time, completed_state))
+
+        resolved_outlets = self.discharged_outlets(
+            time,
+            completed_state,
+            resolved_inlets,
+            operating_conditions,
+        )
+
+        # -----------------------------
+        # Evaluate output variables
+        # -----------------------------
+        return {
+            key: state.compute_value(
+                state_var=state,
+                time=time,
+                completed_state=completed_state,
+                context=self,
+                resolved_inlets=resolved_inlets,
+                resolved_outlets=resolved_outlets,
+                operating_conditions=operating_conditions,
+            )
+            for key, state in self.output_state_collection.states.items()
+        }
 
     def discharged_outlets(self, time, completed_state, resolved_inlets,
                            operating_conditions):
