@@ -248,6 +248,35 @@ def _validate_irreducible_saturation(s_inf, deltaP, size_grid_m, operation):
         )
 
 
+def _validate_deliquoring_runtime(runtime) -> float:
+    """Return a deliquoring duration as a float, or reject it.
+
+    Parameters
+    ----------
+    runtime : float
+        Requested physical duration [s].
+
+    Returns
+    -------
+    float
+        The duration [s], finite and nonnegative.
+
+    Raises
+    ------
+    ValueError
+        If ``runtime`` is not one real number (for example None, a string,
+        a boolean or an array), or is NaN, infinite or negative.
+    """
+    message = ("DeliquoringStep runtime must be one finite, nonnegative "
+               f"duration [s]; got {runtime!r}. Zero returns the initialized "
+               "cake without integration.")
+    duration = _real_float_array(runtime, message)  # [s]
+    if duration.ndim != 0 or not np.isfinite(duration) or duration < 0:
+        raise ValueError(message)
+
+    return float(duration)
+
+
 class Carousel:
 
     def __init__(self, Phases=None, num_chambers=None, cycle_time=None):
@@ -663,7 +692,8 @@ class DeliquoringStep:
         deltaP : float
             Applied pressure drop across the cake and filter medium [Pa].
         runtime : float
-            Physical duration to simulate [s].
+            Physical duration to simulate [s], finite and nonnegative. Zero
+            returns the initialized cake without integration.
         p_atm : float, optional
             Ambient pressure at the outlet face [Pa].
         verbose : bool, optional
@@ -676,8 +706,24 @@ class DeliquoringStep:
         states : ndarray
             Flattened reduced saturation and concentration state history [-].
 
+        Raises
+        ------
+        ValueError
+            If ``runtime`` is not one finite, nonnegative real number, before
+            any state changes; or if the properties give a nonfinite or
+            nonpositive ``theta_conv`` [1/s], which would reverse or void the
+            time conversion.
+
         Notes
         -----
+        ``runtime`` is integrated as given: ``theta = runtime * theta_conv``
+        [-]. A zero duration publishes one row at 0 s holding the initialized
+        state, with no liquid removed. Earlier releases replaced any
+        non-dimensional duration below machine epsilon, including zero and
+        negative runtimes, with one unit of non-dimensional time (issue #292).
+        CVode itself returns only the initial row for a non-dimensional span
+        below about 1e-14, so such a run also reports 0 s.
+
         ``Solid_1.x_distrib`` is stored on the PharmaPy solid grid in
         micrometers [um]. The capillary and threshold-pressure correlations use
         particle diameters in meters [m], while CSD-weighted averages integrate
@@ -690,6 +736,7 @@ class DeliquoringStep:
         capped at one. Uniform fields are tiled. Remapping is not conservative;
         retrieval records its initial inventory adjustment separately.
         """
+        runtime = _validate_deliquoring_runtime(runtime)  # [s]
 
         # Solid properties
         size_grid_um = self.Solid_1.x_distrib  # [um]
@@ -741,25 +788,31 @@ class DeliquoringStep:
 
         y_zero = self.initialize_states()  # [-], reduced solver state
 
-        model = Explicit_Problem(self.unit_model, y0=y_zero, t0=0)
-
-        # Solve model
-        model.name = 'Deliquoring PDE'
-        sim = CVode(model)
-        sim.linear_solver = 'SPGMR'
-
         self.theta_conv = k_perm*p_thresh / \
-            self.visc_liq/self.cake_height**2/epsilon/(1 - s_inf)
+            self.visc_liq/self.cake_height**2/epsilon/(1 - s_inf)  # [1/s]
+        if not np.isfinite(self.theta_conv) or self.theta_conv <= 0:
+            raise ValueError(
+                "DeliquoringStep needs a finite, positive drainage rate "
+                f"scale; got theta_conv={self.theta_conv} 1/s from "
+                f"alpha={alpha} m/kg, liquid viscosity={self.visc_liq} Pa s, "
+                f"threshold pressure={p_thresh} Pa, porosity={epsilon} and "
+                f"cake height={self.cake_height} m.")
 
-        t_final = runtime * self.theta_conv
-        
-        if not verbose:
-          sim.verbosity = 50
-        
-        if t_final < eps:
-            t_final = 1
-            
-        theta, states = sim.simulate(t_final)
+        t_final = runtime * self.theta_conv  # [-]
+
+        if t_final == 0:
+            # No elapsed time: publish the initialized state unadvanced.
+            theta = np.zeros(1)  # [-]
+            states = y_zero[np.newaxis].copy()  # [-]
+        else:
+            model = Explicit_Problem(self.unit_model, y0=y_zero, t0=0)
+            model.name = 'Deliquoring PDE'
+            sim = CVode(model)
+            sim.linear_solver = 'SPGMR'
+            if not verbose:
+                sim.verbosity = 50
+
+            theta, states = sim.simulate(t_final)
 
         self.rho_s = rho_s
         self.retrieve_results(theta, states)
