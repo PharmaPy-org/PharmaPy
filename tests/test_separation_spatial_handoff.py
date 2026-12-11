@@ -961,11 +961,16 @@ def test_washing_to_deliquoring_reports_conservative_removal(data_path):
     guards reproducibility of that solver path, not accuracy. Re-solving the
     same discretized model with CVode at rtol = 1e-10, atol = 1e-12 and with
     SciPy's Radau integrator at rtol = 1e-11, atol = 1e-13 gives
-    2.59986863e-3 kg from both (agreeing to 4e-12 relative), 2.7e-6 relative
+    6.32674248e-3 kg from both (agreeing to 5e-10 relative), 2.7e-6 relative
     above the pin: the default solve's global integration error. If a solver
     update moves the pin by that order, check the new value against such a
     tight-tolerance solve before re-pinning. The positivity, composition, and
     species-sum assertions carry the physical checks.
+
+    The pin was 2.59986168e-3 kg until issue #273 divided the liquid-pressure
+    difference by the cell width. That raises the flux by the cell count, so
+    on these four cells the corrected solve returns the earlier value at one
+    quarter of this duration (2.59986168e-3 kg at 0.0075 s).
     """
     pytest.importorskip('assimulo')
     from PharmaPy.Phases import LiquidPhase, SolidPhase
@@ -981,7 +986,7 @@ def test_washing_to_deliquoring_reports_conservative_removal(data_path):
     unit = DeliquoringStep(num_nodes=4, diam_unit=.1)  # [m]
     unit.Phases = washer.Outlet
     unit.solve_unit(deltaP=5e4, runtime=.03, verbose=False)  # [Pa], [s]
-    expected_removed_mass = 2.59986168e-3  # [kg], default-tolerance CVode pin; see Notes
+    expected_removed_mass = 6.32672563e-3  # [kg], default-tolerance CVode pin; see Notes
     assert unit.removal_diagnostics_valid
     assert np.all(unit.liquid_removed_species > 0)
     np.testing.assert_allclose(
