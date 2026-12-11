@@ -283,11 +283,34 @@ class DefaultContinuousVesselVolume(Controller):
         Summed across all connections rather than reading the first one: a
         vessel may have several feeds, and a batch vessel has none at all, in
         which case indexing the first would raise.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel
+            Vessel whose feed is summed.
+        resolved_inlets : StreamConditions, optional
+            The inlets resolved for the current point, as
+            ``MultiPhaseVessel.resolve_inlets`` returns them, carrying the
+            feed that actually arrives. When None, the inlet connections'
+            own streams are summed instead.
+
+        Returns
+        -------
+        float
+            Total volumetric inlet flow [m**3/s]; 0 for a vessel without an
+            inlet.
+
+        Notes
+        -----
+        The connections' own streams are the configured templates: they do
+        not follow an upstream unit's outlet trajectory, a ``DynamicInlet``
+        or a controller override. ``actuate`` and the outlet-floor event of
+        ``get_events`` therefore both pass resolved inlets.
         """
 
         if resolved_inlets is None:
-            # Evaluated outside the resolve cycle (an event), so fall back to
-            # the connections' own streams.
+            # No resolved inlets supplied: sum the template streams, which
+            # carry none of the time-varying feed (see Notes).
             return sum(
                 phase.vol_flow
                 for connection in unit.inlet_connections
@@ -319,6 +342,8 @@ class DefaultContinuousVesselVolume(Controller):
 
     def get_events(self, unit):
         """
+        Switching surface of the outlet's no-backflow floor.
+
         The outlet switches between flow and no flow when the requested flow
         crosses zero, which is where soft_floor stops being the identity.
         Locating that crossing by root-finding is cheaper than discovering it
@@ -328,13 +353,58 @@ class DefaultContinuousVesselVolume(Controller):
         the requested flow is identically zero, and a root function that is
         always zero is degenerate - Sundials warns about it and gains
         nothing.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel
+            Vessel this controller drives.
+
+        Returns
+        -------
+        list of StateEvent
+            One non-terminal event, ``outlet_flow_sign``, in both directions,
+            whose function returns the requested outlet flow [m**3/s]; an
+            empty list when ``unit`` has no outlet connection.
+
+        Notes
+        -----
+        The event function resolves the inlets at its own time and state
+        (``MultiPhaseVessel.resolve_current_inlets``), so the surface is
+        placed with the feed that ``actuate`` sees in the right-hand side.
+        The connections' template streams would place it with a flow the
+        vessel never receives whenever the feed follows an upstream unit's
+        outlet trajectory, a ``DynamicInlet`` or a controller override.
         """
 
         if not unit.outlet_connections:
             return []
 
         def outlet_flow_sign(time, completed_state, unit):
-            return float(self.requested_outlet_flow(unit))
+            """
+            Requested outlet flow at one point, before the floor.
+
+            Parameters
+            ----------
+            time : float
+                Time of the point [s].
+            completed_state : dict[StateKey, Any]
+                Vessel state at ``time``, each state in its own units. The
+                vessel phases already reflect it, as ``evaluate_events``
+                updates them before calling any event function.
+            unit : MultiPhaseVessel
+                The vessel, as the event contract passes it.
+
+            Returns
+            -------
+            float
+                ``inlet + K * (V - V_target)`` [m**3/s], with the inlet flow
+                resolved at ``time``. Zero where the outlet opens or closes.
+            """
+
+            resolved_inlets = unit.resolve_current_inlets(
+                time, completed_state)
+
+            return float(self.requested_outlet_flow(unit, resolved_inlets))
 
         return [
             StateEvent(
