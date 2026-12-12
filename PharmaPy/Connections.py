@@ -635,6 +635,34 @@ class Connection:
         self.ConvertUnits()
         self.PassPhases()
 
+    @staticmethod
+    def _inlet_mode(unit: object) -> Union[str, None]:
+        """Return the operating mode of the side of a unit that receives.
+
+        Parameters
+        ----------
+        unit : object
+            Destination unit operation.
+
+        Returns
+        -------
+        str or None
+            ``unit.inlet_oper_mode`` when the unit sets it, otherwise
+            ``unit.oper_mode``; None if it declares neither.
+
+        Notes
+        -----
+        A single unit receives and discharges in one mode, its
+        ``oper_mode``. A ``ConcurrentVessel`` receives through its entry
+        member and discharges through its exit member, which need not
+        share a mode: its ``oper_mode`` is the discharging side's, which is
+        what a source's mode means, and it declares the receiving side's as
+        ``inlet_oper_mode``. No other unit declares ``inlet_oper_mode``, so
+        their routing is unchanged.
+        """
+        return (getattr(unit, 'inlet_oper_mode', None)
+                or getattr(unit, 'oper_mode', None))
+
     def _conversion_flags(self) -> Tuple[bool, bool]:
         """Return which name conversion :meth:`ConvertUnits` applies.
 
@@ -642,14 +670,15 @@ class Connection:
         -------
         flow_flag : bool
             True if the source's ``oper_mode`` is ``'Continuous'`` and the
-            destination's is not ``'Batch'``: stream states are converted
-            to the destination's ``names_states_in``.
+            destination's receiving side (:meth:`_inlet_mode`) is not
+            ``'Batch'``: stream states are converted to the destination's
+            ``names_states_in``.
         btf_flag : bool
             True if the source is a ``BatchToFlowConnector``, whose
             discharge stream is converted likewise.
         """
         flow_flag = (self.source_uo.oper_mode == 'Continuous'
-                     and self.destination_uo.oper_mode != 'Batch')
+                     and self._inlet_mode(self.destination_uo) != 'Batch')
         btf_flag = (self.source_uo.__class__.__name__
                     == 'BatchToFlowConnector')
         return flow_flag, btf_flag
@@ -667,8 +696,9 @@ class Connection:
             ``names_states_out`` or the destination ``names_states_in``.
             The message names each unit, its class and the missing
             attributes. Also if a destination other than a ``Mixer``
-            declares an ``oper_mode`` outside ``DESTINATION_MODES``, such
-            as the lowercase ``'batch'`` default of
+            receives in a mode (:meth:`_inlet_mode`) outside
+            ``DESTINATION_MODES``, such as the lowercase ``'batch'``
+            ``oper_mode`` default of
             ``PharmaPy.MetaModeler.MetaModelingClass``, for which
             :meth:`PassPhases` would install nothing; that message names
             the unit, its class and the mode.
@@ -698,7 +728,7 @@ class Connection:
 
         missing_destination = [] if hasattr(destination, 'oper_mode') else [
             'oper_mode']
-        mode = getattr(destination, 'oper_mode', None)
+        mode = self._inlet_mode(destination)
         if not is_mixer and not missing_destination and (
                 mode not in DESTINATION_MODES):
             raise PharmaPySpecificationError(
@@ -742,9 +772,10 @@ class Connection:
         ------
         PharmaPyValueError
             If a source that is not continuous (``is_continuous`` False)
-            feeds a continuous destination (``oper_mode`` ``'Continuous'``)
-            or a ``DynamicCollector``, or if a continuous source feeds a
-            batch destination (``oper_mode`` ``'Batch'``, including a
+            feeds a destination that receives continuously
+            (:meth:`_inlet_mode` ``'Continuous'``) or a
+            ``DynamicCollector``, or if a continuous source feeds one that
+            receives in batch (``'Batch'``, including a
             ``BatchToFlowConnector``). For another semibatch destination,
             if a continuous source feeds one without an initial charge
             (``Phases`` is None), or a source that is not continuous feeds
@@ -785,6 +816,10 @@ class Connection:
 
         A ``Mixer`` destination is not checked: it adopts the basis of its
         inlets and rejects mixing inventories with flow rates itself.
+
+        The destination's mode is that of its receiving side
+        (:meth:`_inlet_mode`): a ``ConcurrentVessel`` is fed through its
+        entry member, whatever mode its exit member discharges in.
         """
         destination = self.destination_uo
         class_destination = destination.__class__.__name__
@@ -794,7 +829,7 @@ class Connection:
         source_label = _unit_label(self.source_uo, self.source_name)
         destination_label = _unit_label(destination, self.destination_name)
         continuous_source = bool(self.source_uo.is_continuous)
-        mode = destination.oper_mode
+        mode = self._inlet_mode(destination)
 
         if not continuous_source and (class_destination == 'DynamicCollector'
                                       or mode == 'Continuous'):
@@ -1039,15 +1074,35 @@ class Connection:
                 self._conversion_matter())
             self.Matter.y_inlet = converted_states
 
-    @staticmethod
-    def _is_refactored_unit(uo):
-        """Whether a unit operation is built on MultiPhaseVessel.
+    # Modules whose units take and hand over refactored matter. A
+    # ConcurrentVessel is not a MultiPhaseVessel, but every unit it holds
+    # is one, and it hands matter to and from them unchanged.
+    REFACTORED_MODULES = ('PharmaPy.MultiPhaseVessel',
+                          'PharmaPy.ConcurrentVessel')
 
+    @classmethod
+    def _is_refactored_unit(cls, uo: object) -> bool:
+        """Return whether a unit operation is on the refactored stack.
+
+        Parameters
+        ----------
+        uo : object
+            Unit operation.
+
+        Returns
+        -------
+        bool
+            True if a class in its hierarchy is defined in one of
+            ``REFACTORED_MODULES``: a ``MultiPhaseVessel`` subclass or a
+            ``ConcurrentVessel``.
+
+        Notes
+        -----
         Checked through the class hierarchy rather than by importing
         MultiPhaseVessel, which imports this module.
         """
-        return any(cls.__module__ == 'PharmaPy.MultiPhaseVessel'
-                   for cls in type(uo).__mro__)
+        return any(klass.__module__ in cls.REFACTORED_MODULES
+                   for klass in type(uo).__mro__)
 
     @staticmethod
     def _is_refactored_matter(matter):
@@ -1327,9 +1382,13 @@ class Connection:
         ``Slurry`` replaces a ``BatchCryst``'s phases instead).
         ``SimulationExec.SolveFlowsheet`` therefore rejects several
         predecessors of a non-``Mixer`` unit before solving (issue #444).
+
+        The destination is dispatched by the mode of its receiving side
+        (:meth:`_inlet_mode`): a ``ConcurrentVessel`` is charged or fed
+        through its entry member, as that member's mode requires.
         """
         class_destination = self.destination_uo.__class__.__name__
-        mode_dest = self.destination_uo.oper_mode
+        mode_dest = self._inlet_mode(self.destination_uo)
         transfered_matter = copy.deepcopy(self.Matter)
 
         transfered_matter = self._match_stacks(transfered_matter)

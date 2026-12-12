@@ -58,8 +58,19 @@ and a step cap are merged into one request for the whole system
 
 Flowsheets
 ----------
-A ConcurrentVessel is solved on its own, with ``solve_unit``. Using one as a
-single node of a SimulationExec flowsheet is planned but not yet supported.
+A ConcurrentVessel can be a single node of a SimulationExec flowsheet, with
+its recycles and cross-unit control kept inside it. It is fed through one
+inlet of its ``entry`` member, and it discharges what its ``exit`` member's
+outlet does not send round a link (``product_fraction``). It receives in the
+entry member's operating mode (``inlet_oper_mode``) and discharges in the
+exit member's (``oper_mode``, ``is_continuous``), so Connections routes a
+feed by the first and a discharge by the second. SimulationExec reads it as
+it reads a MultiPhaseVessel: ``states_di`` lists the combined solver states
+and ``flatten_states`` returns the result. A steady-state event from
+``steady_state_di`` is not supported and is refused rather than ignored.
+Raw-material accounting (``GetRawMaterials``, ``GetOPEX``) leaves the node
+out, as it leaves out a MultiPhaseVessel node: its members' raw feeds and
+initial charges are not charged, while ``GetStreamTable`` lists its outlet.
 
 Example
 -------
@@ -131,9 +142,11 @@ SECANT_MIN_STEP = 1e-8  # [-]
 # instead of dividing by it.
 UNIT_SLOPE_GUARD = 1e-12  # [-]
 
-# Round-off allowed when the shares of one outlet that links take add up to
-# more than all of it [-]: a few thousand ulp of 1, far more than the sum of
-# a handful of fractions can accumulate, far less than any real excess.
+# Round-off allowed in the sum of the shares of one outlet that links take
+# [-]: when they add up to more than all of it, and when what they leave is
+# taken for a product (ConcurrentVessel.exit). A few thousand ulp of 1, far
+# more than the sum of a handful of fractions can accumulate, far less than
+# any real excess or product share.
 FRACTION_SUM_TOL = 1e-12  # [-]
 
 # Members whose elapsed times differ by less than this share of the time
@@ -162,7 +175,8 @@ class StreamLink:
     fraction : float, optional
         Share of the source's outlet flow sent along this link, in (0, 1]
         [-]. Whatever share no link takes leaves the ConcurrentVessel: it is
-        a product or a purge. Default 1.0, the whole outlet.
+        the product if the source is the exit member, and a purge otherwise.
+        Default 1.0, the whole outlet.
     inlet : int, optional
         The sink's inlet connection this link feeds. The default, None, adds
         a new connection built from the source's outlet stream and leaves
@@ -607,6 +621,14 @@ class ConcurrentVessel:
         Evaluation order. By default the members are visited depth-first in
         the order given, which evaluates an acyclic system upstream first and
         tears each loop on the link that returns to an earlier member.
+    entry, entry_inlet : str and int, optional
+        The member, and its inlet connection, that a flowsheet feed arrives
+        through. Default: the first member, at its first inlet that no link
+        feeds (a new one if there is none).
+    exit : str, optional
+        The member whose outlet a flowsheet receives. Default: the last
+        member in evaluation order whose outlet is not sent entirely round a
+        link.
     dae_integrator : IntegratorBackend, optional
         A DAE backend to fall back to if iteration fails and the configured
         integrator only solves ODEs.
@@ -640,6 +662,8 @@ class ConcurrentVessel:
         If a member's class overrides ``MultiPhaseVessel.solve_unit`` or
         ``retrieve_results``: the ConcurrentVessel integrates its members
         and assembles their results itself, so an override would be skipped.
+    KeyError
+        If ``entry`` or ``exit`` is not a member.
     KeyError, IndexError, PharmaPyNonImplementedError
         From ``add_link``, for an invalid link.
 
@@ -648,9 +672,19 @@ class ConcurrentVessel:
     The solver state vector is the members' own vectors laid end to end in
     evaluation order, each in its own states' units, followed in algebraic
     tear mode by the scaled tear values [-].
+
+    As a flowsheet node it offers what SimulationExec and Connections read
+    off a unit, from its entry member on the receiving side (``Inlet``,
+    ``Phases``, ``inlet_oper_mode``, ``names_states_in``) and from its exit
+    member on the discharging side (``Outlet``, ``outputs``, ``oper_mode``,
+    ``is_continuous``, ``names_states_out``); see the module docstring.
     """
 
     TEAR_MODES = ('iterate', 'algebraic')
+
+    # Connections.PassPhases sets this on a semibatch destination charged
+    # with an upstream unit's holdup, as on any refactored vessel.
+    material_from_upstream = False
 
     # The MultiPhaseVessel methods a ConcurrentVessel does not call on its
     # members: it integrates them itself and assembles their results with
@@ -659,7 +693,8 @@ class ConcurrentVessel:
     BYPASSED_MEMBER_METHODS = ('solve_unit', 'retrieve_results')
 
     def __init__(self, members, links=(), integrator=None,
-                 tear_mode='iterate', order=None, dae_integrator=None,
+                 tear_mode='iterate', order=None, entry=None,
+                 entry_inlet=None, exit=None, dae_integrator=None,
                  tear_tol=DEFAULT_TEAR_TOL,
                  max_tear_sweeps=DEFAULT_MAX_TEAR_SWEEPS,
                  wegstein_bounds=(WEGSTEIN_Q_MIN, WEGSTEIN_Q_MAX),
@@ -679,6 +714,12 @@ class ConcurrentVessel:
             How recycles are closed.
         order : sequence of str, optional
             Evaluation order.
+        entry : str, optional
+            Member a flowsheet feed arrives through.
+        entry_inlet : int, optional
+            Inlet connection of the entry member that feed replaces.
+        exit : str, optional
+            Member whose outlet a flowsheet receives.
         dae_integrator : IntegratorBackend, optional
             DAE fallback backend.
         tear_tol : float, optional
@@ -694,6 +735,8 @@ class ConcurrentVessel:
         ------
         PharmaPyTypeError, PharmaPyValueError, PharmaPySpecificationError
             See the class docstring.
+        KeyError
+            If ``entry`` or ``exit`` is not a member.
         """
 
         if not isinstance(members, dict) or not members:
@@ -740,6 +783,12 @@ class ConcurrentVessel:
 
         self.members = dict(members)
 
+        for role, name in (('entry', entry), ('exit', exit)):
+            if name is not None and name not in self.members:
+                raise KeyError(
+                    f"{role} {name!r} is not a member. Members are "
+                    f"{list(self.members)}.")
+
         self.integrator = (default_integrator() if integrator is None
                            else integrator)
         self.dae_integrator = dae_integrator
@@ -762,6 +811,14 @@ class ConcurrentVessel:
         self.sync_members = bool(sync_members)
 
         self._requested_order = None if order is None else list(order)
+        self._entry = entry
+        self._entry_inlet = entry_inlet
+        self._exit = exit
+
+        # Where SimulationExec's steady_state_di puts its steady-state event.
+        # The system locates its members' events only, so solve_unit refuses
+        # anything put here.
+        self.state_event_list = []
 
         # Runtime state, laid out by compile_structure.
         self.result = None
@@ -1356,6 +1413,21 @@ class ConcurrentVessel:
             return False
 
         return self.solver_state_collection.has_algebraic
+
+    @property
+    def concurrent_members(self):
+        """
+        Return the members, under the name CheckModule looks for.
+
+        Returns
+        -------
+        dict
+            ``{name: MultiPhaseVessel}``, the ``members`` themselves.
+            ``CheckModule.check_modeling_objects`` checks each of them in
+            place of the ConcurrentVessel, which holds no modeling objects
+            of its own.
+        """
+        return self.members
 
     @property
     def elapsed_time(self):
@@ -2620,6 +2692,12 @@ class ConcurrentVessel:
         ------
         TearConvergenceError
             If a recycle cannot be iterated and no DAE backend is available.
+        PharmaPyNonImplementedError
+            If ``state_event_list`` holds an event, before anything is
+            integrated. SimulationExec's ``steady_state_di`` puts its
+            steady-state event there, but the system locates its members'
+            events only, so the event would be ignored and the run would go
+            on to ``runtime`` instead of stopping at steady state.
 
         Notes
         -----
@@ -2627,6 +2705,17 @@ class ConcurrentVessel:
         integrate them when one was supplied. If iterating a recycle fails,
         the solve restarts with algebraic tears (``_fall_back_to_algebraic``).
         """
+
+        if self.state_event_list:
+            raise PharmaPyNonImplementedError(
+                f"{len(self.state_event_list)} event(s) were added to this "
+                "ConcurrentVessel's state_event_list, as SimulationExec's "
+                "steady_state_di adds its steady-state event, but a "
+                "ConcurrentVessel locates its members' events only, so the "
+                "run would not stop at steady state. Steady-state detection "
+                "of a ConcurrentVessel is not supported: leave it out of "
+                "steady_state_di, give it a runtime, empty state_event_list, "
+                "and give a StateEvent to the member it concerns instead.")
 
         self.compile_structure()
 
@@ -3068,3 +3157,461 @@ class ConcurrentVessel:
             results[name] = member.result
 
         return ConcurrentResult(time, results, coupling_history)
+
+    # =================================================================
+    # Flowsheet node: what SimulationExec and Connections read
+    # =================================================================
+
+    @property
+    def entry(self):
+        """
+        Return the member a flowsheet feed arrives through.
+
+        Returns
+        -------
+        str
+            ``entry`` if one was given, otherwise the first member.
+        """
+
+        if self._entry is not None:
+            return self._entry
+
+        return next(iter(self.members))
+
+    @property
+    def exit(self):
+        """
+        Return the member whose outlet a flowsheet receives.
+
+        Returns
+        -------
+        str or None
+            ``exit`` if one was given; otherwise the last member, in
+            evaluation order, whose outlet is not sent entirely round links
+            (its ``product_fraction_of`` exceeds ``FRACTION_SUM_TOL``); None
+            when every member's outlet is.
+
+        Raises
+        ------
+        PharmaPyValueError
+            From ``_evaluation_order``, if a requested order does not name
+            every member exactly once.
+        """
+
+        if self._exit is not None:
+            return self._exit
+
+        order = (self.order if self.order is not None
+                 else self._evaluation_order())
+
+        for name in reversed(order):
+            if self.product_fraction_of(name) > FRACTION_SUM_TOL:
+                return name
+
+        return None
+
+    @property
+    def product_fraction(self):
+        """
+        Return the share of the exit member's outlet that leaves the system.
+
+        Returns
+        -------
+        float
+            ``product_fraction_of(exit)`` [-]: above ``FRACTION_SUM_TOL``
+            for the default exit, and as low as 0 for an ``exit`` given
+            whose outlet links take entirely.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If there is no exit member (``_exit_name``).
+        """
+        return self.product_fraction_of(self._exit_name())
+
+    def _exit_name(self):
+        """
+        Return the exit member, refusing a system that discharges nothing.
+
+        Returns
+        -------
+        str
+            ``exit``.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If every member's outlet is sent round a link.
+        """
+
+        name = self.exit
+
+        if name is None:
+            raise PharmaPyValueError(
+                "Every member's outlet is sent round a link, so nothing "
+                "leaves this ConcurrentVessel for a downstream unit to "
+                "receive.")
+
+        return name
+
+    @property
+    def oper_mode(self):
+        """
+        Return the operating mode the system discharges in.
+
+        Returns
+        -------
+        str
+            The members' mode when they share one, otherwise the exit
+            member's (``outlet_oper_mode``): ``'Batch'``, ``'Semibatch'`` or
+            ``'Continuous'``. Either way it is the discharging side's mode,
+            which is what Connections takes a source's mode to be.
+
+        Notes
+        -----
+        Members of different modes always leave an exit member: only a
+        continuous member can send its whole outlet round links.
+        """
+
+        modes = {member.oper_mode for member in self.members.values()}
+
+        if len(modes) == 1:
+            return modes.pop()
+
+        return self.outlet_oper_mode
+
+    @property
+    def inlet_oper_mode(self):
+        """
+        Return the operating mode the system receives in.
+
+        Returns
+        -------
+        str
+            The entry member's ``oper_mode``. Connections routes matter into
+            the system by it rather than by ``oper_mode``, because the entry
+            and exit members need not share a mode.
+        """
+        return self.members[self.entry].oper_mode
+
+    @property
+    def outlet_oper_mode(self):
+        """
+        Return the exit member's operating mode.
+
+        Returns
+        -------
+        str
+            The exit member's ``oper_mode``.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If there is no exit member (``_exit_name``).
+        """
+        return self.members[self._exit_name()].oper_mode
+
+    @property
+    def is_continuous(self):
+        """
+        Return whether the system discharges a stream.
+
+        Returns
+        -------
+        bool
+            True when the exit member is continuous; Connections then hands
+            a downstream unit the whole outlet trajectory, a flow [m**3/s],
+            and otherwise the final holdup, an amount.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If there is no exit member (``_exit_name``).
+        """
+        return self.outlet_oper_mode == 'Continuous'
+
+    @property
+    def names_states_in(self):
+        """
+        Return the inlet state names, in the vocabulary of NameAnalyzer.
+
+        Returns
+        -------
+        list of str
+            The entry member's ``names_states_in``.
+        """
+        return self.members[self.entry].names_states_in
+
+    @property
+    def names_states_out(self):
+        """
+        Return the outlet state names, in the vocabulary of NameAnalyzer.
+
+        Returns
+        -------
+        list of str
+            The exit member's ``names_states_out``.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If there is no exit member (``_exit_name``).
+        """
+        return self.members[self._exit_name()].names_states_out
+
+    def _entry_inlet_index(self):
+        """
+        Return the entry member's inlet connection a flowsheet feed takes.
+
+        Returns
+        -------
+        int
+            ``entry_inlet`` if one was given; otherwise the first inlet
+            connection no link feeds, or the number of connections (a new
+            one) when links feed them all.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If ``entry_inlet`` is fed by a link.
+        IndexError
+            If ``entry_inlet`` is neither an inlet connection of the entry
+            member nor the next new one.
+        """
+
+        member = self.members[self.entry]
+        coupled = self._coupled_inlet_indices(self.entry)
+        count = len(member.inlet_connections)
+
+        if self._entry_inlet is not None:
+
+            if self._entry_inlet in coupled:
+                raise PharmaPyValueError(
+                    f"entry_inlet {self._entry_inlet} of {self.entry} is fed "
+                    "by a link; a flowsheet feed needs an inlet of its own.")
+
+            if not 0 <= self._entry_inlet <= count:
+                raise IndexError(
+                    f"{self.entry} has {count} inlet connection(s); "
+                    f"entry_inlet {self._entry_inlet} is out of range.")
+
+            return self._entry_inlet
+
+        for index in range(count):
+            if index not in coupled:
+                return index
+
+        return count
+
+    @property
+    def Inlet(self):
+        """
+        Refuse to be read, as a MultiPhaseVessel's ``Inlet`` does.
+
+        Raises
+        ------
+        AttributeError
+            Always: ``Inlet`` only feeds the entry member. A member's feeds
+            are its ``inlet_connections``.
+
+        Notes
+        -----
+        SimulationExec's raw-material accounting finds the feeds it charges
+        by reading a unit's ``Inlet``, and its initial charge by reading
+        ``__original_phase__``. A ConcurrentVessel node offers neither, so
+        ``GetRawMaterials`` and ``GetOPEX`` leave it out without a warning:
+        no member's raw feed or initial charge is charged. ``GetStreamTable``
+        still lists the node's outlet, its product. A MultiPhaseVessel node
+        is left out in the same way; the gap is shared.
+        """
+        raise AttributeError(
+            "Inlet is a convenience API for feeding the entry member; read "
+            "inlet_connections on the member instead.")
+
+    @Inlet.setter
+    def Inlet(self, inlet):
+        """
+        Feed the entry member, leaving its linked inlets in place.
+
+        Parameters
+        ----------
+        inlet : MixedStream or BaseStream, or a list or tuple of one
+            The feed, as Connections hands a continuous or semibatch
+            destination an upstream unit's outlet, with its flow [m**3/s]
+            and any upstream trajectory it carries.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If more than one stream, or none, is given, or from
+            ``_entry_inlet_index``.
+        IndexError
+            From ``_entry_inlet_index``.
+
+        Notes
+        -----
+        The stream gets the entry member's default connection
+        (``MultiPhaseVessel.make_stream_connection``) at
+        ``_entry_inlet_index``, replacing the connection there or appending
+        one. The connections links feed are kept, so the recycle and every
+        other coupling stay attached, and a repeated transfer replaces the
+        feed the last one installed.
+        """
+
+        streams = inlet if isinstance(inlet, (list, tuple)) else [inlet]
+
+        if len(streams) != 1:
+            raise PharmaPyValueError(
+                "A ConcurrentVessel takes one flowsheet feed, through its "
+                f"entry member; got {len(streams)}.")
+
+        member = self.members[self.entry]
+        index = self._entry_inlet_index()
+
+        connections = list(member.inlet_connections)
+        connection = member.make_stream_connection(streams[0])
+
+        if index == len(connections):
+            connections.append(connection)
+        else:
+            connections[index] = connection
+
+        member.inlet_connections = connections
+
+        self._eval_key = None
+
+    @property
+    def Phases(self):
+        """
+        Return the entry member's phases, which a batch charge arrives into.
+
+        Returns
+        -------
+        MixedPhase or None
+            The entry member's ``Phases``.
+        """
+        return self.members[self.entry].Phases
+
+    @Phases.setter
+    def Phases(self, phases):
+        """
+        Charge the entry member, as Connections charges a batch unit.
+
+        Parameters
+        ----------
+        phases : BasePhase, MixedPhase or sequence of BasePhase
+            Passed to the entry member's ``Phases`` setter: a holdup [kg]
+            transferred from an upstream unit supersedes the entry member's
+            phase of each family it brings, anything else replaces its
+            phases.
+        """
+        self.members[self.entry].Phases = phases
+        self._eval_key = None
+
+    @property
+    def Outlet(self):
+        """
+        Return the exit member's outlet, less what links take from it.
+
+        Returns
+        -------
+        MixedStream, BaseStream or MixedPhase
+            The exit member's ``Outlet`` itself when no link takes any of it;
+            otherwise a copy whose phases' ``vol_flow`` [m**3/s] is scaled
+            by ``product_fraction`` [-], since a split leaves composition and
+            temperature unchanged.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If there is no exit member (``_exit_name``).
+        """
+
+        outlet = self.members[self._exit_name()].Outlet
+        share = self.product_fraction  # [-]
+
+        if share == 1.0:
+            return outlet
+
+        outlet = copy.deepcopy(outlet)
+        phases = outlet if hasattr(outlet, 'Phases') else [outlet]
+
+        for phase in phases:
+            phase.updatePhase(vol_flow=phase.vol_flow * share)  # [m**3/s]
+
+        return outlet
+
+    @property
+    def outputs(self):
+        """
+        Return the exit member's outlet trajectory, less what links take.
+
+        Returns
+        -------
+        dict or None
+            The exit member's ``outputs``, ``{name: numpy.ndarray}`` over
+            ``result.time`` [s], with ``'vol_flow'`` [m**3/s] scaled by
+            ``product_fraction`` [-] when links take part of the outlet;
+            None before a solve.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If there is no exit member (``_exit_name``).
+        """
+
+        outputs = self.members[self._exit_name()].outputs
+
+        if outputs is None:
+            return None
+
+        share = self.product_fraction  # [-]
+
+        if share != 1.0 and 'vol_flow' in outputs:
+            outputs = dict(outputs)
+            outputs['vol_flow'] = outputs['vol_flow'] * share  # [m**3/s]
+
+        return outputs
+
+    @property
+    def states_di(self):
+        """
+        Return the combined solver states, in the shape the old units use.
+
+        Returns
+        -------
+        dict or None
+            ``{name: {'dim', 'units', 'type', 'depends_on'[, 'index']}}``
+            for every solver state of the combined system, in solver order:
+            each member's states under ``'<member>.<state>'``, in the
+            member's units and of ``'type'`` ``'diff'`` or ``'alg'``, then
+            in algebraic tear mode the tear states
+            ``'tear[<link>].<field>'`` (``'alg'``, scaled [-]). None before
+            ``compile_structure``, as on a MultiPhaseVessel.
+
+        Notes
+        -----
+        ``Results.SimulationResult`` reads it to count a flowsheet unit's
+        differential and algebraic equations.
+        """
+
+        if self.solver_state_collection is None:
+            return None
+
+        return {
+            StateCollection.format_key(key): state.as_dict()
+            for key, state in self.solver_state_collection.states.items()
+        }
+
+    def flatten_states(self):
+        """
+        Return the result, which needs no flattening.
+
+        Returns
+        -------
+        ConcurrentResult or None
+            ``result``. SimulationExec calls this after every solve. The old
+            units stack their per-run state arrays here; a ConcurrentVessel,
+            like a MultiPhaseVessel, already holds one array per state.
+        """
+        return self.result

@@ -909,6 +909,106 @@ A semibatch destination other than a :code:`DynamicCollector`, such as a :code:`
 
 Solving a flowsheet again, completely or with :code:`pick_units`, replaces each connected input instead of adding another one. Every transfer on a graph edge removes, by object identity, the copy that the previous transfer on that edge handed to the destination, and keeps the destination's own inputs, such as a :code:`Mixer`'s raw inlets, a crystallizer's seed or a dryer's gas. A connected :code:`Mixer` therefore holds its raw inlets plus one copy of each upstream outlet, in the position of the first copy, so the inlet order and the evaluation grid do not change; a :code:`BatchCryst` or :code:`Drying` holdup does not stack a second transferred phase or cake; and a :code:`DynamicExtractor` takes the latest :code:`'feed'`. A repeated solve with unchanged inputs hands every destination the same transferred flows and amounts. A :code:`Mixer` keeps the amount basis of its first inlets, so if an upstream unit changes between batch inventories [kg] and flow rates [kg/s] between solves, the transfer raises :code:`ValueError` and leaves the :code:`Mixer` unchanged; assign a new :code:`Mixer` before solving again. It is not always a fresh run, because units keep their own continuation rules: a connected :code:`DynamicCollector` refills from its seed but continues its clock from :code:`elapsed_time`, so the second result spans, for example, 10 s to 20 s with the same collected masses, and a :code:`BatchCryst` keeps its grown crystals and continues its clock. A reactor charged again by the transfer starts from the new charge but keeps its clock, its earlier solve segments and its accumulated heat duty, so its controls and duties differ from a fresh run; this is a known limitation (`issue 454 <https://github.com/PharmaPy-org/PharmaPy/issues/454>`_). Earlier releases added another copy of the upstream outlet to a connected :code:`Mixer` on every solve, mixing the upstream flow twice on the second solve, stacked transferred phases in a :code:`BatchCryst` or :code:`Drying` unit, and kept the first transferred :code:`'feed'` of a :code:`DynamicExtractor` (issue #441). A re-solved :code:`SemibatchCryst` also continues its clock, so its result spans all its runs and :code:`GetRawMaterials` charges its own raw feed for that whole span: one more run of feed per re-solve, for example twice the feed of one run after the second solve. This is a known limitation, not the intended contract (`issue 454 <https://github.com/PharmaPy-org/PharmaPy/issues/454>`_).
 
+Concurrent vessels
+==================
+
+:code:`SimulationExec` solves the units of a flowsheet one after another,
+each over its whole run, and hands the next unit the trajectory the last one
+produced. That cannot represent a recycle, whose upstream unit would need a
+trajectory that does not exist yet, nor a controller on one unit acting on a
+measurement taken in another. A :code:`ConcurrentVessel`
+(:code:`PharmaPy.ConcurrentVessel`) hands several units built on
+:code:`MultiPhaseVessel`, its members, to one integrator as one state
+vector, so they advance through each time step together and each reads the
+live outlet of the members that feed it. Members are given as
+:code:`{name: vessel}` and are reachable as attributes (:code:`cv.R01`). A
+:code:`StreamLink(source, sink, fraction=1.0, inlet=None)` sends a share
+[-] of a continuous member's outlet into another member, through a new inlet
+connection or, with :code:`inlet`, in place of an existing one; whatever
+share no link takes leaves the system. Configure each member's own feeds
+before building the system. A member whose class overrides
+:code:`solve_unit` or :code:`retrieve_results` is refused, since the system
+integrates its members and assembles their results itself, and so is a link
+that would carry a QMOM population. After :code:`cv.solve_unit(runtime=...)`
+each member holds its own :code:`result`, as after a standalone solve, and
+:code:`cv.result.couplings` records what each link carried.
+
+A link that feeds a member evaluated earlier closes a loop and is torn.
+With :code:`tear_mode='iterate'`, the default, the tear is converged inside
+every right-hand-side evaluation by Wegstein-accelerated substitution, to
+the relative tolerance :code:`tear_tol` [-] within :code:`max_tear_sweeps`
+sweeps; this works on every backend. With :code:`tear_mode='algebraic'` the
+tear values become algebraic solver states, which needs a backend that
+integrates differential-algebraic systems, such as
+:code:`AssimuloDAEBackend`. If iteration fails, the solve restarts with
+algebraic tears, with a :code:`RuntimeWarning`, on the configured integrator
+if it can integrate them or on :code:`dae_integrator`; with neither it stops
+with a :code:`TearConvergenceError`. The members are evaluated in the order
+they are given, upstream first, unless :code:`order` sets it, and that
+order decides which link a loop is torn on; tearing another link gives the
+same answer to integration tolerance.
+
+Before any balance is evaluated, every member is brought to the state being
+evaluated, so a member's controller may read another member of the same
+system: it may set its feed from a concentration measured downstream, or,
+in a cascade, take its level set point from a downstream quality. Each
+member still has one controller. The results are replayed with all members
+together, so a member's result reports what its controller did during the
+run.
+
+The members' own integrators are not used: :code:`integrator` integrates the
+whole system and defaults to :code:`default_integrator()`, as for a single
+vessel. Each member's declared absolute tolerances apply to its own states,
+and the requests each member's :code:`configure_solver` makes are merged
+into one: a dense linear solver if any member asks for it, if the members
+disagree or if the tears are algebraic, and the tightest step cap [s] any
+member would get on its own, a member without a request counting as the
+backend's default cap.
+
+A :code:`ConcurrentVessel` can be one node of a :code:`SimulationExec`
+flowsheet, with its recycles and cross-unit control inside it. A connected
+feed arrives through its :code:`entry` member, by default the first member,
+and replaces that member's inlet connection :code:`entry_inlet`, by default
+the first one no link feeds; when links feed them all, the feed gets a new
+connection. The system discharges what its :code:`exit` member's
+outlet does not send round a link, the share :code:`product_fraction` [-]
+of that outlet's flow; the default exit is the last member, in evaluation
+order, whose outlet is not sent entirely round links. The node receives in
+its entry member's operating mode (:code:`inlet_oper_mode`) and discharges
+in its exit member's (:code:`oper_mode`, :code:`is_continuous`), and
+:code:`Connection` routes what arrives by the first: the holdup [kg] of a
+batch unit charges a semibatch entry member even when the system discharges
+a stream [m**3/s], and is refused by a continuous entry member even when the
+system discharges a holdup. :code:`check_modeling_objects` checks each member,
+named :code:`'<node>.<member>'`, instead of the system. A steady-state
+event from :code:`steady_state_di` is not supported for a node:
+:code:`solve_unit` raises :code:`PharmaPyNonImplementedError` rather than
+ignore the event and run on to :code:`runtime`. Raw-material accounting
+leaves a node out, as it leaves out a :code:`MultiPhaseVessel` node:
+:code:`GetRawMaterials` and :code:`GetOPEX` charge none of its members' raw
+feeds or initial charges, without a warning, while :code:`GetStreamTable`
+lists its outlet, the product.
+
+In this example R02 is a continuous reactor without a feed of its own, half
+of its outlet goes back to R01, and the other half feeds R03:
+
+.. code-block:: python
+
+    from PharmaPy.ConcurrentVessel import ConcurrentVessel, StreamLink
+    from PharmaPy.SimExec import SimulationExec
+
+    cv = ConcurrentVessel({'R01': reactor_1, 'R02': reactor_2},
+                          links=[StreamLink('R01', 'R02'),
+                                 StreamLink('R02', 'R01', fraction=0.5)])
+
+    flst = SimulationExec(path, flowsheet='R00 --> CV01 --> R03')
+    flst.R00, flst.CV01, flst.R03 = feed_reactor, cv, product_tank
+    flst.SolveFlowsheet(kwargs_run={name: {'runtime': 3600.0}  # [s]
+                                    for name in ('R00', 'CV01', 'R03')})
+
+    cv.product_fraction  # 0.5 [-]
+    flst.CV01.R02.result.mole_conc_liquid0  # [kmol/m**3]
+
 Crystallizer initialization
 ===========================
 

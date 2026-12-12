@@ -20,8 +20,13 @@ def check_modeling_objects(uo: Any, instance_name: Optional[str] = None) -> None
     uo : object
         Unit operation with an ``oper_mode`` attribute unless its class has a
         special schema entry. Required collaborators depend on mode and class.
+        A unit that publishes ``concurrent_members``, a
+        ``PharmaPy.ConcurrentVessel.ConcurrentVessel``, is not checked
+        itself: each member is checked in its place.
     instance_name : str, optional
-        Flowsheet instance name included in the diagnostic.
+        Flowsheet instance name included in the diagnostic. A member of a
+        ``ConcurrentVessel`` is named ``'<instance_name>.<member name>'``,
+        with the class name in place of ``instance_name`` when it is None.
 
     Warns
     -----
@@ -40,12 +45,27 @@ def check_modeling_objects(uo: Any, instance_name: Optional[str] = None) -> None
     Requirements are package resources, so non-editable installations do not
     depend on a source checkout or the process working directory. This helper
     preserves the existing warning behavior; it does not validate balances.
+
+    A ``ConcurrentVessel`` holds no modeling objects of its own: the units it
+    integrates hold them. Its ``Inlet`` only feeds its entry member and
+    cannot be read back, so checking it as a unit would report its ``Inlet``
+    missing.
     """
+    class_name = uo.__class__.__name__
+
+    members = getattr(uo, 'concurrent_members', None)
+
+    if members:
+        prefix = class_name if instance_name is None else instance_name
+
+        for member_name, member in members.items():
+            check_modeling_objects(member, f'{prefix}.{member_name}')
+
+        return
+
     resource = files('PharmaPy').joinpath('data/minimum_modeling_objects.json')
     with resource.open('r', encoding='utf-8') as fi:
         checks = json.load(fi)
-
-    class_name = uo.__class__.__name__
 
     if instance_name is None:
         instance_name = '<InstanceName>'
