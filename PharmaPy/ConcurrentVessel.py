@@ -90,8 +90,7 @@ import copy
 import warnings
 from contextlib import contextmanager
 
-import numpy as np
-
+from PharmaPy import xp as np
 from PharmaPy.DataClasses import StateCollection, StateVariable
 from PharmaPy.Errors import (PharmaPyNonImplementedError,
                              PharmaPySpecificationError, PharmaPyTypeError,

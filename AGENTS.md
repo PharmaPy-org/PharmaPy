@@ -165,6 +165,59 @@ Prioritize, in order:
 - Prefer existing project abstractions and NumPy/SciPy operations over duplicate
   helpers. Add a dependency only when the benefit justifies the maintenance cost.
 
+## Traceable right-hand-side code
+
+A refactored vessel's right-hand side, `MultiPhaseVessel.unit_model` and
+`ConcurrentVessel.unit_model` with everything they call, must also run on
+traced arrays: arrays that have no value while the right-hand side is being
+recorded, so that it can be compiled and differentiated exactly, and that
+cannot be written in place (#588). The rules below apply to every function
+that path reaches in `MultiPhaseVessel`, `ConcurrentVessel`, `Mechanisms`,
+`Kinetics`, `Phases_Refactored`, `MixedPhases_Refactored`,
+`Streams_Refactored`, `ProcessControl_Refactored`, `DataClasses` and
+`ThermoModule`. Existing code on the path is converted in stages; code you
+add or change there follows the rules now. Not traceable yet
+(#603): QMOM's moment inversion (`MomentInversion`,
+`QMOMKernelSources`), the agglomeration and breakage sources
+(`KernelSources._conditions`, `FVMKernelSources`) and the refactored filter
+and deliquoring step of #593 (`SolidLiquidSep_Refactored`).
+
+- Import the array namespace as `from PharmaPy import xp as np`. Outside a
+  trace `xp` is NumPy itself: `np.where` is `numpy.where`, with the same
+  results at the same cost. A new module on this path does the same and
+  joins the list in `tests/test_rhs_namespace.py`.
+- Write into an array with `array = np.set_at(array, index, value)` or
+  `array = np.add_at(array, index, value)` and use the returned array. Under
+  NumPy they write in place and return the same array; a traced array is
+  immutable, so they return a new one. Write into the array itself, not
+  through a view such as `row = buffer[k]`, and index with integers, slices,
+  tuples or arrays, never lists. Do not repeat an index in `add_at`: NumPy
+  adds once, a trace once per occurrence.
+- Branch in Python on a computed value (`if`, `and`/`or`, `float()`, builtin
+  `max`/`min`, `.any()`, `.item()`) only when `not np.is_traced(value)`. Keep
+  the numeric branch as it is and add the traced alternative beside it as an
+  array expression (`np.where`, `np.maximum`, `np.clip`), so numeric results
+  and cost do not change. Use `np.as_float(value)` where a number is
+  converted with `float()`.
+- A check that rejects a computed value runs on numbers only. A traced value
+  cannot raise; give it NaN instead, so the integrator stops on it, and say
+  so in the docstring.
+- Branches on configuration (options, shapes, which phases, mechanisms or
+  states exist) are unaffected.
+
+```python
+from PharmaPy import xp as np
+
+rates = np.set_at(rates, material_slice, species_rates)  # [kg/s]
+
+if np.is_traced(total_mass):
+    mass = np.where(total_mass > 0, total_mass, 0.0)  # [kg]
+elif total_mass > 0:
+    mass = total_mass  # [kg]
+else:
+    mass = 0.0  # [kg]
+```
+
 ## AI-assisted contributions
 
 - AI tools may help draft code, tests, documentation, and commit messages, but

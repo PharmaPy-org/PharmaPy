@@ -1,4 +1,4 @@
-import numpy as np
+from PharmaPy import xp as np
 from PharmaPy.ThermoModule import ThermoPhysicalManager
 from PharmaPy.Commons import trapezoidal_rule
 from scipy.optimize import newton

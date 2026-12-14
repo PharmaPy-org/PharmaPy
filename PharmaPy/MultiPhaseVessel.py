@@ -17,7 +17,7 @@ from PharmaPy.Errors import PharmaPyValueError
 
 
 import copy
-import numpy as np
+from PharmaPy import xp as np
 import os
 import warnings
 from PharmaPy.DataClasses import *

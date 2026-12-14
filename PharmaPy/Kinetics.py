@@ -3,17 +3,15 @@
 
 
 
-import numpy as np
 import json
 import re
 import warnings
 from collections.abc import Mapping, Sequence
 from typing import Optional, Tuple, Union
 
+from PharmaPy import xp as np
 from PharmaPy.Commons import get_permutation_indexes
 from PharmaPy.Errors import PharmaPyTypeError, PharmaPyValueError
-
-# from autograd import numpy as np
 
 gas_ct = 8.314  # J/mol/K
 eps = np.finfo(float).eps  # machine-epsilon floor for singularities

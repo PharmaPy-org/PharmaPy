@@ -9,7 +9,7 @@ old unit operations still import; nothing here depends on them.
 
 from PharmaPy.Phases_Refactored import BasePhase
 from collections import defaultdict
-import numpy as np
+from PharmaPy import xp as np
 import copy
 
 class MixedPhase:

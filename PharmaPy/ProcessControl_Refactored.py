@@ -2,7 +2,7 @@ from PharmaPy.DataClasses import (PhaseConnection,PhaseMapping,PhaseRef,PhaseSta
                                   IntraPhaseProcess,StateCollection,StateKey,StateVariable,StreamConnection,
                                   OperatingKey, StateEvent)
 from typing import Any
-import numpy as np
+from PharmaPy import xp as np
 
 eps = np.finfo(float).eps
 
