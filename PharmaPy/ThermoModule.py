@@ -11,9 +11,9 @@ import warnings
 from collections.abc import Mapping
 from typing import Any, Dict, Optional, Sequence, Union
 
-import numpy as np
 import pandas as pd
 
+from PharmaPy import xp as np
 from PharmaPy.Errors import PharmaPyValueError
 
 

@@ -1,7 +1,7 @@
 from __future__ import annotations
 import inspect
 import warnings
-import numpy as np
+from PharmaPy import xp as np
 import copy
 from PharmaPy.DataClasses import (StateVariable,PhaseConnection,PhaseMapping,
                                   PhaseRef,PhaseStateCollection,PhaseStateVariable,

@@ -1,7 +1,7 @@
 from __future__ import annotations
 import copy
 import string
-import numpy as np
+from PharmaPy import xp as np
 import os
 from dataclasses import dataclass, field
 from typing import Optional, Sequence, Any, ClassVar

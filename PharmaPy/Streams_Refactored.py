@@ -7,7 +7,7 @@ import copy
 import warnings
 
 from scipy.interpolate import CubicSpline
-import numpy as np
+from PharmaPy import xp as np
 
 eps = np.finfo(float).eps
 
