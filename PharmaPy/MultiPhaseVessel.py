@@ -26,6 +26,30 @@ from PharmaPy.DataClasses import *
 
 eps = np.finfo(float).eps
 
+
+def _flow_or_zero(vol_flow):
+    """
+    Read a transfer's volumetric flow, an unset flow counting as zero.
+
+    Parameters
+    ----------
+    vol_flow : float, traced array or None
+        Volumetric flow of a resolved transfer [m**3/s], or None when the
+        transfer sets none.
+
+    Returns
+    -------
+    float or traced array
+        ``vol_flow or 0.0`` [m**3/s] for a number or None, so None and a
+        zero flow both give the float 0.0. A traced flow is returned as it
+        is: it has no truth value, and only None needs replacing.
+    """
+    if np.is_traced(vol_flow):
+        return vol_flow
+
+    return vol_flow or 0.0
+
+
 class MultiPhaseVessel():
 
     # Declared on the class so a subclass can override it. Assigning it in
@@ -1571,6 +1595,36 @@ class MultiPhaseVessel():
         is optional because unit_model requests the energy balance on its
         own, in which case only global_rates is supplied and the material
         slots stay zero.
+
+        Parameters
+        ----------
+        material_rates : numpy.ndarray, optional
+            Rates of the phase-owned states, shape ``(material_dim,)`` in the
+            layout of ``solver_state_collection.material_slices``, each in
+            its own state's units per second.
+        global_rates : dict, optional
+            Rates of the states no phase owns, keyed by ``StateKey``, each in
+            its state's units per second, such as the vessel temperature's
+            [K/s].
+        algebraic_residuals : dict, optional
+            Residuals g(y) of the algebraic states, keyed by ``StateKey``, in
+            the units of the constraint each mechanism defines.
+
+        Returns
+        -------
+        numpy.ndarray
+            One value per solver state, shape
+            ``(solver_state_collection.dim,)`` in the solver layout: the
+            derivative of each differential state and the residual of each
+            algebraic state. Under NumPy this is the vessel's reusable buffer,
+            overwritten by the next call; if a rate is traced, a new traced
+            array.
+
+        Raises
+        ------
+        KeyError
+            If both ``material_rates`` and ``global_rates`` are given and a
+            solver state is in neither.
         """
 
         buffer = self._solver_rate_buffer
@@ -1582,19 +1636,20 @@ class MultiPhaseVessel():
         for key in self.solver_state_collection.keys:
 
             if algebraic_residuals is not None and key in algebraic_residuals:
-                buffer[solver_slices[key]] = np.asarray(
+                buffer = np.set_at(buffer, solver_slices[key], np.asarray(
                     algebraic_residuals[key]
-                ).reshape(-1)
+                ).reshape(-1))
                 continue
 
             if material_rates is not None and key in material_slices:
-                buffer[solver_slices[key]] = material_rates[material_slices[key]]
+                buffer = np.set_at(buffer, solver_slices[key],
+                                   material_rates[material_slices[key]])
                 continue
 
             if global_rates is not None and key in global_rates:
-                buffer[solver_slices[key]] = np.asarray(
+                buffer = np.set_at(buffer, solver_slices[key], np.asarray(
                     global_rates[key]
-                ).reshape(-1)
+                ).reshape(-1))
                 continue
 
             # unit_model's diagnostic paths (mat_bce, enrgy_bce) deliberately
@@ -2530,12 +2585,30 @@ class MultiPhaseVessel():
         return rates, buffer
 
     def gather_inventory(self, completed_state):
-        """Pack the current phase inventories into the material layout."""
+        """Pack the current phase inventories into the material layout.
+
+        Parameters
+        ----------
+        completed_state : dict
+            Solver and derived states keyed by ``StateKey``.
+
+        Returns
+        -------
+        numpy.ndarray
+            Shape ``(material_dim,)`` in the layout of
+            ``solver_state_collection.material_slices``: the inventory of
+            each state the positivity limiter guards, in that state's own
+            units (species masses [kg] on the default ``'mass_j'`` basis),
+            and zero for the states it does not guard. Under NumPy this is
+            the vessel's reusable buffer, overwritten by the next call; if a
+            state is traced, a new traced array.
+        """
 
         inventory = self._inventory_buffer
 
         for state_key, material_slice in self._positivity_groups:
-            inventory[material_slice] = completed_state[state_key]
+            inventory = np.set_at(inventory, material_slice,
+                                  completed_state[state_key])
 
         return inventory
 
@@ -2579,6 +2652,34 @@ class MultiPhaseVessel():
 
         Returns ``None`` when nothing needs throttling, so the common case
         costs one vectorized comparison and no allocation of scale vectors.
+
+        Parameters
+        ----------
+        buffer : MaterialContributionBuffer
+            Material contributions of the current evaluation, each row in
+            the solver states' units per second.
+        completed_state : dict
+            Solver and derived states keyed by ``StateKey``.
+        limiter_dt : float, optional
+            Horizon over which depletion is anticipated [s]. Default 1.0.
+
+        Returns
+        -------
+        numpy.ndarray or None
+            Throttling factors [-], shape ``(material_dim,)`` in the layout
+            of ``solver_state_collection.material_slices``. Each guarded
+            state's slice holds one factor, the smallest ``soft_saturate``
+            of available inventory over demand among its entries, and every
+            other entry is 1. None when no factor is below 1. Under NumPy
+            the array is the vessel's reusable buffer, overwritten by the
+            next call.
+
+        Notes
+        -----
+        A trace cannot ask whether any phase is throttled. Traced
+        contributions or inventories therefore always give the factors, 1
+        where a state is not drained, and never None; scaling by 1 changes
+        nothing.
         """
 
         contributions = buffer.contributions
@@ -2599,6 +2700,20 @@ class MultiPhaseVessel():
         demand = -scalable * limiter_dt
 
         active = self._positivity_limited & (demand > 0.0)
+
+        if np.is_traced((available, demand)):
+            # Every factor is formed, from a demand of 1 where a state is
+            # not drained, so that no ratio divides by zero, and kept only
+            # where the state is drained.
+            ratio = np.maximum(available, 0.0) / np.where(
+                active, demand, 1.0)  # [-]
+            scales = np.where(active, self.soft_saturate(ratio), 1.0)  # [-]
+
+            for _, material_slice in self._positivity_groups:
+                scales = np.set_at(scales, material_slice,
+                                   scales[material_slice].min())  # [-]
+
+            return scales
 
         if not active.any():
             return None
@@ -2734,9 +2849,32 @@ class MultiPhaseVessel():
         A mechanism is held to the tightest limit among the phases it
         drains, so it can never take more from a phase than that phase's own
         factor allows.
+
+        Parameters
+        ----------
+        scales : numpy.ndarray
+            Throttling factors [-] from ``calculate_scale``, shape
+            ``(material_dim,)``.
+        material_writes : list of (slice, numpy.ndarray)
+            The material slices the mechanism wrote, each with its rate in
+            the state's units per second.
+
+        Returns
+        -------
+        float
+            The smallest factor [-] among the written slices, and 1.0 when
+            there are none. A traced ``scales`` takes it with
+            ``np.minimum``.
         """
 
         factor = 1.0
+
+        if np.is_traced(scales):
+            for material_slice, rate in material_writes:
+                factor = np.minimum(factor,
+                                    scales[material_slice.start])  # [-]
+
+            return factor
 
         for material_slice, rate in material_writes:
             factor = min(factor, scales[material_slice.start])
@@ -2751,9 +2889,22 @@ class MultiPhaseVessel():
         drain also throttles what arrives in the sink. Scaling the flat
         contribution rows independently would credit the sink with material
         the source never gave up.
-        """
 
-        row = buffer.contributions[buffer.CROSSPHASE]
+        Parameters
+        ----------
+        buffer : MaterialContributionBuffer
+            Material contributions of the current evaluation. Its cross-phase
+            row, ``transfer_vol_rate`` [m**3/s] and each transfer's
+            ``aux['net_vol_rate']`` [m**3/s] are scaled in place.
+        scales : numpy.ndarray
+            Throttling factors [-] from ``calculate_scale``, shape
+            ``(material_dim,)``.
+
+        Notes
+        -----
+        Numbers skip a transfer whose factor is 1. A traced factor cannot be
+        compared, so every transfer is scaled; by 1, that changes nothing.
+        """
 
         for aux in buffer.aux[buffer.CROSSPHASE]:
 
@@ -2764,21 +2915,42 @@ class MultiPhaseVessel():
 
             factor = self._transfer_scale(scales, material_writes)
 
-            if factor >= 1.0:
+            if not np.is_traced(factor) and factor >= 1.0:
                 continue
 
             for material_slice, rate in material_writes:
-                row[material_slice] -= (1.0 - factor) * rate
+                # Into the buffer itself: a traced write through a view of
+                # its row would only change a copy.
+                buffer.contributions = np.add_at(
+                    buffer.contributions, (buffer.CROSSPHASE, material_slice),
+                    -((1.0 - factor) * rate))
 
             net_vol_rate = aux.get("net_vol_rate", 0.0)  # [m**3/s]
-            if net_vol_rate:
+            if np.is_traced(net_vol_rate) or net_vol_rate:
                 buffer.transfer_vol_rate -= (1.0 - factor) * net_vol_rate  # [m**3/s]
                 aux["net_vol_rate"] = factor * net_vol_rate  # [m**3/s]
 
     def scale_outlet_transfers(self, buffer, scales):
-        """Scale outlet draws, and the streams that report them, together."""
+        """Scale outlet draws, and the streams that report them, together.
 
-        row = buffer.contributions[buffer.OUTLET]
+        Parameters
+        ----------
+        buffer : MaterialContributionBuffer
+            Material contributions of the current evaluation. Its outlet row
+            and the resolved outlet transfers in ``aux[OUTLET]`` are scaled
+            in place: each transfer's ``species_flow`` in the vessel's basis
+            per second (species masses [kg/s] on the default ``'mass_j'``
+            basis), its stream phase and its ``vol_flow`` [m**3/s].
+        scales : numpy.ndarray
+            Throttling factors [-] from ``calculate_scale``, shape
+            ``(material_dim,)``.
+
+        Notes
+        -----
+        Numbers skip an outlet whose phase factor is 1. A traced factor
+        cannot be compared, so every outlet is scaled; by 1, that changes
+        nothing.
+        """
 
         for transfer in buffer.aux[buffer.OUTLET]:
 
@@ -2791,13 +2963,19 @@ class MultiPhaseVessel():
 
             factor = scales[material_slice.start]
 
-            if factor >= 1.0:
+            if not np.is_traced(factor) and factor >= 1.0:
                 continue
 
-            row[material_slice] += (1.0 - factor) * transfer.species_flow
+            # Into the buffer itself: a traced write through a view of its
+            # row would only change a copy.
+            buffer.contributions = np.add_at(
+                buffer.contributions, (buffer.OUTLET, material_slice),
+                (1.0 - factor) * transfer.species_flow)
 
             for mechanism_slice, rate in transfer.material_writes:
-                row[mechanism_slice] += (1.0 - factor) * rate
+                buffer.contributions = np.add_at(
+                    buffer.contributions, (buffer.OUTLET, mechanism_slice),
+                    (1.0 - factor) * rate)
 
             transfer.scale(factor, self.basis)
             transfer.vol_flow *= factor
@@ -2877,6 +3055,31 @@ class MultiPhaseVessel():
         current volume within the vessel.
 
         If no total outlet flow is specified, no outlet flow is requested.
+
+        Parameters
+        ----------
+        vessel_phase : BasePhase
+            Vessel phase the outlet draws from, with its volume ``vol``
+            [m**3].
+        total_outlet_flow : float or None
+            Volumetric flow of the whole outlet connection [m**3/s], or None
+            when none is specified.
+        connection : StreamConnection
+            The outlet connection, whose ``phase_mappings`` name the vessel
+            phases that share the flow.
+
+        Returns
+        -------
+        float
+            Outlet flow requested from ``vessel_phase`` [m**3/s]:
+            ``total_outlet_flow`` times the phase's share of the volume the
+            mapped phases hold. 0.0 when no flow is specified or that total
+            volume is zero or less.
+
+        Notes
+        -----
+        A traced volume cannot be compared with zero, so ``np.where``
+        selects the zero request of an empty vessel.
         """
 
         if total_outlet_flow is None:
@@ -2885,6 +3088,13 @@ class MultiPhaseVessel():
         total_vessel_flow = sum(
             self.phase_states.get_phase(m.sink_phaseref).vol
             for m in connection.phase_mappings)
+
+        if np.is_traced(total_vessel_flow):
+            holding = total_vessel_flow > 0
+            share = vessel_phase.vol / np.where(
+                holding, total_vessel_flow, 1.0)  # [-]
+            return np.where(holding, share * total_outlet_flow,
+                            0.0)  # [m**3/s]
 
         if total_vessel_flow <= 0:
             return 0.0
@@ -2909,7 +3119,23 @@ class MultiPhaseVessel():
 
         Subclasses may override this to enforce additional constraints
         (e.g. settling, phase disengagement, hydraulics).
+
+        Parameters
+        ----------
+        vessel_phase : BasePhase
+            Vessel phase the outlet draws from, unused by this default.
+        requested_flow : float
+            Outlet flow requested from the phase [m**3/s].
+
+        Returns
+        -------
+        float
+            ``max(requested_flow, 0)`` [m**3/s]; a traced request takes it
+            with ``np.maximum``.
         """
+
+        if np.is_traced(requested_flow):
+            return np.maximum(requested_flow, 0.0)
 
         return max(requested_flow, 0.0)
     
@@ -3170,20 +3396,30 @@ class MultiPhaseVessel():
         volume rate, accumulated by ``add_crossphase_terms``; see
         ``PopulationBalanceMechanism.get_dilution_contributions`` for what
         that leaves out.
+
+        The positivity limiter calls this again once it has scaled the
+        transfers. Each call therefore first removes the terms the previous
+        call of the evaluation added (``buffer.dilution_writes``), so the
+        dilution is counted once.
+
+        Numbers skip the mechanisms when the volume does not change. A
+        traced rate of change cannot be compared with zero, so the
+        mechanisms always add their terms then; at zero those are zero.
         """
         for state_slice, value in buffer.dilution_writes:
-            buffer.contributions[buffer.INLET, state_slice] -= value
+            buffer.contributions = np.add_at(
+                buffer.contributions, (buffer.INLET, state_slice), -value)
         buffer.dilution_writes.clear()
 
-        vol_in = sum(transfer.vol_flow or 0.0
+        vol_in = sum(_flow_or_zero(transfer.vol_flow)
                      for connection in resolved_inlets
                      for transfer in connection)  # [m**3/s]
-        vol_out = sum(transfer.vol_flow or 0.0
+        vol_out = sum(_flow_or_zero(transfer.vol_flow)
                       for connection in resolved_outlets
                       for transfer in connection)  # [m**3/s]
         net_vol_flow = vol_in - vol_out + buffer.transfer_vol_rate  # [m**3/s]
 
-        if not net_vol_flow:
+        if not np.is_traced(net_vol_flow) and not net_vol_flow:
             return
 
         for phase in self.Phases.Phases:
@@ -3197,10 +3433,9 @@ class MultiPhaseVessel():
                     state_slice = self.solver_state_collection.material_slices.get(state_key)
 
                     if state_slice is not None:
-                        buffer.contributions[
-                            buffer.INLET,
-                            state_slice,
-                        ] += value
+                        buffer.contributions = np.add_at(
+                            buffer.contributions, (buffer.INLET, state_slice),
+                            value)
                         buffer.dilution_writes.append((state_slice, value))
     
     def add_inlet_terms(
@@ -3210,6 +3445,33 @@ class MultiPhaseVessel():
             completed_state,
             resolved_inlets,
         ):
+            """
+            Add every inlet transfer's material to the balance.
+
+            Parameters
+            ----------
+            buffer : MaterialContributionBuffer
+                Material rates being assembled; the feed goes into its
+                inlet row, and each transfer into ``aux[INLET]`` for the
+                energy balance and the positivity limiter.
+            time : float
+                Simulation time [s], unused here.
+            completed_state : dict
+                Solver and derived states keyed by ``StateKey``.
+            resolved_inlets : StreamConditions
+                Inlet connections at ``time``, each with its per-phase
+                transfers: ``species_flow`` in the vessel's basis per second
+                (species masses [kg/s] on the default ``'mass_j'`` basis)
+                and ``vol_flow`` [m**3/s], or None for no flow.
+
+            Notes
+            -----
+            A receiving phase whose inventory is a state in the vessel's
+            basis gets the transfer's ``species_flow`` in that state's
+            slice. The phase's mechanisms add their own inlet terms, such
+            as a size distribution's feed, from the whole stream's
+            volumetric flow.
+            """
             for resolved_connection in resolved_inlets:
                 for transfer in resolved_connection:
 
@@ -3225,10 +3487,10 @@ class MultiPhaseVessel():
                     )
 
                     if material_slice is not None:
-                        buffer.contributions[
-                            buffer.INLET,
-                            material_slice,
-                        ] += transfer.species_flow
+                        buffer.contributions = np.add_at(
+                            buffer.contributions,
+                            (buffer.INLET, material_slice),
+                            transfer.species_flow)
 
                     # A distribution is carried per m3 of SLURRY (that is
                     # how MultiPhaseVessel.outputs publishes it, matching
@@ -3237,7 +3499,8 @@ class MultiPhaseVessel():
                     # it. Using the solid's own vol_flow would understate
                     # the crystal feed by the solid volume fraction.
                     slurry_vol_flow = sum(
-                        t.vol_flow or 0.0 for t in resolved_connection)
+                        _flow_or_zero(t.vol_flow)
+                        for t in resolved_connection)  # [m**3/s]
 
                     for mechanism in transfer.vessel_phase.mechanisms:
 
@@ -3253,10 +3516,9 @@ class MultiPhaseVessel():
                             state_slice = self.solver_state_collection.material_slices.get(state_key)
 
                             if state_slice is not None:
-                                buffer.contributions[
-                                    buffer.INLET,
-                                    state_slice,
-                                ] += value
+                                buffer.contributions = np.add_at(
+                                    buffer.contributions,
+                                    (buffer.INLET, state_slice), value)
 
                     buffer.aux[
                         buffer.INLET
@@ -3271,6 +3533,27 @@ class MultiPhaseVessel():
         completed_state,
         resolved_outlets,
     ):
+        """
+        Remove every outlet transfer's material from the balance.
+
+        Parameters
+        ----------
+        buffer : MaterialContributionBuffer
+            Material rates being assembled; the draws go into its outlet
+            row, negative, and each transfer into ``aux[OUTLET]`` for the
+            energy balance and the positivity limiter.
+        time : float
+            Simulation time [s], unused here.
+        completed_state : dict
+            Solver and derived states keyed by ``StateKey``.
+        resolved_outlets : StreamConditions
+            Outlet connections, each with its per-phase transfers:
+            ``species_flow`` in the vessel's basis per second (species
+            masses [kg/s] on the default ``'mass_j'`` basis) and
+            ``vol_flow`` [m**3/s]. Each transfer's ``material_writes``
+            receives the ``(state_slice, rate)`` its phase's mechanisms
+            draw, so that the limiter can scale them.
+        """
 
         for resolved_connection in resolved_outlets:
             for transfer in resolved_connection:
@@ -3279,10 +3562,9 @@ class MultiPhaseVessel():
                     transfer.mapping.sink_phaseref
                 )
                 if material_slice is not None:
-                    buffer.contributions[
-                        buffer.OUTLET,
-                        material_slice,
-                    ] -= transfer.species_flow
+                    buffer.contributions = np.add_at(
+                        buffer.contributions, (buffer.OUTLET, material_slice),
+                        -transfer.species_flow)
 
                 for mechanism in transfer.vessel_phase.mechanisms:
 
@@ -3298,10 +3580,9 @@ class MultiPhaseVessel():
                         state_slice = self.solver_state_collection.material_slices.get(state_key)
 
                         if state_slice is not None:
-                            buffer.contributions[
-                                buffer.OUTLET,
-                                state_slice,
-                            ] -= value
+                            buffer.contributions = np.add_at(
+                                buffer.contributions,
+                                (buffer.OUTLET, state_slice), -value)
 
                             transfer.material_writes.append(
                                 (state_slice, value)
@@ -3317,6 +3598,22 @@ class MultiPhaseVessel():
             time,
             completed_state
         ):
+        """
+        Add every intraphase process's rates to the balance.
+
+        Parameters
+        ----------
+        buffer : MaterialContributionBuffer
+            Material rates being assembled; each process's rates go into
+            its intraphase row, in each state's units per second (species
+            masses [kg/s] for a reaction on the default ``'mass_j'``
+            basis), and its ``aux`` payload into ``aux[INTRAPHASE]`` for
+            the energy balance.
+        time : float
+            Simulation time [s].
+        completed_state : dict
+            Solver and derived states keyed by ``StateKey``.
+        """
         for process in self.intraphase_processes:
             phase = self.phase_states.get_phase(process.phaseref)
 
@@ -3330,10 +3627,9 @@ class MultiPhaseVessel():
             for state_key,rate in intraphase_result.state_rates.items():
                 state_slice = self.solver_state_collection.material_slices.get(state_key)
                 if state_slice is not None:
-                    buffer.contributions[
-                        buffer.INTRAPHASE,
-                        state_slice,
-                    ] += rate
+                    buffer.contributions = np.add_at(
+                        buffer.contributions,
+                        (buffer.INTRAPHASE, state_slice), rate)
 
             buffer.aux[buffer.INTRAPHASE].append(intraphase_result.aux)
 
@@ -3395,10 +3691,9 @@ class MultiPhaseVessel():
                 material_slice = self.solver_state_collection.material_slices.get(lookup_key)
 
                 if material_slice is not None:
-                    buffer.contributions[
-                        buffer.CROSSPHASE,
-                        material_slice,
-                    ] += rate
+                    buffer.contributions = np.add_at(
+                        buffer.contributions,
+                        (buffer.CROSSPHASE, material_slice), rate)
 
                     material_writes.append((material_slice, rate))
 

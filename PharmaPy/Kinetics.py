@@ -1696,7 +1696,20 @@ class RxnKinetics:
                 short = (conc + total_rates * limiter_dt
                          < -DEPLETION_ROUNDOFF_ULPS * eps)  # [mol/L]
 
-                if short.any():
+                if np.is_traced(short):
+
+                    # A trace cannot ask which species are short, so the
+                    # ratio is formed for every species, +inf where one is
+                    # not short. Its minimum is then the short species'
+                    # alone, and the factor exactly 1 when none is short.
+                    consumed = -total_rates * limiter_dt  # [mol/L]
+                    ratio = np.where(
+                        short, conc / np.where(short, consumed, 1.0),
+                        np.inf)  # [-]
+                    rrates = rrates * np.clip(
+                        np.min(ratio), 0.0, 1.0)  # [mol/L/time]
+
+                elif short.any():
 
                     # Positive where short: those species are net consumed.
                     consumed = -total_rates[short] * limiter_dt

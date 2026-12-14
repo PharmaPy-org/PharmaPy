@@ -111,6 +111,40 @@ class MixedPhase:
         If a property or method is explicitly implemented on MixedPhase,
         Python will find it before calling __getattr__. This method therefore
         only handles attributes that are not otherwise defined.
+
+        Parameters
+        ----------
+        name : str
+            Attribute name. A name that is a member's ``phase_family`` once
+            one trailing ``'s'`` is removed and it is lowercased
+            (``'liquid'``, ``'Solids'``) selects the members of that family.
+
+        Returns
+        -------
+        object
+            For a phase family, a ``MixedPhase`` of its members. For a method
+            of the members, a function that calls it on each member (a
+            member without it contributes 0) and returns the mass-weighted
+            average of the results. For any other attribute: the value
+            itself when only one member has it (not None); the sum over the
+            members for a name in ``EXTENSIVE_PROPERTIES``; the shared value
+            of a non-numeric attribute that every member holds equal; and
+            otherwise the mass-weighted average over the members. Members
+            without the attribute contribute 0, and each result is in the
+            units of the members' attribute.
+
+        Raises
+        ------
+        AttributeError
+            For a private or dunder name, when no member has the attribute,
+            and for a non-numeric attribute whose members' values differ.
+
+        Notes
+        -----
+        The weights are each member's mass over the total [-], or equal
+        weights ``1 / len(phases)`` when the total is zero or less. A traced
+        total cannot be compared with zero, so ``np.where`` selects between
+        the two.
         """
 
         # Prevent interfering with Python internals
@@ -125,7 +159,12 @@ class MixedPhase:
         masses = np.array([phase.mass for phase in phases], dtype=float) 
 
         total_mass = masses.sum()
-        if total_mass > 0:
+        if np.is_traced(total_mass):
+            holding = total_mass > 0
+            weights = np.where(
+                holding, masses / np.where(holding, total_mass, 1.0),
+                np.ones(len(phases), dtype=float) / len(phases))  # [-]
+        elif total_mass > 0:
             weights = masses / total_mass
         else:
             weights = np.ones(len(phases), dtype=float) / len(phases)

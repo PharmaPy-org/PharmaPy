@@ -470,7 +470,8 @@ class ReactionMechanism(Mechanism):
         )
 
         species_massPerVol_rates = np.zeros(phase.num_species)
-        species_massPerVol_rates[mask] = species_rates
+        species_massPerVol_rates = np.set_at(
+            species_massPerVol_rates, mask, species_rates)  # [kmol/(m**3 s)]
         species_massPerVol_rates *= phase.mw
         species_mass_rates = species_massPerVol_rates* phase.vol   # kmol/(m3 s) * kg/kmol * m3 = kg/s
         state_rates = {StateKey('mass_j',process.phaseref):species_mass_rates}

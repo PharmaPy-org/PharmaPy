@@ -205,6 +205,24 @@ class DefaultContinuousVesselVolume(Controller):
         An explicit K wins. Otherwise the gain is derived from the
         residence time, so the controller stays equally tight on vessels of
         any size instead of being ferociously stiff on small ones.
+
+        Parameters
+        ----------
+        inlet_flow : float
+            Volumetric feed into the vessel [m**3/s].
+
+        Returns
+        -------
+        float
+            Gain [1/s]: ``K`` when it is set, otherwise ``1 / tau``. Without
+            a ``tau`` [s], ``tau`` is a hundredth of the residence time
+            ``target_volume / inlet_flow`` [s], or of 1 s when there is no
+            feed or no target volume.
+
+        Notes
+        -----
+        A traced feed or target volume has no value to test, so
+        ``np.where`` selects the residence time instead.
         """
 
         if self.K is not None:
@@ -214,7 +232,15 @@ class DefaultContinuousVesselVolume(Controller):
 
         if tau is None:
 
-            if inlet_flow > 0 and self.target_volume:
+            if np.is_traced((inlet_flow, self.target_volume)):
+                target_volume = (0.0 if self.target_volume is None
+                                 else self.target_volume)  # [m**3]
+                flowing = (inlet_flow > 0) & (target_volume != 0)
+                residence_time = np.where(
+                    flowing,
+                    target_volume / np.where(flowing, inlet_flow, 1.0),
+                    1.0)  # [s]
+            elif inlet_flow > 0 and self.target_volume:
                 residence_time = self.target_volume / inlet_flow
             else:
                 residence_time = 1.0
@@ -232,7 +258,39 @@ class DefaultContinuousVesselVolume(Controller):
         quadratic bridge whose slope matches at both ends. The controller
         sits near its floor whenever the vessel is at target, so a hard
         corner there is one the integrator keeps rediscovering.
+
+        Parameters
+        ----------
+        value : float
+            Quantity to floor at zero, in any units; ``actuate`` passes the
+            outlet flow request [m**3/s].
+        width : float
+            Half-width of the quadratic bridge, in the units of ``value``.
+            A width of zero or less gives the hard floor ``max(value, 0)``.
+
+        Returns
+        -------
+        float
+            ``value`` for ``value >= width``, 0 for ``value <= -width``, and
+            ``(value + width)**2 / (4 * width)`` in between, in the units of
+            ``value``.
+
+        Notes
+        -----
+        A traced value or width cannot be compared, so every piece is
+        evaluated and ``np.where`` selects among them.
         """
+
+        if np.is_traced((value, width)):
+            # The bridge takes a width of 1 where the width is not positive,
+            # so the branch where discards stays finite.
+            safe_width = np.where(width > 0, width, 1.0)  # [units of value]
+            bridge = ((value + safe_width) ** 2
+                      / (4.0 * safe_width))  # [units of value]
+            smooth = np.where(
+                value >= width, value,
+                np.where(value <= -width, 0.0, bridge))  # [units of value]
+            return np.where(width > 0, smooth, np.maximum(value, 0.0))
 
         if width <= 0:
             return max(value, 0.0)
@@ -254,6 +312,34 @@ class DefaultContinuousVesselVolume(Controller):
         resolved_inlets=None,
         resolved_outlets=None,
     ):
+        """
+        Request the outlet flow that holds the vessel volume.
+
+        Parameters
+        ----------
+        time : float
+            Integration time [s], unused here.
+        completed_state : dict
+            Solver and derived states keyed by ``StateKey``, unused here.
+        unit : MultiPhaseVessel
+            Vessel whose volume ``unit.Phases.vol`` [m**3] is held at
+            ``target_volume`` [m**3].
+        resolved_inlets : StreamConditions, optional
+            Inlets resolved for the current point, whose feed
+            ``total_inlet_flow`` sums. When None, nothing is requested.
+        resolved_outlets : StreamConditions, optional
+            Unused here.
+
+        Notes
+        -----
+        Sets the outlet connection's total ``vol_flow`` [m**3/s] in
+        ``operating_conditions`` to the proportional request
+        ``inlet + get_gain(inlet) * (V - target_volume)``, floored at zero
+        by ``soft_floor`` over a width of ``floor_width`` times the feed. The
+        feed is taken as at least machine epsilon there, so the width stays
+        positive. A traced feed takes that larger value with
+        ``np.maximum``.
+        """
 
         if resolved_inlets is None:
             return
@@ -264,6 +350,11 @@ class DefaultContinuousVesselVolume(Controller):
 
         outlet_flow = inlet_flow + self.get_gain(inlet_flow) * volume_error
 
+        if np.is_traced(inlet_flow):
+            floor_flow = np.maximum(inlet_flow, eps)  # [m**3/s]
+        else:
+            floor_flow = max(inlet_flow, eps)  # [m**3/s]
+
         self.operating_conditions[
             OperatingKey(
                 "vol_flow",
@@ -272,7 +363,7 @@ class DefaultContinuousVesselVolume(Controller):
             )
         ] = self.soft_floor(
             outlet_flow,
-            self.floor_width * max(inlet_flow, eps),
+            self.floor_width * floor_flow,
         )
 
     @staticmethod

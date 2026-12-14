@@ -743,11 +743,22 @@ class ThermoPhysicalManager:
             If a needed species has no data. The message names the species
             and the property, as for a property that the database lacks
             entirely.
+
+        Notes
+        -----
+        A traced ``needed`` has no values to say which species the result
+        uses, so every selected species counts as needed then. The check
+        depends on the database alone and runs once, while the trace is
+        recorded; it is stricter than the numeric one, which accepts a
+        species without data that the result does not need.
         """
         missing = np.isnan(rows)  # [-]
         if missing.ndim > 1:
             missing = missing.any(axis=1)  # [-], a NaN coefficient marks the row
-        lacking = np.flatnonzero(missing & needed)
+        if np.is_traced(needed):
+            lacking = np.flatnonzero(missing)
+        else:
+            lacking = np.flatnonzero(missing & needed)
         if lacking.size > 0:
             names = [self.name_species[species_idx[ind]] for ind in lacking]
             if prop_name in _LIST_PROPERTY_DESCRIPTIONS:
@@ -986,7 +997,8 @@ class ThermoPhysicalManager:
 
         cpMole = np.zeros((num_temp, num_sp))
         for ind, val in enumerate(temp):
-            cpMole[ind] = np.dot(cp_cts, val**ind_poly)  # J/mol_j
+            cpMole = np.set_at(cpMole, ind,
+                               np.dot(cp_cts, val**ind_poly))  # [J/mol/K]
 
         cpMass = cpMole / self.mw * 1000  # J/kg/K
 
@@ -1369,7 +1381,8 @@ class ThermoPhysicalManager:
         integral = np.zeros((n_temp, n_species))
         for ind, val in enumerate(temp):
             temp_term = val**exp - temp_ref**exp
-            integral[ind] = np.dot(cp_cts / exp, temp_term)  # J/mol_j
+            integral = np.set_at(integral, ind,
+                                 np.dot(cp_cts / exp, temp_term))  # [J/mol]
 
         # Species that no reaction involves contribute exactly zero.
         integral = np.where(missing, 0.0, integral)  # [J/mol]
@@ -2478,6 +2491,8 @@ class ThermoPhysicalManager:
         ``conc`` is wrapped with ``numpy.asarray`` and the solvent entry is
         written in place, so a NumPy array supplied by the caller is modified
         by this call. A list, tuple, or mapping is copied and left untouched.
+        A traced ``conc`` cannot be written in place and is left untouched
+        too; the filled-in concentrations are only returned.
         """
         if isinstance(solvent_ind, Mapping) and solv_mass_frac is None:
             solv_mass_frac = solvent_ind
@@ -2497,16 +2512,18 @@ class ThermoPhysicalManager:
             )  # [kg/m**3]
             filled_mole_conc = filled_mass_conc / self.mw  # [mol/L]
             if isinstance(conc, np.ndarray) and np.issubdtype(conc.dtype, np.floating):
-                conc[:] = filled_mole_conc
+                conc = np.set_at(conc, slice(None), filled_mole_conc)  # [mol/L]
             else:
                 conc = filled_mole_conc
         elif solvent_ind is not None:
-            mask_solv = np.ones_like(conc, dtype=bool)
+            # Built from the shape alone: the mask does not depend on the
+            # values, and a NumPy mask stays writable when conc is traced.
+            mask_solv = np.ones(np.shape(conc), dtype=bool)
             mask_solv[solvent_ind] = False
 
             # The solvent closes the balance, so it always needs a density.
             needed = self._needed_by_weights(conc, self.num_species)  # [-]
-            needed[solvent_ind] = True
+            needed = np.set_at(needed, solvent_ind, True)  # [-]
             _, molVol = self._inverse_densities(
                 'liquid', needed,
                 'carry a nonzero concentration or are the solvent, so the '
@@ -2515,7 +2532,7 @@ class ThermoPhysicalManager:
             conc_solv = (1 - np.dot(conc[mask_solv], molVol[mask_solv])) / \
                 molVol[solvent_ind]
 
-            conc[solvent_ind] = conc_solv
+            conc = np.set_at(conc, solvent_ind, conc_solv)  # [mol/L]
 
         if conc.ndim == 1:
             mole_frac = conc / conc.sum()
