@@ -134,11 +134,31 @@ class TemperatureProfileMixin:
             self.states[StateKey("global_temp")] = self.temp_0
 
     def update_state(self, time, completed_state, unit):
+        """
+        Set the vessel temperature to the profile's value at ``time``.
+
+        Parameters
+        ----------
+        time : float
+            Time [s].
+        completed_state : dict
+            Solver states keyed by ``StateKey``, passed on to the controller
+            this extends.
+        unit : MultiPhaseVessel
+            The vessel, passed on likewise.
+
+        Notes
+        -----
+        The profile depends on the time alone, so it goes through
+        ``np.of_time`` and may be any Python function of a number, also when
+        the time is traced.
+        """
 
         super().update_state(time, completed_state, unit)
 
         if self.temp_func is not None:
-            self.states[StateKey("global_temp")] = self.temp_func(time)
+            self.states[StateKey("global_temp")] = np.of_time(
+                self.temp_func, time)  # [K]
 
 
 class SimpleTemperatureController(TemperatureProfileMixin, Controller):
@@ -578,6 +598,30 @@ class TankLevelController(Controller):
         resolved_inlets=None,
         resolved_outlets=None,
     ):
+        """
+        Open the outlet at or above the target volume, close it below.
+
+        Parameters
+        ----------
+        time : float
+            Time [s], unused here.
+        completed_state : dict
+            Solver and derived states keyed by ``StateKey``, unused here.
+        unit : MultiPhaseVessel
+            Vessel whose volume ``unit.Phases.vol`` [m**3] is compared with
+            ``target_volume`` [m**3].
+        resolved_inlets : StreamConditions, optional
+            Inlets resolved for the current point. When None, nothing is
+            requested.
+        resolved_outlets : StreamConditions, optional
+            Unused here.
+
+        Notes
+        -----
+        Sets the outlet connection's total ``vol_flow`` [m**3/s] in
+        ``operating_conditions`` to the feed's, or to zero. A traced volume
+        cannot be compared, so ``np.where`` selects between the two.
+        """
 
         if resolved_inlets is None:
             return
@@ -588,11 +632,12 @@ class TankLevelController(Controller):
             for transfer in connection
         )
 
-        outlet_flow = (
-            0.0
-            if unit.Phases.vol < self.target_volume
-            else inlet_flow
-        )
+        filling = unit.Phases.vol < self.target_volume
+
+        if np.is_traced(filling):
+            outlet_flow = np.where(filling, 0.0, inlet_flow)  # [m**3/s]
+        else:
+            outlet_flow = 0.0 if filling else inlet_flow  # [m**3/s]
 
         self.operating_conditions[
             OperatingKey(

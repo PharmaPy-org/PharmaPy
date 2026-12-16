@@ -204,6 +204,14 @@ and deliquoring step of #593 (`SolidLiquidSep_Refactored`).
   so in the docstring.
 - Branches on configuration (options, shapes, which phases, mechanisms or
   states exist) are unaffected.
+- Call a function of time alone, such as a profile, as
+  `np.of_time(function, time)`. It may then be any Python function of a
+  number.
+- The `jax` test lane compiles every vessel form and compares it with the
+  numeric code. Add a case to `tests/test_traced_right_hand_side.py` for a
+  new branch of the right-hand side, and run the lane (`TESTING.md`) after
+  editing a module above. What cannot be traced yet raises
+  `PharmaPyNonImplementedError` and names its issue.
 
 ```python
 from PharmaPy import xp as np
@@ -283,8 +291,9 @@ else:
   test; loosening a tolerance; adding `noqa`; or broadening warning ignores or
   filters. Resolve the underlying artifact or obtain maintainer direction when
   the check itself is wrong.
-- Use the markers defined in `pytest.ini`: `unit`, `integration`, `slow`, and
-  `assimulo`. Do not make core tests depend on the optional Assimulo stack.
+- Use the markers defined in `pytest.ini`: `unit`, `integration`, `slow`,
+  `assimulo` and `jax`. Do not make core tests depend on the optional
+  Assimulo stack or on JAX.
 - Exercise missing-optional-dependency fallbacks explicitly, either by blocking
   the import in a focused boundary test or in an environment where the
   dependency is genuinely absent; a green rich environment proves only the

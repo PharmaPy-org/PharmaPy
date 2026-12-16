@@ -12,9 +12,12 @@ NumPy itself, so these tests pin, on NumPy values only:
   including NumPy's single addition at a repeated index;
 - ``is_traced`` is ``False`` for numbers, arrays, containers and ``None``,
   also when JAX's import is blocked;
-- ``as_float`` is ``float``.
+- ``as_float`` is ``float`` and ``of_time`` calls the function;
+- ``tracing_at`` puts NumPy's own functions back when it ends, and what it
+  installs meanwhile gives numbers the same results.
 
-The traced branches need JAX and are not exercised here. Arrays have
+The traced branches need JAX and are exercised in
+``tests/test_traced_right_hand_side.py``. Arrays have
 distinct entries and unequal dimensions, so a write in the wrong place or
 along the wrong axis shows. One test runs in a child process (about a
 second); the rest take milliseconds.
@@ -215,6 +218,52 @@ def test_as_float_raises_where_float_raises():
 
     with pytest.raises(TypeError, match=re.escape(str(plain.value))):
         xp.as_float(values)
+
+
+def test_of_time_calls_the_function_on_a_number():
+    seen = []
+
+    def profile(time):
+        """Record the time [s] and return a temperature [K] for it."""
+        seen.append(time)
+        return 300.0 + time
+
+    assert xp.of_time(profile, 12.5) == 312.5
+    assert seen == [12.5]
+
+
+def test_tracing_at_restores_numpys_functions():
+    """Nested, and for a name first looked up inside."""
+    xp.maximum
+    values = np.array([-1.0, 2.0])
+
+    with xp.tracing_at(0.0):
+        assert xp.maximum is not np.maximum
+        np.testing.assert_array_equal(xp.maximum(values, 0.0), [0.0, 2.0])
+
+        with xp.tracing_at(5.0):
+            # Not looked up by any module before.
+            np.testing.assert_array_equal(xp.fliplr(_grid()),
+                                          np.fliplr(_grid()))
+
+        assert xp.maximum is not np.maximum
+
+        # Classes and constants are never replaced.
+        assert xp.ndarray is np.ndarray
+        assert xp.nan is np.nan
+
+    assert xp.maximum is np.maximum
+    assert xp.fliplr is np.fliplr
+
+
+def test_tracing_at_restores_numpys_functions_after_an_error():
+    xp.maximum
+
+    with pytest.raises(ZeroDivisionError):
+        with xp.tracing_at(0.0):
+            1 / 0
+
+    assert xp.maximum is np.maximum
 
 
 def test_is_traced_is_false_when_jax_is_blocked(tmp_path):

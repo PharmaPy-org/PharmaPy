@@ -2116,6 +2116,11 @@ class OneDFVMMechanism(PopulationBalanceMechanism):
             Size factor ``(1 + beta * x_grid) ** alpha`` [-], shape
             ``x_grid.shape``, when ``gparams`` has more than three entries;
             ``None`` otherwise.
+
+        Notes
+        -----
+        Traced growth parameters have no value to key the cache on, so their
+        factor is computed and not kept.
         """
         if gparams is None:
             if self._mechanism_kinetics is None:
@@ -2123,6 +2128,10 @@ class OneDFVMMechanism(PopulationBalanceMechanism):
                 self._growth_size_factor = None
                 return None
             gparams = self._mechanism_kinetics.params['growth']
+
+        if np.is_traced(gparams):
+            return (growth_size_factor(self.x_grid, gparams)
+                    if len(gparams) > 3 else None)  # [-]
 
         if len(gparams) > 3:
             alpha = float(gparams[3])  # [-]
@@ -3437,6 +3446,12 @@ class QMOMPopulationBalance(MomentsPopulationBalance):
             ``sum_i w_i L_i**k (1 + beta L_i)**alpha`` [um**k/m3 slurry],
             shaped like ``orders``, over the N-node rule of
             ``invert_moments``. Without a size factor, the moments mu_k.
+
+        Raises
+        ------
+        PharmaPyNonImplementedError
+            If the growth law is size dependent and the moments are traced:
+            ``invert_moments`` cannot be recorded yet (#603).
         """
         kinetics = self.mechanism_kinetics
         is_size_dependent = getattr(kinetics, 'has_size_dependent_growth',
@@ -3444,6 +3459,14 @@ class QMOMPopulationBalance(MomentsPopulationBalance):
 
         if is_size_dependent is None or not is_size_dependent():
             return super()._growth_integrals(moments, orders)
+
+        if np.is_traced(moments):
+            raise PharmaPyNonImplementedError(
+                'QMOM with size-dependent growth cannot be compiled yet: its '
+                'moment inversion (PharmaPy.MomentInversion) cannot be traced. '
+                'See https://github.com/PharmaPy-org/PharmaPy/issues/603. Use '
+                'a size-independent growth law, OneDFVMMechanism, or a '
+                'backend that does not compile the model.')
 
         rule = invert_moments(moments, self.num_mom // 2)  # [um], [#/m3]
         size_factor = growth_size_factor(rule.nodes,
@@ -3782,6 +3805,32 @@ class KernelSources(Mechanism):
                 'IntraPhaseProcess(PhaseRef("solid", 0), mechanism.kernel_sources) '
                 'yourself.' % type(self.population_balance).__name__)
 
+    @staticmethod
+    def _refuse_trace(population):
+        """Refuse to be recorded by a tracer, naming the open issue.
+
+        Parameters
+        ----------
+        population : numpy.ndarray or traced array
+            The population the terms act on: a number density
+            [#/(um m3 slurry)] or moments [um**k/m3 slurry].
+
+        Raises
+        ------
+        PharmaPyNonImplementedError
+            If ``population`` is traced. The kernel interface hands user
+            code numbers (``KernelConditions``), and the checks on what the
+            kernels return need values, so neither can be recorded yet
+            (#603).
+        """
+        if np.is_traced(population):
+            raise PharmaPyNonImplementedError(
+                'Agglomeration and breakage kernels cannot be compiled yet: '
+                'they take and return numbers, which a trace does not have. '
+                'See https://github.com/PharmaPy-org/PharmaPy/issues/603. '
+                'Solve this vessel with a backend that does not compile the '
+                'model.')
+
     def _conditions(self, moments_si):
         """Kernel conditions from the live liquid and the kinetics.
 
@@ -3944,9 +3993,12 @@ class QMOMKernelSources(KernelSources):
             ``_selection_rates`` or ``_fragment_moments``, or if the
             population balance has no liquid or kinetics to evaluate the
             kernel conditions with.
+        PharmaPyNonImplementedError
+            If the state is traced (``_refuse_trace``).
         """
         balance = self.population_balance
         key = StateKey(balance.moments_state_name, process.phaseref)
+        self._refuse_trace(completed_state[key])
         moments = np.asarray(completed_state[key], dtype=float)  # [um**k/m3]
         rule = invert_moments(moments, balance.num_mom // 2)  # [um], [#/m3]
 
@@ -4166,9 +4218,12 @@ class FVMKernelSources(KernelSources):
             checks of ``_kernel_values`` or ``_selection_rates``, or the
             population balance has no liquid or kinetics to evaluate the
             kernel conditions with.
+        PharmaPyNonImplementedError
+            If the state is traced (``_refuse_trace``).
         """
         balance = self.population_balance
         key = StateKey(balance.distribution_state_name, process.phaseref)
+        self._refuse_trace(completed_state[key])
         density = balance.true_state(completed_state[key])  # [#/(um m3 slurry)]
         counts = density * balance.dx  # [#/m3 slurry]
         conditions = self._conditions(

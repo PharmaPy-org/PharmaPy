@@ -288,6 +288,11 @@ class CoupledInlet:
     ``'vol_flow'`` [m**3/s].
     """
 
+    # The values depend on the source's state, not on the time alone, so a
+    # trace records them with the rest of the model
+    # (MultiPhaseVessel._inlet_values_traced).
+    follows_state = True
+
     def __init__(self, source, fraction=1.0):
         """
         Couple an inlet to a source vessel's outlet.
@@ -1992,6 +1997,9 @@ class ConcurrentVessel:
         ------
         TearConvergenceError
             From ``_iterate``, if a recycle does not converge.
+        PharmaPyNonImplementedError
+            If the point is traced and a recycle is converged by iteration,
+            because the number of sweeps depends on the values.
 
         Notes
         -----
@@ -2003,6 +2011,13 @@ class ConcurrentVessel:
 
         if np.is_traced((time, states)):
             key = None
+
+            if self.tears and not self._tear_slices:
+                raise PharmaPyNonImplementedError(
+                    "A recycle converged by iteration cannot be compiled: "
+                    "the number of sweeps depends on the values. Build the "
+                    "ConcurrentVessel with tear_mode='algebraic', which "
+                    "carries the recycle as algebraic states.")
         else:
             key = (float(time), states.tobytes())
 
@@ -2448,6 +2463,62 @@ class ConcurrentVessel:
         return np.concatenate([
             self._pack_tear(link, values[link.label]) for link in self.tears
         ])
+
+    @property
+    def tear_scales(self):
+        """
+        Return the scales of the algebraic tear states.
+
+        Returns
+        -------
+        numpy.ndarray
+            One scale per field of each tear, in tear and layout order, each
+            in its field's units. Empty without algebraic tears.
+
+        Raises
+        ------
+        RuntimeError
+            If they have not been chosen since ``compile_structure``;
+            ``create_solver_init_states`` does that.
+
+        Notes
+        -----
+        They depend on the starting values of the recycle, so every solve may
+        have others. A compiled model therefore takes them as inputs.
+        """
+        if not self._tear_slices:
+            return np.zeros(0)
+
+        if self._tear_scales is None:
+            raise RuntimeError(
+                "The tear scales are chosen by create_solver_init_states(), "
+                "which has not run since compile_structure().")
+
+        return np.array([self._tear_scales[link.label][field]
+                         for link in self.tears
+                         for field, _ in self._tear_layouts[link.label]])
+
+    @tear_scales.setter
+    def tear_scales(self, values):
+        """
+        Set the scales of the algebraic tear states.
+
+        Parameters
+        ----------
+        values : numpy.ndarray or traced array
+            As the getter returns them.
+        """
+        position = 0
+        scales = {}
+
+        for link in self.tears:
+            scales[link.label] = {}
+
+            for field, _ in self._tear_layouts[link.label]:
+                scales[link.label][field] = values[position]
+                position += 1
+
+        self._tear_scales = scales
 
     def _choose_tear_scales(self, values):
         """
@@ -2910,7 +2981,7 @@ class ConcurrentVessel:
             for name in self.order
         }
 
-    def create_pseudo(self):
+    def create_pseudo(self, memo=None):
         """
         Independent copies of every member, for the joint replay.
 
@@ -2921,6 +2992,13 @@ class ConcurrentVessel:
         which the replay keeps at the right state, rather than on a frozen
         copy of the real vessel taken at the end of the run.
 
+        Parameters
+        ----------
+        memo : dict, optional
+            ``copy.deepcopy`` memo to fill in, so that the caller can look up
+            the copy of any object inside, as ``Parameters.bind`` does. None,
+            the default, starts a fresh one.
+
         Returns
         -------
         ConcurrentVessel
@@ -2928,8 +3006,11 @@ class ConcurrentVessel:
             no integrator, result or derivatives.
         """
 
-        memo = {id(member): object.__new__(type(member))
-                for member in self.members.values()}
+        if memo is None:
+            memo = {}
+
+        for member in self.members.values():
+            memo[id(member)] = object.__new__(type(member))
 
         members = {name: member.create_pseudo(memo)
                    for name, member in self.members.items()}

@@ -1009,6 +1009,57 @@ of its outlet goes back to R01, and the other half feeds R03:
     cv.product_fraction  # 0.5 [-]
     flst.CV01.R02.result.mole_conc_liquid0  # [kmol/m**3]
 
+Compiled right-hand sides
+=========================
+
+:code:`PharmaPy.TracedBackends.TracedModel` compiles the balances of a unit
+built on :code:`MultiPhaseVessel`, or of a :code:`ConcurrentVessel`, with JAX
+(:code:`python -m pip install ".[jax]"` in a source checkout, Python 3.11 or
+newer). The compiled functions give the rates and their exact Jacobian.
+Integrator backends that solve with them are not available yet, so
+:code:`solve_unit` does not use them.
+
+Compiling takes a second or more, so keep the model and reuse it. Declare the
+numbers that change from solve to solve, such as kinetic constants, a set
+point or gain, a feed's composition, temperature and flow, or a utility's
+inlet temperature, in :code:`PharmaPy.Parameters.Parameters`. They are inputs
+of the compiled functions and are read again by
+:code:`model.reusable_for(...)`:
+
+.. code-block:: python
+
+    from PharmaPy.Parameters import Parameters
+    from PharmaPy.TracedBackends import TracedModel
+
+    parameters = Parameters.kinetics(reactor)  # every kinetic constant
+    parameters.add('level', reactor.controller, 'target_volume')  # [m**3]
+    parameters.add('feed_conc', feed, 'mass_conc')  # [kg/m**3]
+    parameters.add('feed_flow', feed, 'vol_flow')  # [m**3/s]
+
+    reactor.compile_structure()
+    states = reactor.create_solver_init_states()
+    model = TracedModel(reactor, 0.0, states, parameters, end_time=3600.0)
+    model.rhs(0.0, states)  # each state's units per second
+    model.jac(0.0, states)
+
+    feed.updatePhase(mass_conc=new_concentration, vol_flow=new_flow)
+    reactor.compile_structure()
+    model = model.reusable_for(reactor, 0.0, states, parameters,
+                               end_time=3600.0)  # the same model
+
+Every other number is fixed when the model is compiled.
+:code:`reusable_for` compares the model with the unit at the start, at a state
+next to it, at 16 times up to :code:`end_time` and at points of the previous
+solve. If a number that was not declared has changed, it warns and compiles
+again. It cannot see a change that has no effect at any of those points;
+declare such a number.
+
+JAX is set to double precision for the whole process. QMOM with
+size-dependent growth, agglomeration and breakage kernels, and a recycle
+solved by iteration cannot be compiled and are refused
+(`issue 603 <https://github.com/PharmaPy-org/PharmaPy/issues/603>`_); solve a
+recycle with :code:`tear_mode='algebraic'`.
+
 Crystallizer initialization
 ===========================
 

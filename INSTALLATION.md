@@ -17,7 +17,8 @@ The installation commands intentionally produce different environments:
 | `python -m pip install .` | No | Core library for users |
 | `pixi install --locked` | No | Reproducible core development |
 | `pixi install -e assimulo --locked` | Yes | Solver-backed development and use |
-| `pixi install --all --locked` | Yes, in the separate `assimulo` environment | Maintainer verification of both environments |
+| `pixi install -e jax --locked` | Yes | Compiled right-hand sides with JAX; Linux only |
+| `pixi install --all --locked` | Yes, in the separate `assimulo` environment | Maintainer verification of every environment the system supports |
 
 ## Package and import names
 
@@ -118,6 +119,14 @@ The `assimulo` optional extra contains only the Cython helper used by source
 build workflows; it cannot install the current supported Assimulo release from
 PyPI.
 
+JAX, which compiles the right-hand side of the refactored vessels
+(`PharmaPy.TracedBackends`), is another optional extra. It needs Python 3.11
+or newer and works on Linux, macOS and Windows:
+
+```bash
+python -m pip install ".[jax]"
+```
+
 ## Why pixi is used
 
 pip remains the primary installation mechanism for the PharmaPy package. pixi
@@ -162,6 +171,9 @@ The available environments are:
 
 - `default`: core dependencies without Assimulo
 - `assimulo`: the full solver stack with Assimulo 3.4.3 and SUNDIALS
+- `docs`: the documentation toolchain
+- `jax`: JAX beside Assimulo, on `linux-64` only. `pixi install --all` skips
+  it on Windows; use the `jax` extra with pip there
 
 For work that requires Assimulo, install its locked environment explicitly:
 
