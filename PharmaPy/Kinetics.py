@@ -2120,11 +2120,16 @@ class CrystKinetics:
             if name != 'nucl_sec' or name in self.custom_mechanisms:
                 return False
 
-            default = np.zeros_like(self.params['nucl_sec'], dtype=float)
-            if self.reformulate_kin:
-                default[0] = np.log(eps)
+            # The comparison of np.allclose(params, default), with its
+            # default tolerances, entry by entry: on these four numbers
+            # np.allclose costs some twenty times more, and the vessels ask
+            # twice per right-hand-side evaluation.
+            prefactor = np.log(eps) if self.reformulate_kin else 0.0
+            defaults = (prefactor, 0.0, 0.0, 0.0)
 
-            return np.allclose(self.params['nucl_sec'], default)
+            return all(
+                abs(param - default) <= 1e-8 + 1e-5 * abs(default)
+                for param, default in zip(self.params['nucl_sec'], defaults))
 
         par_p, par_s, par_g, par_d = self.params.values()
 

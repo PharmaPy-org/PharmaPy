@@ -98,6 +98,51 @@ def test_get_kinetics_uses_secondary_parameters_from_vector_update():
     np.testing.assert_allclose(dissol, [0.0, 0.0])
 
 
+LOG_ZERO = np.log(np.finfo(float).eps)  # [-], stored log of a zero prefactor
+
+
+@pytest.mark.parametrize("reformulated, params, active", [
+    (False, [0.0, 0.0, 0.0, 0.0], False),
+    (False, [0.9e-8, 0.0, 0.0, 0.0], False),
+    (False, [1.1e-8, 0.0, 0.0, 0.0], True),
+    (False, [1.0, 0.0, 1.0, 1.0], True),
+    (True, [LOG_ZERO, 0.0, 0.0, 0.0], False),
+    (True, [LOG_ZERO + 3e-4, 0.0, 0.0, 0.0], False),
+    (True, [LOG_ZERO + 5e-4, 0.0, 0.0, 0.0], True),
+    (True, [0.0, 0.0, 0.0, 0.0], True),
+])
+def test_default_secondary_nucleation_is_off(reformulated, params, active):
+    """Parameters within round-off of the inactive default give no rate.
+
+    The tolerances are 1e-8 plus 1e-5 of the default: 1e-8 for a native
+    prefactor, and 3.6e-4 for the logarithm of a zero one, which is -36.04.
+    """
+    kin = _primary_growth_kinetics()
+    kin.reformulate_kin = reformulated
+    kin.params = {**kin.params, "nucl_sec": np.array(params)}
+    moments = np.full(4, 2.0)  # [-], normalized moment fixture
+
+    _, sec, _, _ = kin.get_kinetics(
+        0.5, 298.15, 0.5, moments, nucl_sec_out=True)  # [#/m**3/s]
+
+    assert (sec != 0) == active
+
+
+def test_secondary_nucleation_follows_a_parameter_change():
+    """Parameters set after an evaluation decide the next one."""
+    kin = _primary_growth_kinetics()
+    moments = np.full(4, 2.0)  # [-], normalized moment fixture
+    rates = []  # [#/m**3/s]
+
+    for prefactor in (0.0, 1.0, 0.0):
+        kin.params["nucl_sec"] = [prefactor, 0.0, 1.0, 1.0] if prefactor \
+            else [0.0, 0.0, 0.0, 0.0]
+        rates.append(kin.get_kinetics(
+            0.5, 298.15, 0.5, moments, nucl_sec_out=True)[1])
+
+    np.testing.assert_allclose(rates, [0.0, 0.4, 0.0], rtol=1e-12)
+
+
 def test_msmpr_steady_state_accepts_scalar_seed(data_path):
     """A real, positive-volume crystal population accepts a scalar seed.
 
