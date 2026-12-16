@@ -431,6 +431,36 @@ class BasePhase(ThermoPhysicalManager):
     @mass_j.setter
     @overridable_setter
     def mass_j(self, value):
+        """
+        Set the amount and composition from the species masses.
+
+        Parameters
+        ----------
+        value : array-like or None
+            Species masses [kg], shape ``(num_species,)``; species mass
+            flows [kg/s] on a stream. None leaves the phase unchanged.
+
+        Raises
+        ------
+        ValueError
+            If ``value`` does not hold one entry per species.
+        RuntimeError
+            If the total is zero or less and the phase has no composition
+            yet.
+
+        Notes
+        -----
+        A positive total sets ``mass_frac`` [-] to ``value`` divided by it
+        and ``mass`` to it. The composition comes first, because the
+        ``mass`` setter refuses a phase without one and an override of it
+        may read the density of the composition. A total of zero or less
+        sets ``mass`` to zero and keeps the last composition.
+
+        A traced total cannot be compared with zero, so both cases are
+        evaluated and ``np.where`` selects between them. A traced total of
+        zero or less on a phase without a composition gives a NaN
+        composition instead of the error, so the integrator stops on it.
+        """
 
         if value is None:
             return
@@ -442,18 +472,28 @@ class BasePhase(ThermoPhysicalManager):
 
         total_mass = value.sum()
 
-        if total_mass > 0:
+        if np.is_traced(total_mass):
 
-            self.mass = total_mass
+            holding = total_mass > 0
+            last_frac = (np.nan if self.mass_frac is None
+                         else self.mass_frac)  # [-]
+            self.mass_frac = np.where(
+                holding, value / np.where(holding, total_mass, 1.0),
+                last_frac)  # [-]
+            self.mass = np.where(holding, total_mass, 0.0)  # [kg] or [kg/s]
+
+        elif total_mass > 0:
+
             self.mass_frac = value / total_mass
+            self.mass = total_mass
 
         else:
 
-            # Preserve composition information for zero inventory states
-            self.mass = np.float64(0.0)
-
             if self.mass_frac is None:
                 raise RuntimeError("Cannot assign zero mass_j without an existing composition")
+
+            # Preserve composition information for zero inventory states
+            self.mass = np.float64(0.0)
 
 
     @overridable_property
@@ -463,6 +503,25 @@ class BasePhase(ThermoPhysicalManager):
     @mass.setter
     @overridable_setter
     def mass(self, value):
+        """
+        Set the amount as a total mass.
+
+        Parameters
+        ----------
+        value : float or None
+            Total mass [kg]; mass flow [kg/s] on a stream. None leaves the
+            phase unchanged.
+
+        Raises
+        ------
+        RuntimeError
+            If the phase has no composition yet.
+
+        Notes
+        -----
+        A number is stored as ``numpy.float64``. A traced mass has no number
+        to convert and is stored as it is.
+        """
 
         if value is None:
             return
@@ -470,6 +529,9 @@ class BasePhase(ThermoPhysicalManager):
         if self.mass_frac is None:
             raise RuntimeError("Cannot set mass before composition is defined")
 
+        if np.is_traced(value):
+            self._mass = value  # [kg] or [kg/s]
+            return
 
         self._mass = np.float64(value)
 
@@ -484,10 +546,34 @@ class BasePhase(ThermoPhysicalManager):
     @mass_frac.setter
     @overridable_setter
     def mass_frac(self,value):
+        """
+        Set the composition as mass fractions.
+
+        Parameters
+        ----------
+        value : array-like or None
+            Species mass fractions [-], shape ``(num_species,)``, summing to
+            one. None leaves the phase unchanged.
+
+        Raises
+        ------
+        ValueError
+            If ``value`` does not sum to one within the default tolerances
+            of ``numpy.isclose``.
+
+        Notes
+        -----
+        A copy of ``value`` is stored. A traced composition cannot raise:
+        if it does not sum to one, every fraction is stored as NaN instead,
+        so the integrator stops on it.
+        """
 
         value=np.asarray(value,dtype=float)
 
-        if not np.isclose(value.sum(),1):
+        if np.is_traced(value):
+            value = np.where(np.isclose(value.sum(), 1), value, np.nan)  # [-]
+
+        elif not np.isclose(value.sum(),1):
             raise ValueError(
                 "mass_frac must sum to one"
             )
@@ -1020,6 +1106,12 @@ class BasePhase(ThermoPhysicalManager):
             fraction is at or below the zero sentinel ``eps`` in every row and
             that has no heat-capacity polynomial for the phase gets exact zeros
             in both arrays.
+
+        Notes
+        -----
+        A trace cannot ask whether any species is absent, so traced
+        fractions always go through ``np.where``, which leaves their values
+        unchanged when none is.
         """
         if self.mass_frac is None:
             return None, None
@@ -1038,7 +1130,7 @@ class BasePhase(ThermoPhysicalManager):
             return self.mass_frac, self.mole_frac
         sentinel = np.atleast_2d(mass_frac <= eps).all(axis=0)  # [-]
         absent = sentinel & np.isnan(rows).any(axis=1)
-        if not absent.any():
+        if not np.is_traced(absent) and not absent.any():
             return self.mass_frac, self.mole_frac
         return (
             np.where(absent, 0.0, mass_frac),
