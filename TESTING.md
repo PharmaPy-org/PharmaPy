@@ -46,6 +46,28 @@ Assimulo test job is intentionally informational and independent of that
 two-platform matrix, so failures in the external solver stack do not block core
 tests and its Linux signal is still reported if another platform fails.
 
+## JAX tests
+
+The tests marked `jax` compile the right-hand side of every refactored vessel
+form and compare it with the numeric code. They fail when an edit breaks the
+rules of `AGENTS.md`, "Traceable right-hand-side code". Without JAX their
+modules are skipped when pytest collects them. On Linux:
+
+```bash
+pixi run -e jax test-jax
+```
+
+conda-forge has no `jaxlib` for Windows, so there is no locked environment for
+it. Install JAX from PyPI into a separate environment instead, with Python
+3.11 or newer:
+
+```bash
+python -m pip install -e ".[test,jax]"
+python -m pytest -m jax
+```
+
+CI runs this lane on Linux. Like the Assimulo lane it is informational.
+
 ## Real cyipopt parameter-estimation tests
 
 The optional optimizer regressions exercise real IPOPT solves for correlated

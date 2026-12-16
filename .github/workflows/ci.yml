@@ -38,7 +38,7 @@ jobs:
 
       - name: Verify optional backends are absent from the core lane
         run: |
-          python -c "import importlib.util; present = [name for name in ('assimulo', 'cyipopt') if importlib.util.find_spec(name) is not None]; assert not present, f'{present} belong only in explicit optional-backend lanes'"
+          python -c "import importlib.util; present = [name for name in ('assimulo', 'cyipopt', 'jax') if importlib.util.find_spec(name) is not None]; assert not present, f'{present} belong only in explicit optional-backend lanes'"
 
       - name: Collect tests
         run: python -m pytest --collect-only
@@ -119,3 +119,26 @@ jobs:
 
       - name: Run Assimulo-marked tests
         run: pixi run -e assimulo test-assimulo
+
+  integration-jax:
+    name: JAX tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Set up locked JAX environment
+        uses: prefix-dev/setup-pixi@v0.10.0
+        with:
+          pixi-version: v0.74.0
+          manifest-path: pyproject.toml
+          environments: jax
+          locked: true
+          cache: true
+          cache-write: false
+
+      - name: Run JAX-marked tests
+        run: pixi run -e jax test-jax

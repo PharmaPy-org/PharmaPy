@@ -34,11 +34,22 @@ numeric branch is kept unchanged beside its traced alternative.
 This module never imports JAX. A tracer can only exist once something else
 has imported JAX, so in a process without JAX ``is_traced`` is always
 ``False``, the helpers take their NumPy branch, and JAX need not be
-installed. Building a trace is not part of this module: the NumPy functions
-found here do not accept tracers, so a backend that traces the right-hand
-side must send them to ``jax.numpy`` while it records (#588).
+installed.
+
+Building a trace needs two more pieces, which only the code that records one
+(``PharmaPy.TracedBackends``) uses:
+
+- ``tracing_at``. The NumPy functions found here do not accept tracers.
+  Inside this context each of them is replaced by a dispatcher, which calls
+  the function of the same name in ``jax.numpy`` when an argument is traced
+  and NumPy's own otherwise. On leaving it they are NumPy's own again.
+- ``time_inputs``. A function of time alone, such as a temperature profile,
+  is called as ``np.of_time(function, time)``. One that a trace cannot look
+  inside is evaluated on the number and its values passed to the recorded
+  function as inputs.
 """
 
+import functools as _functools
 import sys as _sys
 
 import numpy as _np
@@ -284,7 +295,8 @@ def __getattr__(name):
     Python calls this only for a name the module does not hold yet. The
     NumPy object is stored in the module's namespace, so later lookups of
     ``name`` find it there, at the cost of a lookup on ``numpy``, and never
-    come back here.
+    come back here. A function is also registered with its dispatcher, which
+    takes its place while a trace is being built (``tracing_at``).
 
     Parameters
     ----------
@@ -295,7 +307,7 @@ def __getattr__(name):
     -------
     object
         ``getattr(numpy, name)``: NumPy's own function, class, constant or
-        submodule.
+        submodule. Inside ``tracing_at``, a function's dispatcher instead.
 
     Raises
     ------
@@ -312,6 +324,397 @@ def __getattr__(name):
             f"module {__name__!r} has no attribute {name!r}")
 
     attr = getattr(_np, name)
+
+    if callable(attr) and not isinstance(attr, type):
+        _functions[name] = (attr, _dispatcher(name, attr))
+        attr = _functions[name][_open_traces > 0]
+
     globals()[name] = attr
 
     return attr
+
+
+# ---------------------------------------------------------------------
+# Building a trace
+# ---------------------------------------------------------------------
+
+# name -> (NumPy's function, its dispatcher), for every function looked up.
+_functions = {}
+
+# How many ``tracing_at`` contexts are open.
+_open_traces = 0
+
+# Time [s] at which ``of_time`` evaluates a function the trace cannot follow,
+# to learn the shape of its result. Set by ``tracing_at``.
+_probe_time = 0.0  # [s]
+
+# The ``time_inputs`` context in force, or None; see ``of_time``.
+_inputs = None
+
+
+def _dispatcher(name, numpy_function):
+    """
+    Return a stand-in for a NumPy function that also accepts tracers.
+
+    Parameters
+    ----------
+    name : str
+        Name of the function, the same in NumPy and in ``jax.numpy``.
+    numpy_function : callable
+        NumPy's own function.
+
+    Returns
+    -------
+    callable
+        Calls ``jax.numpy``'s function when an argument is, or holds, a
+        traced array, and ``numpy_function`` otherwise.
+    """
+    @_functools.wraps(numpy_function)
+    def dispatch(*args, **kwargs):
+        if is_traced(args) or (kwargs and is_traced(kwargs)):
+            return getattr(_jnp(), name)(*args, **kwargs)
+
+        return numpy_function(*args, **kwargs)
+
+    return dispatch
+
+
+def _install(dispatching):
+    """
+    Put every function looked up so far, or its dispatcher, in the module.
+
+    Parameters
+    ----------
+    dispatching : bool
+        ``True`` installs the dispatchers, ``False`` NumPy's own functions.
+    """
+    namespace = globals()
+
+    for name, pair in _functions.items():
+        namespace[name] = pair[dispatching]
+
+
+class tracing_at:
+    """
+    Context in which the right-hand side can be recorded by a tracer.
+
+    Inside it the NumPy functions of this module dispatch traced arguments to
+    ``jax.numpy``; on leaving it, also through an exception, they are NumPy's
+    own objects again. Contexts may nest. Numbers give the same results
+    inside and outside, so code running in another thread meanwhile is only
+    slowed down.
+
+    Only recording needs this. Running the recorded function does not go
+    through the Python objects again.
+
+    Parameters
+    ----------
+    time : float
+        Time [s] at which ``of_time`` evaluates the functions of time that
+        the trace cannot follow, to learn the shapes of their results. The
+        start of the run is always a valid choice.
+    """
+
+    def __init__(self, time):
+        self.time = float(time)  # [s]
+        self._previous = None  # [s], probe time of the enclosing context
+
+    def __enter__(self):
+        """
+        Install the dispatchers and the probe time.
+
+        Returns
+        -------
+        tracing_at
+            This context.
+        """
+        global _probe_time, _open_traces
+
+        self._previous = _probe_time
+        _probe_time = self.time
+        _open_traces += 1
+
+        if _open_traces == 1:
+            _install(dispatching=True)
+
+        return self
+
+    def __exit__(self, *exc):
+        """
+        Put NumPy's functions and the previous probe time back.
+
+        Parameters
+        ----------
+        *exc : tuple
+            Exception type, value and traceback, all ``None`` without one.
+
+        Returns
+        -------
+        bool
+            ``False``: an exception carries on.
+        """
+        global _probe_time, _open_traces
+
+        _probe_time = self._previous
+        _open_traces -= 1
+
+        if _open_traces == 0:
+            _install(dispatching=False)
+
+        return False
+
+
+def _flatten(tree):
+    """
+    Split nested dicts, lists and tuples into their leaves and a structure.
+
+    Parameters
+    ----------
+    tree : object
+        A number, an array, ``None``, or nested dicts, lists and tuples of
+        them, in any units.
+
+    Returns
+    -------
+    leaves : list
+        The numbers and arrays, in order; ``None`` is not a leaf.
+    structure : object
+        What ``_unflatten`` needs to rebuild ``tree`` from its leaves.
+
+    Notes
+    -----
+    Written out rather than taken from ``jax.tree_util``, which sorts dict
+    keys: inlet values are keyed by tuples holding a ``PhaseRef``, and those
+    have no order.
+    """
+    if tree is None:
+        return [], None
+
+    if isinstance(tree, dict):
+        keys = tuple(tree)
+        items = list(tree.values())
+        kind = dict
+    elif isinstance(tree, (list, tuple)):
+        keys = None
+        items = tree
+        kind = type(tree)
+    else:
+        return [tree], "leaf"
+
+    parts = [_flatten(item) for item in items]
+    leaves = [leaf for part in parts for leaf in part[0]]
+
+    return leaves, (kind, keys, tuple(part[1] for part in parts),
+                    tuple(len(part[0]) for part in parts))
+
+
+def _unflatten(leaves, structure):
+    """
+    Rebuild what ``_flatten`` took apart, with other leaves.
+
+    Parameters
+    ----------
+    leaves : list
+        As many leaves as ``_flatten`` returned, in the same order.
+    structure : object
+        The structure ``_flatten`` returned.
+
+    Returns
+    -------
+    object
+        Nested dicts, lists and tuples holding ``leaves``.
+    """
+    if structure is None:
+        return None
+
+    if structure == "leaf":
+        return leaves[0]
+
+    kind, keys, structures, sizes = structure
+    items = []
+    start = 0
+
+    for part, size in zip(structures, sizes):
+        items.append(_unflatten(leaves[start:start + size], part))
+        start += size
+
+    return dict(zip(keys, items)) if kind is dict else kind(items)
+
+
+def of_time(function, time):
+    """
+    Return ``function(time)`` for a function of time alone.
+
+    Parameters
+    ----------
+    function : callable
+        ``function(time)``, with the time [s], returning a number, an array,
+        or nested dicts, lists and tuples of them, in any units. It must not
+        read the state of the vessel.
+    time : float or traced array
+        Time [s].
+
+    Returns
+    -------
+    object
+        ``function(time)``; under a trace, the same structure holding traced
+        values.
+
+    Raises
+    ------
+    RuntimeError
+        If a trace cannot follow ``function`` and no ``time_inputs`` context
+        is open to pass its values in.
+
+    Notes
+    -----
+    A function that a trace can follow, such as a constant or arithmetic on
+    the time, is recorded like the rest of the model. Temperature profiles
+    and recorded upstream trajectories are usually ordinary Python (``if
+    time < switch``, an interpolant), which raises on a traced time. Since
+    they do not depend on the state, nothing is lost by evaluating them on
+    the number before each call: ``time_inputs`` makes their values inputs of
+    the recorded function. Only a derivative with respect to time is then no
+    longer exact.
+    """
+    if not is_traced(time):
+        return function(time)
+
+    try:
+        return function(time)
+    except Exception:
+        # Whatever stopped the trace, the function is evaluated on a number
+        # next, where a genuine error is raised again.
+        pass
+
+    if _inputs is None:
+        raise RuntimeError(
+            f"{getattr(function, '__qualname__', function)!r} cannot be "
+            "evaluated on a traced time, and no xp.time_inputs context is "
+            "open to pass its values in.")
+
+    return _inputs.stand_in(function)
+
+
+class time_inputs:
+    """
+    Context that turns functions of time into inputs of a recorded function.
+
+    Concerns the functions ``of_time`` meets that a trace cannot follow.
+    Calling back into Python from the compiled function would cost about
+    0.2 ms per call, more than many right-hand sides take. The model is
+    recorded twice instead:
+
+    1. ``time_inputs(record=[])`` notes the shapes of each such function's
+       result, in the order they are met. Its value at the probe time stands
+       in for it; only the shapes matter in this pass.
+    2. ``time_inputs(supply=[...])`` hands out the traced arguments of the
+       recorded function, in the same order, and collects the functions
+       themselves in ``functions``, to be evaluated on the number before each
+       call.
+
+    Parameters
+    ----------
+    record : list, optional
+        Receives one list of shapes (tuples of int) per function met.
+    supply : list of traced array, optional
+        Values to hand out, one per number or array, in the units of the
+        functions that will provide them.
+    evaluate : callable, optional
+        ``evaluate(function, time)``, used to evaluate a function at the
+        probe time [s]. By default ``function(time)``. A caller whose model
+        holds traced values outside the state, such as declared parameters,
+        puts numbers back for the call here.
+
+    Attributes
+    ----------
+    functions : list of callable
+        The functions met while supplying, in order.
+    used : int
+        How many of the supplied values have been handed out.
+    """
+
+    def __init__(self, record=None, supply=None, evaluate=None):
+        self.record = record
+        self.supply = supply
+        self.evaluate = evaluate
+        self.functions = []
+        self.used = 0
+        self._previous = None
+
+    def stand_in(self, function):
+        """
+        Return the values that stand in for one function's result.
+
+        Parameters
+        ----------
+        function : callable
+            Function of time [s] that a trace cannot follow.
+
+        Returns
+        -------
+        object
+            The structure ``function`` returns, holding its values at the
+            probe time while recording, or supplied traced values.
+
+        Raises
+        ------
+        RuntimeError
+            If more values are asked for than were supplied, because the
+            model met other functions of time than when it was recorded.
+        """
+        template = (function(_probe_time) if self.evaluate is None
+                    else self.evaluate(function, _probe_time))
+        leaves, structure = _flatten(template)
+
+        if self.record is not None:
+            self.record.append([_np.shape(leaf) for leaf in leaves])
+            return template
+
+        start = self.used
+        self.used += len(leaves)
+
+        if self.used > len(self.supply):
+            raise RuntimeError(
+                "The trace met more functions of time than when they were "
+                "recorded, so they cannot be passed in as inputs.")
+
+        self.functions.append(function)
+
+        return _unflatten(list(self.supply[start:self.used]), structure)
+
+    def __enter__(self):
+        """
+        Make this the context ``of_time`` uses.
+
+        Returns
+        -------
+        time_inputs
+            This context.
+        """
+        global _inputs
+
+        self._previous = _inputs
+        _inputs = self
+
+        return self
+
+    def __exit__(self, *exc):
+        """
+        Put the previous context back.
+
+        Parameters
+        ----------
+        *exc : tuple
+            Exception type, value and traceback, all ``None`` without one.
+
+        Returns
+        -------
+        bool
+            ``False``: an exception carries on.
+        """
+        global _inputs
+
+        _inputs = self._previous
+
+        return False

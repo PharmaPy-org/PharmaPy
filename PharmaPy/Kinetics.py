@@ -11,7 +11,8 @@ from typing import Optional, Tuple, Union
 
 from PharmaPy import xp as np
 from PharmaPy.Commons import get_permutation_indexes
-from PharmaPy.Errors import PharmaPyTypeError, PharmaPyValueError
+from PharmaPy.Errors import (PharmaPyNonImplementedError, PharmaPyTypeError,
+                             PharmaPyValueError)
 
 gas_ct = 8.314  # J/mol/K
 eps = np.finfo(float).eps  # machine-epsilon floor for singularities
@@ -37,8 +38,79 @@ REACTION_ARROW_PATTERN = re.compile(
 ZERO_KEQ_REPLACEMENT = 1e20  # [Keq units], concentration basis of each raw reaction
 
 
+def _power_from_zero(base, exponent):
+    """
+    Return ``base ** exponent`` with a finite derivative at a zero base.
+
+    Parameters
+    ----------
+    base : traced array
+        Non-negative base, in any units.
+    exponent : float or traced array
+        Exponent [-].
+
+    Returns
+    -------
+    traced array
+        ``base ** exponent`` [units of base ** exponent], the same value as
+        the power itself, also at zero.
+
+    Notes
+    -----
+    Secondary nucleation goes as ``(kv * mu_3) ** s_2``. Where there are no
+    crystals yet an order ``s_2`` below one gives that power an infinite
+    slope, and JAX then returns NaN in the whole column of the Jacobian,
+    because it multiplies the infinity by the zero slope of mu_3. Taking the
+    power of 1 where the base is not positive gives the derivative zero
+    there, which is also the slope a solver sees while the crystals are
+    absent.
+    """
+    positive = base > 0
+    return np.where(positive, np.where(positive, base, 1.0) ** exponent,
+                    np.power(0.0, exponent))
+
+
 def cryst_mechanism(sup_sat, moms, temp, temp_ref, params, reformulate, kv,
                     order):
+    """
+    Return one crystallization rate from its power law.
+
+    Parameters
+    ----------
+    sup_sat : float or numpy.ndarray
+        Signed driving force, as ``CrystKinetics._driving_force`` returns it:
+        (c - c_sat)/c_sat [-], or c - c_sat [kg/m**3] for absolute kinetics.
+    moms : numpy.ndarray
+        Moments [m**k/m**3 of slurry], shape ``(num_mom,)`` or
+        ``(num_times, num_mom)``; read for secondary nucleation only.
+    temp : float or numpy.ndarray
+        Temperature [K].
+    temp_ref : float
+        Reference temperature of the reformulated Arrhenius law [K].
+    params : sequence of float
+        ``(k, E, order)`` with k in the units of the rate, E [J/mol] and the
+        order [-], or the logarithmic pair of ``transform_params`` [-] and
+        the order; four entries ``(k, E, s_1, s_2)`` for secondary
+        nucleation. Entries past the third of a growth law are not used here.
+    reformulate : bool
+        Whether ``params`` holds the logarithmic pair.
+    kv : float
+        Volumetric shape factor of the crystals [-].
+    order : int
+        Order k of the moment that drives secondary nucleation [-].
+
+    Returns
+    -------
+    float or numpy.ndarray
+        The rate, with the sign of ``sup_sat``: [#/(m**3 s)] for nucleation,
+        [um/s] for growth and dissolution.
+
+    Notes
+    -----
+    A traced moment raises the crystals' term to its power with
+    ``_power_from_zero``, so that the exact derivative stays finite without
+    crystals.
+    """
     sec = False
     if len(params)==4:
         phi_1, phi_2, exp, s_2 = params
@@ -70,7 +142,11 @@ def cryst_mechanism(sup_sat, moms, temp, temp_ref, params, reformulate, kv,
 
         elif moms.ndim == 2:
             mom= np.maximum(0, moms[:, order]) # for matrix
-        kinetic_term *= (mom * kv)**s_2
+
+        if np.is_traced((mom, s_2)):
+            kinetic_term = kinetic_term * _power_from_zero(mom * kv, s_2)
+        else:
+            kinetic_term *= (mom * kv)**s_2
 
     return kinetic_term
 
@@ -1114,9 +1190,9 @@ class RxnKinetics:
             order_map = self.order_map
             if self.elem_flag:
                 if fit_paramsf:
-                    params_f = np.zeros_like(self.stoich_matrix,
-                                             dtype=np.float64)  # [-]
-                    params_f[self.order_map] = params[self.num_paramsk:]
+                    params_f = np.set_at(
+                        np.zeros_like(self.stoich_matrix, dtype=np.float64),
+                        self.order_map, params[self.num_paramsk:])  # [-]
             else:
                 params_f = np.asarray(params[self.num_paramsk:])
                 params_f = params_f.reshape(self.params_f_shape)
@@ -1345,6 +1421,12 @@ class RxnKinetics:
             where m_i is the total forward order. Shape (n_rxns,) for a scalar
             state or (n_times, n_rxns) for a concentration batch; vector
             temperatures must be paired with 2-D concentrations.
+
+        Notes
+        -----
+        An equilibrium constant that underflows to zero is replaced by
+        ``ZERO_KEQ_REPLACEMENT``. A traced one cannot index the array, so
+        ``np.where`` replaces it.
         """
         is_product = self.stoich_prod > 0
         orders = abs(is_product * self.stoich_prod)  # [-]
@@ -1355,7 +1437,11 @@ class RxnKinetics:
             deltah_rxn = self.delta_hrxn  # [J/mol_rxn], raw reaction basis
         keq_temp = self.equil_term(temp, deltah_rxn)
 
-        keq_temp[keq_temp == 0] = ZERO_KEQ_REPLACEMENT
+        if np.is_traced(keq_temp):
+            keq_temp = np.where(keq_temp == 0, ZERO_KEQ_REPLACEMENT,
+                                keq_temp)  # [Keq units]
+        else:
+            keq_temp[keq_temp == 0] = ZERO_KEQ_REPLACEMENT
 
         # Forward term
         f_term = self.elem_f_model(conc, self.params_f)
@@ -1364,7 +1450,9 @@ class RxnKinetics:
         if conc.ndim == 1:
             r_term = np.zeros(self.num_rxns)
             for ind in range(self.num_rxns):
-                r_term[ind] = np.prod(conc**(orders[ind])) / keq_temp[ind]
+                r_term = np.set_at(
+                    r_term, ind,
+                    np.prod(conc**(orders[ind])) / keq_temp[ind])
         else:
             r_term = np.zeros((n_conc, self.num_rxns))
             for ind in range(self.num_rxns):
@@ -2122,7 +2210,10 @@ class CrystKinetics:
         one regime, split at zero as for a scalar state. Each mechanism sees
         the driving force of its own regime and zero in the other, so a
         discarded rate stays finite. A custom mechanism is then called in
-        both regimes. A trace caches nothing for deriv_cryst.
+        both regimes. A trace caches nothing for deriv_cryst. Traced
+        secondary-nucleation parameters (declared ones, see
+        ``PharmaPy.Parameters``) cannot say whether they are the inactive
+        default, so ``np.where`` drops the rate where they are.
         """
         conc_array = np.asarray(conc)  # [kg/m**3]
         if conc_array.ndim == 0:
@@ -2136,11 +2227,25 @@ class CrystKinetics:
         sup_sat = self._driving_force(conc_target, conc_sat)  # [-] or [kg/m**3]
 
         def is_default_secondary(name):
-            """Return whether secondary nucleation is the inactive default."""
+            """
+            Return whether secondary nucleation is the inactive default.
+
+            Parameters
+            ----------
+            name : str
+                Mechanism name; False for any but ``'nucl_sec'``.
+
+            Returns
+            -------
+            bool or traced array
+                Whether the parameters are those of an omitted mechanism;
+                traced when the parameters are.
+            """
             if name != 'nucl_sec' or name in self.custom_mechanisms:
                 return False
 
-            default = np.zeros_like(self.params['nucl_sec'], dtype=float)
+            # A NumPy array whatever the parameters are, so it can be written.
+            default = np.zeros(len(self.params['nucl_sec']))
             if self.reformulate_kin:
                 default[0] = np.log(eps)
 
@@ -2167,7 +2272,9 @@ class CrystKinetics:
                 is_dissolution = name == 'dissolution'
                 sup_mech = sup_dissol if is_dissolution else sup_growth
 
-                if is_default_secondary(name):
+                inactive = is_default_secondary(name)
+
+                if not np.is_traced(inactive) and inactive:
                     mechs[name] = 0
                     continue
 
@@ -2180,6 +2287,9 @@ class CrystKinetics:
                         sup_mech, moments, temp, self.temp_ref,
                         self.params[name], self.reformulate_kin, kv_cry,
                         self.mu_sec_nucl)
+
+                if np.is_traced(inactive):
+                    rate = np.where(inactive, 0.0, rate)
 
                 # [#/m**3/s] for nucleation, [um/s] for growth, dissolution
                 mechs[name] = (np.where(growing, 0.0, rate) if is_dissolution
@@ -2410,6 +2520,13 @@ class CrystKinetics:
             one. With either of them zero the factor is exactly one and the
             growth rate is size independent, as it is for a three-entry law.
 
+        Raises
+        ------
+        PharmaPyNonImplementedError
+            If alpha and beta are traced, that is, declared as parameters of
+            a compiled model (``PharmaPy.Parameters``). The answer picks the
+            equations, so it cannot depend on a value known only later.
+
         Notes
         -----
         Growth entries past the first three are alpha [-] and beta [1/um],
@@ -2425,7 +2542,18 @@ class CrystKinetics:
         size_factor = np.asarray(self.params['growth'],
                                  dtype=float)[3:5]  # alpha [-], beta [1/um]
 
-        return bool(size_factor.size and np.all(size_factor != 0))
+        if not size_factor.size:
+            return False
+
+        if np.is_traced(size_factor):
+            raise PharmaPyNonImplementedError(
+                'The growth parameters hold alpha and beta and are declared '
+                'as inputs of a compiled model. A moment form chooses its '
+                'equations by whether they are zero, which is not known when '
+                'the model is compiled. Give a three-entry growth law, use '
+                'OneDFVMMechanism, or leave these kinetics undeclared.')
+
+        return bool(np.all(size_factor != 0))
 
     def supports(self, mechanism):
         """Whether any of the named mechanisms has a nonzero parameter.

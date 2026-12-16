@@ -29,6 +29,13 @@ Contributors who need IPOPT parameter estimation may install `cyipopt` from
 conda-forge in a separate environment; PharmaPy does not currently provide a
 locked cyipopt feature or pip extra.
 
+JAX is optional and compiles the right-hand side of the refactored vessels
+(`PharmaPy.TracedBackends`). Nothing else imports it. It is the pip extra
+`jax` and the pixi feature and environment `jax`. That environment is locked
+for `linux-64` only, because conda-forge has no `jaxlib` for `win-64`; on
+Windows the extra installs the wheels from PyPI. It also holds Assimulo
+3.4.3, whose build needs NumPy 1.26, so the lock resolves to JAX 0.7.1.
+
 `pyclapeyron`, `JuliaCall`, and a compatible Julia 1.10 runtime are optional
 prototype dependencies used only by the exploratory
 `PharmaPy._clapeyron_density.single_phase_density` helper (#353). They are
@@ -40,9 +47,9 @@ environment following
 
 pixi is the recommended developer/CI environment manager: its `[tool.pixi]`
 configuration in `pyproject.toml` provides a `default` (core, Assimulo-free),
-an `assimulo` (full backend), and a `docs` (documentation toolchain)
-environment backed by a committed `pixi.lock`,
-which is this repository's locked, reproducible way to obtain the conda-forge
+an `assimulo` (full backend), a `docs` (documentation toolchain), and a `jax`
+(JAX beside Assimulo, `linux-64` only) environment backed by a committed
+`pixi.lock`, which is this repository's locked, reproducible way to obtain the conda-forge
 solver stack. `[project]` remains the source of truth for pip users under the
 `pharmapy-sim` distribution name; the Python import remains `PharmaPy`. The pixi
 dependency bounds mirror the core project metadata and must stay synchronized.
@@ -70,6 +77,10 @@ optional extra.
   pinned in pip metadata because that release is not available from PyPI.
   Dependabot intentionally ignores Assimulo updates and Cython major-version
   updates until a broader solver stack is verified.
+
+- `jax>=0.7.1`: kept in the `jax` optional extra. The lower bound is the
+  oldest release the compiled right-hand side was tested with. JAX 0.7.1
+  needs Python 3.11, so pip refuses this extra on Python 3.9 and 3.10.
 
 ## Documentation dependencies
 

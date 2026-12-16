@@ -52,6 +52,10 @@ dependencies = [
 assimulo = [
     "cython>=0.29,<3",
 ]
+# JAX 0.7.1 needs Python 3.11; pip refuses the extra on 3.9 and 3.10.
+jax = [
+    "jax>=0.7.1",
+]
 test = [
     "pytest",
 ]
@@ -102,6 +106,11 @@ PharmaPy = [
 # A third environment, `docs`, reproduces the documentation build that the
 # Sphinx docs CI job and Read the Docs run.
 #
+# A fourth, `jax`, runs the tests that compile a right-hand side (`-m jax`),
+# with Assimulo beside JAX. It is linux-64 only, because conda-forge has no
+# jaxlib for win-64. On Windows install the `jax` extra with pip instead; see
+# TESTING.md.
+#
 # linux-64 and win-64 are locked and tested. Maintainers on other systems
 # should add their platform to `[tool.pixi.workspace].platforms`, regenerate
 # the lock, and verify both test lanes there (Assimulo 3.4.3 is also available
@@ -135,6 +144,20 @@ pharmapy-sim = { path = ".", editable = true }
 assimulo = "3.4.3.*"
 cython = ">=0.29,<3"
 
+# JAX for the compiled right-hand side. The bound mirrors the
+# `[project.optional-dependencies].jax` extra. No win-64: see above.
+[tool.pixi.feature.jax]
+platforms = ["linux-64"]
+
+[tool.pixi.feature.jax.dependencies]
+jax = ">=0.7.1"
+# JAX's ml_dtypes 0.7.0 is built for NumPy 2 and fails to import beside the
+# NumPy 1.26 that Assimulo brings, though its metadata allows it.
+ml_dtypes = "<0.6"
+
+[tool.pixi.feature.jax.tasks]
+test-jax = "pytest -m jax"
+
 [tool.pixi.feature.test.dependencies]
 pytest = "*"
 
@@ -164,13 +187,14 @@ sphinxcontrib-bibtex = ">=2.6"
 [tool.pixi.feature.docs.tasks]
 docs = "sphinx-build -W --keep-going -b html doc/online_docs site"
 
-# `docs` gets its own solve group so adding the documentation toolchain cannot
-# move the package versions resolved for the tested `default` and `assimulo`
-# environments.
+# `docs` and `jax` get their own solve groups so adding the documentation
+# toolchain or JAX cannot move the package versions resolved for the tested
+# `default` and `assimulo` environments.
 [tool.pixi.environments]
 default = { features = ["test"], solve-group = "default" }
 assimulo = { features = ["assimulo", "test", "workshop"], solve-group = "assimulo" }
 docs = { features = ["docs"], solve-group = "docs" }
+jax = { features = ["jax", "assimulo", "test"], solve-group = "jax" }
 
 # Convenience tasks. `pixi run test` is the core lane; `pixi run -e assimulo
 # test-assimulo` exercises the solver-backed integration tests.

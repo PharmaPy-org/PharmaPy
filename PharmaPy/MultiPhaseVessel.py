@@ -1465,16 +1465,22 @@ class MultiPhaseVessel():
             Utility inlet temperature [K].
         mass_flow : float
             Utility mass flow rate [kg/s].
+
+        Notes
+        -----
+        The values of a ``DynamicInlet`` depend on the time alone, so they go
+        through ``np.of_time`` and a traced time works.
         """
         if getattr(self.Utility, "DynamicInlet", None) is not None:
-            utility_inputs = self.Utility.get_inputs(float(time))
+            utility_inputs = np.of_time(
+                lambda now: self.Utility.get_inputs(float(now)), time)
             return (
-                float(utility_inputs["temp_in"]),  # [K]
-                float(utility_inputs["mass_flow"]),  # [kg/s]
+                np.as_float(utility_inputs["temp_in"]),  # [K]
+                np.as_float(utility_inputs["mass_flow"]),  # [kg/s]
             )
         return (
-            float(self.Utility.temp_in),  # [K]
-            float(self.Utility.mass_flow),  # [kg/s]
+            np.as_float(self.Utility.temp_in),  # [K]
+            np.as_float(self.Utility.mass_flow),  # [kg/s]
         )
 
     @staticmethod
@@ -1839,6 +1845,20 @@ class MultiPhaseVessel():
     def _evaluate_inlet_trajectories(self, time):
         """Upstream inlet values at this time, or None if every feed is static.
 
+        Parameters
+        ----------
+        time : float
+            Time [s].
+
+        Returns
+        -------
+        dict or None
+            ``{(connection number, PhaseRef): {field: value}}``, each value in
+            its field's units, as ``_inlet_values_at`` gives them; None when
+            no feed depends on the time.
+
+        Notes
+        -----
         Connections faithfully records an upstream unit's outlet trajectory
         on the stream it hands over, but nothing here ever read it, so a
         downstream continuous unit ran on the upstream's *final* composition
@@ -1849,8 +1869,12 @@ class MultiPhaseVessel():
         time_upstream as class attributes, so reading them off the wrapper
         always yields None. And this runs twice per right-hand side
         evaluation, so the result is cached per time -- interpolate_inputs
-        builds a fresh interpolant per key per call.
+        builds a fresh interpolant per key per call. A traced time has no
+        value to cache on, so it goes to ``_inlet_trajectories_traced``.
         """
+        if np.is_traced(time):
+            return self._inlet_trajectories_traced(time)
+
         cached = self._inlet_traj_cache
 
         if cached is not None and cached[0] == time:
@@ -1883,6 +1907,80 @@ class MultiPhaseVessel():
         self._inlet_traj_cache = (time, out)
 
         return out
+
+    def _inlet_trajectories_traced(self, time):
+        """
+        Return the upstream inlet values at a traced time.
+
+        Parameters
+        ----------
+        time : traced array
+            Time [s].
+
+        Returns
+        -------
+        dict or None
+            As ``_evaluate_inlet_trajectories`` returns it, holding traced
+            values.
+
+        Notes
+        -----
+        The same search, without the cache, which compares times.
+        """
+        out = None
+
+        for connection_num, connection in enumerate(self.inlet_connections):
+
+            for mapping in connection.phase_mappings:
+
+                inner = connection.stream.get_phase_from_ref(
+                    mapping.source_phaseref)
+
+                values = self._inlet_values_traced(inner, time)
+
+                if values is None:
+                    values = self._inlet_values_traced(connection.stream,
+                                                       time)
+
+                if values is None:
+                    continue
+
+                out = {} if out is None else out
+                out[(connection_num, mapping.source_phaseref)] = values
+
+        return out
+
+    def _inlet_values_traced(self, source, time):
+        """
+        Return one feed's inlet values at a traced time.
+
+        Parameters
+        ----------
+        source : BaseStream or MixedStream
+            The feed, or the phase of it that carries its trajectory.
+        time : traced array
+            Time [s].
+
+        Returns
+        -------
+        dict or None
+            ``{field: value}`` as ``_inlet_values_at`` returns it, or None
+            for a static feed.
+
+        Notes
+        -----
+        A recorded trajectory and a time profile depend on the time alone, so
+        ``np.of_time`` evaluates them. An inlet coupled to another vessel
+        (``ConcurrentVessel.CoupledInlet``, marked by ``follows_state``)
+        depends on that vessel's traced state instead and is traced with it.
+        """
+        dynamic = getattr(source, "DynamicInlet", None)
+
+        if getattr(dynamic, "follows_state", False):
+            return self._inlet_values_at(source, time)
+
+        return np.of_time(lambda now: self._inlet_values_at(source, now),
+                          time)
 
     def invalidate_inlet_cache(self):
         """
@@ -3984,6 +4082,12 @@ class MultiPhaseVessel():
             Integration time [s].
         completed_state : dict
             Solver and derived states keyed by ``StateKey``.
+
+        Notes
+        -----
+        Also sets the utility's outlet temperature ``temp_out`` [K] when the
+        utility flows. Nothing in the balances reads it. A traced flow
+        cannot be compared with zero, so a trace leaves ``temp_out`` alone.
         """
         if not self.has_utility_balance:
             return
@@ -3993,7 +4097,8 @@ class MultiPhaseVessel():
 
         qdot = self.get_heat_transfer_rate(temp, temp_ht)  # [W]
 
-        if mass_flow_ht > 0 and getattr(self.Utility, "cp", 0.0) > 0:
+        if (not np.is_traced(mass_flow_ht) and mass_flow_ht > 0
+                and getattr(self.Utility, "cp", 0.0) > 0):
             self.Utility.temp_out = (
                 temp_ht + qdot / (mass_flow_ht * self.Utility.cp)
             )  # [K]
