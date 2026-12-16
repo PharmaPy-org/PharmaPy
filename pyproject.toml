@@ -151,6 +151,9 @@ platforms = ["linux-64"]
 
 [tool.pixi.feature.jax.dependencies]
 jax = ">=0.7.1"
+# JAX's ml_dtypes 0.7.0 is built for NumPy 2 and fails to import beside the
+# NumPy 1.26 that Assimulo brings, though its metadata allows it.
+ml_dtypes = "<0.6"
 
 [tool.pixi.feature.jax.tasks]
 test-jax = "pytest -m jax"
