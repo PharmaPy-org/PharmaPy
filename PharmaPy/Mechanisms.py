@@ -344,11 +344,53 @@ class MechanismView:
             *args,
             **kwargs,
         ):
+        """
+        Return the mechanism's rates if they run in this view's direction.
+
+        Parameters
+        ----------
+        *args, **kwargs
+            Arguments of the wrapped mechanism's ``get_solver_state_rates``.
+
+        Returns
+        -------
+        TransferResult
+            The mechanism's result, unless its ``net_mass_rate`` [kg/s] runs
+            against this view: negative for the forward view, positive for
+            the reverse one. Then no rates (``zero_out``). Both views keep a
+            net rate of exactly zero.
+
+        Notes
+        -----
+        A trace cannot ask for the sign of the net rate, so it keeps every
+        rate and ``np.where`` sets them to zero where they run against the
+        view, which adds nothing to the balances.
+        """
 
         result = self.mechanism.get_solver_state_rates(
             *args,
             **kwargs,
         )
+
+        if np.is_traced(result.net_mass_rate):
+
+            # The same comparisons as the numeric branch below, so both
+            # views keep a net rate of exactly zero here too. The fix for
+            # that double count (#602, PR #604) must change both places.
+            if self.direction == "forward":
+                against = result.net_mass_rate < 0
+            else:
+                against = result.net_mass_rate > 0
+
+            return TransferResult(
+                state_rates={key: np.where(against, 0.0, rate)
+                             for key, rate in result.state_rates.items()},
+                aux=result.aux,
+                net_mass_rate=np.where(against, 0.0,
+                                       result.net_mass_rate),  # [kg/s]
+                net_vol_rate=np.where(against, 0.0,
+                                      result.net_vol_rate),  # [m**3/s]
+            )
 
         if self.direction == "forward":
             if result.net_mass_rate < 0:
@@ -733,13 +775,26 @@ class PopulationBalanceMechanism(CrossPhaseTransferMechanism):
 
         Use compute_second_moment / compute_third_moment where a micron-based
         integral is wanted instead.
+
+        Parameters
+        ----------
+        distrib : numpy.ndarray
+            Number density [#/(um m3 slurry)], shape ``(num_grid,)``.
+        x_grid : numpy.ndarray
+            Size grid [um], shape ``(num_grid,)``.
+
+        Returns
+        -------
+        numpy.ndarray
+            Moments mu_0..mu_3 [m**n/m3 slurry], shape ``(4,)``.
         """
 
-        moments = np.zeros(4)
+        moments = np.zeros(4)  # [um**n/m3 slurry]
 
         for n in range(4):
-            moments[n] = self.integrate_over_size(distrib * x_grid**n,
-                                                  x_grid)
+            moments = np.set_at(
+                moments, n,
+                self.integrate_over_size(distrib * x_grid**n, x_grid))
 
         return moments * self.MOMENT_UNIT_FACTOR ** np.arange(4)
 
@@ -822,7 +877,9 @@ class PopulationBalanceMechanism(CrossPhaseTransferMechanism):
             Equilibrium solubility in the declared solubility basis.
         """
         conc = self.liquid_in_solubility_basis(liquid)
-        conc_target = conc.T[self.target_ind]
+        # An index array, because a traced array refuses a list.
+        conc_target = conc.T[
+            np.asarray(self.target_ind)]  # [units of the solubility basis]
         solubility = self.mechanism_kinetics.get_solubility(liquid.temp, conc)
         supersat = self.mechanism_kinetics._driving_force(conc_target, solubility)
 
@@ -843,14 +900,29 @@ class PopulationBalanceMechanism(CrossPhaseTransferMechanism):
 
         Positive crystal growth removes material
         from the liquid.
+
+        Parameters
+        ----------
+        crystal_mass_rate : float
+            Mass rate into the crystals [kg/s], negative for dissolution.
+        liquid : BasePhase
+            Liquid the crystals are suspended in.
+
+        Returns
+        -------
+        numpy.ndarray
+            Mass rates of the liquid species [kg/s], shape
+            ``(num_species,)``: ``-crystal_mass_rate`` split equally over the
+            target components, and zero for every other species.
         """
 
-        rates = np.zeros(liquid.num_species)
+        rates = np.zeros(liquid.num_species)  # [kg/s]
 
         mask = self.target_ind
 
         # Assume equal split unless overridden later.
-        rates[mask] = -crystal_mass_rate/ len(mask)
+        rates = np.set_at(rates, np.asarray(mask),
+                          -crystal_mass_rate / len(mask))  # [kg/s]
 
         return rates
 
@@ -883,10 +955,22 @@ class PopulationBalanceMechanism(CrossPhaseTransferMechanism):
         concentrates it; see ``get_dilution_contributions``. With the crystal
         density equal to the solute's liquid density the two terms cancel,
         which is why an equal-density fixture never showed the missing term.
+
+        Only the species that move need a liquid density. A trace cannot
+        say which those are, so it uses every species, and one that does not
+        move adds zero volume. Every species then needs ``rho_liq`` data, as
+        for any traced composition (``_check_species_rows``).
         """
         rates = np.asarray(species_rates, dtype=float)  # [kg/s] per species
         active = rates != 0.0
         vol_rate_solid = crystal_mass_rate / self.density  # [m**3/s]
+
+        if np.is_traced((rates, vol_rate_solid)):
+            rho_liquid_pure, _ = liquid.getDensityPure(
+                'liquid', liquid.temp)  # [kg/m**3] per species
+            return vol_rate_solid + np.sum(
+                rates / rho_liquid_pure)  # [m**3/s]
+
         if not np.any(active):
             return float(vol_rate_solid)
 
@@ -1138,11 +1222,37 @@ class PopulationBalanceMechanism(CrossPhaseTransferMechanism):
         solid_volume_fraction for phi, so there is one convention for the
         fraction rather than one helper wanting micron-based moments and
         another metre-based ones.
-        """
-        phi = min(max(self.solid_volume_fraction(true_state), 0.0),
-                  1.0 - 1e-12)
 
-        vol_slurry = float(liquid.vol) / (1.0 - phi)
+        Parameters
+        ----------
+        liquid : BasePhase
+            Liquid the crystals are suspended in, with its volume ``vol``
+            [m**3].
+        true_state : numpy.ndarray
+            Population per m**3 of slurry: a number density
+            [#/(um m3 slurry)] or moments [um**k/m3 slurry].
+
+        Returns
+        -------
+        float or traced array
+            Slurry volume [m**3], also kept in ``self.slurry_volume``.
+
+        Notes
+        -----
+        phi is clipped to [0, 1 - 1e-12] so that the division stays finite
+        and positive. A traced fraction or volume has no number for ``min``,
+        ``max`` and ``float``, so ``np.clip`` clips it.
+        """
+        phi = self.solid_volume_fraction(true_state)  # [-]
+        vol_liquid = liquid.vol  # [m**3]
+
+        if np.is_traced((phi, vol_liquid)):
+            vol_slurry = vol_liquid / (
+                1.0 - np.clip(phi, 0.0, 1.0 - 1e-12))  # [m**3]
+        else:
+            phi = min(max(phi, 0.0), 1.0 - 1e-12)  # [-]
+            vol_slurry = float(vol_liquid) / (1.0 - phi)  # [m**3]
+
         self.slurry_volume = vol_slurry
 
         return vol_slurry
@@ -1156,6 +1266,28 @@ class PopulationBalanceMechanism(CrossPhaseTransferMechanism):
         from the liquid phase when one is known, and only fall back to the
         cache. Raising here instead surfaced as an opaque
         'repeated recoverable right-hand side errors' from CVode.
+
+        Parameters
+        ----------
+        true_state : numpy.ndarray, optional
+            Population per m**3 of slurry: a number density
+            [#/(um m3 slurry)] or moments [um**k/m3 slurry]. None reads the
+            cache.
+
+        Returns
+        -------
+        float or traced array
+            Slurry volume [m**3]: from ``slurry_volume_from`` when the liquid
+            and the population are known, otherwise the last one it found,
+            and 0.0 when there is none.
+
+        Raises
+        ------
+        AttributeError, TypeError, ValueError
+            From ``slurry_volume_from``, under a trace only. An operation a
+            tracer refuses raises a TypeError, and falling back to the cache
+            would fix the slurry volume of one past point into the recorded
+            right-hand side.
         """
         liquid = getattr(self, 'liquid_phase', None)
 
@@ -1163,7 +1295,8 @@ class PopulationBalanceMechanism(CrossPhaseTransferMechanism):
             try:
                 return self.slurry_volume_from(liquid, true_state)
             except (AttributeError, TypeError, ValueError):
-                pass
+                if np.is_traced((true_state, getattr(liquid, 'mass', None))):
+                    raise
 
         if self.slurry_volume is not None:
             return self.slurry_volume
@@ -1231,6 +1364,72 @@ class PopulationBalanceMechanism(CrossPhaseTransferMechanism):
         Used to split a slurry feed's volumetric flow between its phases.
         """
         raise NotImplementedError
+
+    @staticmethod
+    def _per_volume(vol_flow, volume):
+        """Return a flow per volume held, zero where nothing is held.
+
+        Parameters
+        ----------
+        vol_flow : float or traced array
+            Volumetric flow [m**3/s].
+        volume : float or traced array
+            Volume it enters, leaves or dilutes [m**3].
+
+        Returns
+        -------
+        numpy.ndarray or traced array
+            ``vol_flow / volume`` [1/s], and 0 for a volume of zero or less.
+
+        Notes
+        -----
+        The traced form of the flow terms, which on numbers return no rate
+        at all for a volume of zero or less. The division takes a volume of
+        1 there, so the quotient ``np.where`` discards stays finite.
+        """
+        holding = volume > 0
+
+        return np.where(
+            holding, vol_flow / np.where(holding, volume, 1.0), 0.0)  # [1/s]
+
+    @staticmethod
+    def _rescale_factor(target, current, known=True):
+        """Return the factor that takes a third moment to a target.
+
+        Parameters
+        ----------
+        target : float or traced array
+            Third moment to reach [um**3/m3 slurry].
+        current : float or traced array
+            Third moment of the population [um**3/m3 slurry].
+        known : bool or traced array, optional
+            Whether the slurry volume behind ``target`` is known. Default
+            True.
+
+        Returns
+        -------
+        numpy.ndarray or traced array
+            ``target / current`` [-]; 0 for a zero target, which empties the
+            population; and NaN for a nonzero target of a population whose
+            third moment is not positive. Without a known volume, 1 for a
+            zero target, which leaves the population unchanged, and NaN for
+            any other.
+
+        Notes
+        -----
+        The traced form of the branches of ``set_mass`` and
+        ``set_third_moment``, which raise where this gives NaN: a traced
+        value cannot raise, and the integrator stops on the NaN. Only the
+        factor is selected, not the rescaled population, so that no NaN of a
+        discarded case reaches a derivative of the population.
+        """
+        holding = current > 0
+        ratio = target / np.where(holding, current, 1.0)  # [-]
+        rescaled = np.where(target == 0, 0.0,
+                            np.where(holding, ratio, np.nan))  # [-]
+
+        return np.where(known, rescaled,
+                        np.where(target == 0, 1.0, np.nan))  # [-]
 
     def _inlet_population_density(self, stream_phase):
         """Feed population per m3 of feed slurry.
@@ -1317,8 +1516,13 @@ class PopulationBalanceMechanism(CrossPhaseTransferMechanism):
             ``{flow state key: (amount / V_slurry) * n_in}``, in the
             population's units per second; empty when there is no feed, no
             feed population or no slurry volume.
+
+        Notes
+        -----
+        A trace cannot ask whether a feed or a volume is zero, so it always
+        gives the rate, which is zero in both cases (``_per_volume``).
         """
-        if not amount:
+        if not np.is_traced(amount) and not amount:
             return {}
 
         density = self._inlet_population_density(stream_phase)
@@ -1340,7 +1544,10 @@ class PopulationBalanceMechanism(CrossPhaseTransferMechanism):
             state = getattr(self, self.flow_state_name)
 
         vol_slurry = self._slurry_volume(
-            self.true_state(np.asarray(state, dtype=float)))
+            self.true_state(np.asarray(state, dtype=float)))  # [m**3]
+
+        if np.is_traced((amount, vol_slurry)):
+            return {key: self._per_volume(amount, vol_slurry) * density}
 
         if vol_slurry <= 0:
             return {}
@@ -1349,13 +1556,47 @@ class PopulationBalanceMechanism(CrossPhaseTransferMechanism):
 
     def get_outlet_contributions(self, stream_phase, vessel_phase, amount,
                                  completed_state):
+        """Crystal outflow carried by the product.
 
-        if not amount:
+        Parameters
+        ----------
+        stream_phase : BasePhase
+            Solid phase of the outlet stream, unused here.
+        vessel_phase : BasePhase
+            Solid phase of the vessel, which owns this mechanism, with its
+            volume ``vol`` [m**3].
+        amount : float
+            Volumetric flow drawn from ``vessel_phase`` [m**3/s].
+        completed_state : dict
+            Solver and derived states keyed by ``StateKey``.
+
+        Returns
+        -------
+        dict
+            ``{flow state key: (amount / vol) * n}``, in the population's
+            units per second, as a positive magnitude that the vessel
+            subtracts; empty when nothing is drawn or the phase holds no
+            volume.
+
+        Notes
+        -----
+        A trace cannot ask whether the flow or the volume is zero, so it
+        always gives the rate, which is zero in both cases
+        (``_per_volume``).
+        """
+
+        if not np.is_traced(amount) and not amount:
             return {}
 
-        vol = getattr(vessel_phase, 'vol', 0.0) or 0.0
+        vol = getattr(vessel_phase, 'vol', 0.0)  # [m**3]
+        traced = np.is_traced((amount, vol))
 
-        if vol <= 0:
+        if traced:
+            vol = 0.0 if vol is None else vol  # [m**3]
+        else:
+            vol = vol or 0.0  # [m**3]
+
+        if not traced and vol <= 0:
             # Nothing held, so nothing to withdraw. The population is zero
             # here in any case, so the term would vanish anyway; the guard
             # is only to keep amount/vol finite.
@@ -1366,6 +1607,10 @@ class PopulationBalanceMechanism(CrossPhaseTransferMechanism):
 
         if state is None:
             state = getattr(self, self.flow_state_name)
+
+        if traced:
+            return {key: self._per_volume(amount, vol)
+                    * np.asarray(state, dtype=float)}
 
         return {key: (amount / vol) * np.asarray(state, dtype=float)}
 
@@ -1410,8 +1655,12 @@ class PopulationBalanceMechanism(CrossPhaseTransferMechanism):
         change, so n V is conserved exactly for a feed of the vessel's own
         liquid. A feed of another density and a temperature change are not
         counted in dV/dt.
+
+        A trace cannot ask whether the volume changes or is known, so it
+        always gives the rate, which is zero when the volume is constant or
+        zero (``_per_volume``).
         """
-        if not net_vol_flow:
+        if not np.is_traced(net_vol_flow) and not net_vol_flow:
             return {}
 
         key = self._flow_state_key()
@@ -1421,7 +1670,10 @@ class PopulationBalanceMechanism(CrossPhaseTransferMechanism):
             state = getattr(self, self.flow_state_name)
 
         state = np.asarray(state, dtype=float)
-        vol_slurry = self._slurry_volume(self.true_state(state))
+        vol_slurry = self._slurry_volume(self.true_state(state))  # [m**3]
+
+        if np.is_traced((net_vol_flow, vol_slurry)):
+            return {key: -self._per_volume(net_vol_flow, vol_slurry) * state}
 
         if vol_slurry <= 0:
             return {}
@@ -1773,12 +2025,53 @@ class OneDFVMMechanism(PopulationBalanceMechanism):
             * self._slurry_volume(distribution)
         )
     def set_mass(self, mass):
+        """Rescale the distribution to a crystal mass, keeping its shape.
+
+        Parameters
+        ----------
+        mass : float or None
+            Crystal mass in the vessel [kg]. None leaves the distribution
+            unchanged.
+
+        Raises
+        ------
+        ValueError
+            If the slurry volume is unknown for a nonzero mass, or if a
+            nonzero mass is asked of a distribution whose third moment is
+            not positive (from ``set_third_moment``).
+
+        Notes
+        -----
+        With a slurry volume known, the mass fixes the third moment
+        ``mass / (rho * kv * V_slurry)`` that ``set_third_moment`` rescales
+        to. Without one, a zero mass leaves the distribution unchanged. A
+        traced mass or volume cannot raise: the distribution becomes NaN
+        instead, so the integrator stops on it.
+        """
 
         if mass is None:
             return
 
         vol_slurry = self._slurry_volume(
             self.true_state(getattr(self,self.distribution_state_name)))
+
+        if np.is_traced((mass, vol_slurry)):
+            distribution = getattr(
+                self, self.distribution_state_name)  # [#/(um m3 slurry)]
+            known = vol_slurry > 0
+            target_m3 = mass / (
+                self.getDensity()
+                * self.kv
+                * self.VOLUME_UNIT_FACTOR
+                * np.where(known, vol_slurry, 1.0)
+            )  # [um**3/m3 slurry]
+            factor = self._rescale_factor(
+                target_m3,
+                self.compute_third_moment(self.true_state(distribution)),
+                known)  # [-]
+            setattr(self, self.distribution_state_name,
+                    distribution * factor)  # [#/(um m3 slurry)]
+            return
 
         if vol_slurry <= 0:
             if mass == 0:
@@ -1871,8 +2164,20 @@ class OneDFVMMechanism(PopulationBalanceMechanism):
         distribution can carry small negative densities whose third moment is
         negative; asking such a population for no crystals must give none,
         not an error.
+
+        A traced target or distribution cannot raise: the distribution
+        becomes NaN instead (``_rescale_factor``), so the integrator stops
+        on it.
         """
         distribution = getattr(self,self.distribution_state_name)
+
+        if np.is_traced((target_m3, distribution)):
+            factor = self._rescale_factor(
+                target_m3, self.compute_third_moment(
+                    self.true_state(distribution)))  # [-]
+            setattr(self, self.distribution_state_name,
+                    distribution * factor)  # [#/(um m3 slurry)]
+            return
 
         if target_m3 == 0:
             setattr(self, self.distribution_state_name,
@@ -1979,10 +2284,22 @@ class OneDFVMMechanism(PopulationBalanceMechanism):
         return value
 
     def solid_volume_fraction(self, value):
-        """Solid volume per m3 of slurry, from a number density."""
-        return float(self.kv
-                     * self.compute_third_moment(value)
-                     * self.VOLUME_UNIT_FACTOR)
+        """Solid volume per m3 of slurry, from a number density.
+
+        Parameters
+        ----------
+        value : numpy.ndarray
+            Number density [#/(um m3 slurry)], shape ``(num_grid,)``.
+
+        Returns
+        -------
+        float or traced array
+            ``kv * mu_3`` [m3 of crystal/m3 of slurry]; a traced density
+            gives a traced fraction.
+        """
+        return np.as_float(self.kv
+                           * self.compute_third_moment(value)
+                           * self.VOLUME_UNIT_FACTOR)
     def solve_population_balance(
         self,
         liquid:BasePhase,
@@ -2020,6 +2337,12 @@ class OneDFVMMechanism(PopulationBalanceMechanism):
             If this population balance has an agglomeration or breakage
             kernel but its ``kernel_sources`` is not an intra-phase process
             of the vessel.
+
+        Notes
+        -----
+        The limiter's slope ratio is taken from the upwind side, which the
+        sign of the growth rate decides. A traced growth rate has no sign to
+        test, so both ratios are formed and ``np.where`` selects one.
         """
         if self.kernel_sources is not None:
             self.kernel_sources.require_attached()
@@ -2071,19 +2394,28 @@ class OneDFVMMechanism(PopulationBalanceMechanism):
         gparams = self.mechanism_kinetics.params["growth"]
 
         boundary = nucl / np.maximum(growth, eps)
-        f_aug = np.concatenate(([boundary, boundary],csd,[csd[-1]]))
+        # Arrays rather than lists, because a traced concatenation refuses
+        # a list among its parts.
+        f_aug = np.concatenate((np.array([boundary, boundary]), csd,
+                                np.array([csd[-1]])))  # [#/(um m3 slurry)]
         self._timers['pop_balance_compute_boundary'] = self._timers.get('pop_balance_compute_boundary',0)+perf_counter()-t0
         t0 = perf_counter()
         # Flux source terms
         f_diff = np.diff(f_aug)
-        if growth > 0:
+        if np.is_traced(growth):
+            theta = np.where(growth > 0,
+                             f_diff[:-1] / (f_diff[1:] + eps * 10),
+                             f_diff[1:] / (f_diff[:-1] + eps * 10))  # [-]
+        elif growth > 0:
             theta = (f_diff[:-1]/ (f_diff[1:] + eps * 10))
         else:
             theta = (f_diff[1:]/ (f_diff[:-1] + eps * 10))
 
         #Van-Leer limiter
         limiter = np.zeros_like(f_diff)
-        limiter[:-1] = ((np.abs(theta) + theta)/ (1 + np.abs(theta)))
+        limiter = np.set_at(
+            limiter, slice(None, -1),
+            (np.abs(theta) + theta) / (1 + np.abs(theta)))  # [-]
         self._timers['pop_balance_compute_limiter'] = self._timers.get('pop_balance_compute_limiter',0)+perf_counter()-t0
 
         # t0 = perf_counter()
@@ -2561,6 +2893,9 @@ class MomentsPopulationBalance(PopulationBalanceMechanism):
         With a slurry volume known, a zero mass empties the population, for
         the reason given in ``OneDFVMMechanism.set_third_moment``. Without
         one, a zero mass leaves the moments unchanged.
+
+        A traced mass, volume or moment cannot raise for its value: the
+        moments become NaN instead, so the integrator stops on them.
         """
         moments = np.asarray(getattr(self, self.moments_state_name),
                              dtype=float)
@@ -2570,6 +2905,17 @@ class MomentsPopulationBalance(PopulationBalanceMechanism):
                 'Setting mass needs at least four moments (mu_0..mu_3)')
 
         vol_slurry = self._slurry_volume(self.true_state(moments))
+
+        if np.is_traced((value, vol_slurry, moments)):
+            known = vol_slurry > 0
+            target_mu3 = value / (
+                self.density * self.kv * 1e-18
+                * np.where(known, vol_slurry, 1.0))  # [um**3/m3 slurry]
+            factor = self._rescale_factor(
+                target_mu3, self.true_state(moments)[3], known)  # [-]
+            setattr(self, self.moments_state_name,
+                    moments * factor)  # [um**k/m3 slurry]
+            return
 
         if vol_slurry <= 0:
             if value == 0:
@@ -2633,13 +2979,25 @@ class MomentsPopulationBalance(PopulationBalanceMechanism):
         return value
 
     def solid_volume_fraction(self, value):
-        """Solid volume per m3 of slurry, from the third moment."""
+        """Solid volume per m3 of slurry, from the third moment.
+
+        Parameters
+        ----------
+        value : array-like
+            Moments mu_0..mu_{n-1} [um**k/m3 slurry], shape ``(num_mom,)``.
+
+        Returns
+        -------
+        float or traced array
+            ``kv * mu_3`` [m3 of crystal/m3 of slurry], and 0.0 with fewer
+            than four moments. Traced moments give a traced fraction.
+        """
         moments = np.atleast_1d(np.asarray(value, dtype=float))
 
         if len(moments) < 4:
             return 0.0
 
-        return float(self.kv * moments[3] * self.VOLUME_UNIT_FACTOR)
+        return np.as_float(self.kv * moments[3] * self.VOLUME_UNIT_FACTOR)
 
     def _growth_integrals(self, moments, orders):
         """Integrals of L**k * G(L)/G0 * n(L) over size, for the growth terms.
@@ -2741,11 +3099,11 @@ class MomentsPopulationBalance(PopulationBalanceMechanism):
         # Per m3 of slurry, then made extensive. mu_2 is micron**2 and
         # growth micron/s, so (1e-6)**3 converts to m3/s. The true moments
         # and the unscaled nucleation rate, not the conditioned state.
-        mass_transfer = float(np.atleast_1d(
+        mass_transfer = np.as_float(np.atleast_1d(
             self.density * self.kv
             * (3 * (growth * growth_integrals[2] + dissol * mu_true[2])
                + nucl_intensive * self.rad ** 3)
-        )[0]) * (1e-6) ** 3 * vol_slurry
+        )[0]) * (1e-6) ** 3 * vol_slurry  # [kg/s]
 
         species_rates_out = self.compute_species_transfer(mass_transfer,
                                                           liquid)

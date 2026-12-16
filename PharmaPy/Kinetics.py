@@ -2116,10 +2116,19 @@ class CrystKinetics:
         Notes
         -----
         Scalar evaluations cache rates and moment inputs for deriv_cryst.
+
+        A traced driving force cannot say whether crystals grow or dissolve,
+        so every mechanism is evaluated and ``np.where`` keeps the rates of
+        one regime, split at zero as for a scalar state. Each mechanism sees
+        the driving force of its own regime and zero in the other, so a
+        discarded rate stays finite. A custom mechanism is then called in
+        both regimes. A trace caches nothing for deriv_cryst.
         """
         conc_array = np.asarray(conc)  # [kg/m**3]
         if conc_array.ndim == 0:
-            conc_target = conc_array.item()  # [kg/m**3]
+            conc_target = (
+                conc_array if np.is_traced(conc_array)
+                else conc_array.item())  # [kg/m**3]
         else:
             conc_target = conc_array.T[self.target_idx]  # [kg/m**3]
 
@@ -2146,7 +2155,37 @@ class CrystKinetics:
             args_sec = (kv_cry, self.reformulate_kin)
             par_sec = par_s
 
-        if np.ndim(sup_sat) == 0:
+        if np.is_traced((sup_sat, temp)):
+            growing = sup_sat >= 0
+            # [-] or [kg/m**3], each zero outside its own regime
+            sup_growth = np.where(growing, sup_sat, 0.0)
+            sup_dissol = np.where(growing, 0.0, sup_sat)
+
+            mechs = {}
+
+            for name in self.names_mechanisms:
+                is_dissolution = name == 'dissolution'
+                sup_mech = sup_dissol if is_dissolution else sup_growth
+
+                if is_default_secondary(name):
+                    mechs[name] = 0
+                    continue
+
+                if name in self.custom_mechanisms:
+                    rate = self.custom_mechanisms[name](
+                        sup_mech, conc_sat, moments, temp, self.temp_ref,
+                        self.params[name])
+                else:
+                    rate = cryst_mechanism(
+                        sup_mech, moments, temp, self.temp_ref,
+                        self.params[name], self.reformulate_kin, kv_cry,
+                        self.mu_sec_nucl)
+
+                # [#/m**3/s] for nucleation, [um/s] for growth, dissolution
+                mechs[name] = (np.where(growing, 0.0, rate) if is_dissolution
+                               else np.where(growing, rate, 0.0))
+
+        elif np.ndim(sup_sat) == 0:
             sup_sat = np.asarray(sup_sat).item()
             conc_sat = np.asarray(conc_sat).item()
             if np.ndim(temp) == 0:
