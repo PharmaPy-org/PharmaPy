@@ -445,22 +445,21 @@ class BasePhase(ThermoPhysicalManager):
         ValueError
             If ``value`` does not hold one entry per species.
         RuntimeError
-            If the phase has no composition yet. The ``mass`` setter refuses
-            any total then; with that setter overridden, this setter still
-            refuses a total of zero or less.
+            If the total is zero or less and the phase has no composition
+            yet.
 
         Notes
         -----
-        A positive total sets ``mass`` to it and ``mass_frac`` [-] to
-        ``value`` divided by it. A total of zero or less sets ``mass`` to
-        zero and keeps the last composition.
+        A positive total sets ``mass_frac`` [-] to ``value`` divided by it
+        and ``mass`` to it. The composition comes first, because the
+        ``mass`` setter refuses a phase without one and an override of it
+        may read the density of the composition. A total of zero or less
+        sets ``mass`` to zero and keeps the last composition.
 
         A traced total cannot be compared with zero, so both cases are
-        evaluated and ``np.where`` selects between them. The ``mass`` setter
-        still refuses a phase without a composition while the trace is
-        recorded. With that setter overridden, a traced total of zero or
-        less on such a phase gives a NaN composition instead of this
-        setter's error, so the integrator stops on it.
+        evaluated and ``np.where`` selects between them. A traced total of
+        zero or less on a phase without a composition gives a NaN
+        composition instead of the error, so the integrator stops on it.
         """
 
         if value is None:
@@ -476,26 +475,25 @@ class BasePhase(ThermoPhysicalManager):
         if np.is_traced(total_mass):
 
             holding = total_mass > 0
-            self.mass = np.where(holding, total_mass, 0.0)  # [kg] or [kg/s]
-
             last_frac = (np.nan if self.mass_frac is None
                          else self.mass_frac)  # [-]
             self.mass_frac = np.where(
                 holding, value / np.where(holding, total_mass, 1.0),
                 last_frac)  # [-]
+            self.mass = np.where(holding, total_mass, 0.0)  # [kg] or [kg/s]
 
         elif total_mass > 0:
 
-            self.mass = total_mass
             self.mass_frac = value / total_mass
+            self.mass = total_mass
 
         else:
 
-            # Preserve composition information for zero inventory states
-            self.mass = np.float64(0.0)
-
             if self.mass_frac is None:
                 raise RuntimeError("Cannot assign zero mass_j without an existing composition")
+
+            # Preserve composition information for zero inventory states
+            self.mass = np.float64(0.0)
 
 
     @overridable_property
