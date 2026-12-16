@@ -2635,6 +2635,8 @@ class ThermoPhysicalManager:
         ``conc`` is wrapped with ``numpy.asarray`` and the solvent entry is
         written in place, so a NumPy array supplied by the caller is modified
         by this call. A list, tuple, or mapping is copied and left untouched.
+        A traced ``conc`` cannot be written in place and is left untouched
+        too; the filled-in concentrations are only returned.
         """
         if isinstance(solvent_ind, Mapping) and solv_mass_frac is None:
             solv_mass_frac = solvent_ind
@@ -2652,16 +2654,19 @@ class ThermoPhysicalManager:
                 np.asarray(conc, dtype=float), solv_mass_frac
             )  # [kg/m**3]
             if isinstance(conc, np.ndarray) and np.issubdtype(conc.dtype, np.floating):
-                conc[:] = filled_mass_conc
+                conc = np.set_at(
+                    conc, slice(None), filled_mass_conc)  # [kg/m**3]
             else:
                 conc = filled_mass_conc
         elif solvent_ind is not None:
-            mask_solv = np.ones_like(conc, dtype=bool)
+            # As in conc_to_frac: from the shape alone, so the mask stays
+            # writable when conc is traced.
+            mask_solv = np.ones(np.shape(conc), dtype=bool)
             mask_solv[solvent_ind] = False
 
             # The solvent closes the balance, so it always needs a density.
             needed = self._needed_by_weights(conc, self.num_species)  # [-]
-            needed[solvent_ind] = True
+            needed = np.set_at(needed, solvent_ind, True)  # [-]
             inv_dens, _ = self._inverse_densities(
                 'liquid', needed,
                 'carry a nonzero concentration or are the solvent, so the '
@@ -2672,7 +2677,7 @@ class ThermoPhysicalManager:
                 1 - np.dot(conc[mask_solv], inv_dens[mask_solv])) * \
                 dens_solvent
 
-            conc[solvent_ind] = conc_solv
+            conc = np.set_at(conc, solvent_ind, conc_solv)  # [kg/m**3]
 
         if conc.ndim == 1:
             mass_frac = conc / conc.sum()

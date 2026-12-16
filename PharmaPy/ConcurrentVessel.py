@@ -352,18 +352,19 @@ class CoupledInlet:
         Parameters
         ----------
         values : dict
-            ``{field: value}``, each a float or a numpy.ndarray in the
-            field's own units.
+            ``{field: value}``, each a float, a numpy.ndarray or a traced
+            array in the field's own units.
 
         Returns
         -------
         dict
-            The same fields, in the same units: arrays clipped elementwise,
-            scalars as floats.
+            The same fields, in the same units: arrays, and any traced
+            value, clipped elementwise, scalars as floats.
         """
 
         return {
-            name: (np.maximum(value, 0.0) if isinstance(value, np.ndarray)
+            name: (np.maximum(value, 0.0)
+                   if np.is_traced(value) or isinstance(value, np.ndarray)
                    else max(float(value), 0.0))
             for name, value in values.items()
         }
@@ -1891,7 +1892,8 @@ class ConcurrentVessel:
             Shape ``(num_solver_states,)``: each member's derivatives in its
             slice, in its states' units per second, and each algebraic tear's
             residual [-] in its block. A buffer that the next evaluation
-            overwrites, as a MultiPhaseVessel's is.
+            overwrites, as a MultiPhaseVessel's is; under a trace, a new
+            traced array.
         """
 
         states = np.asarray(states, dtype=float)
@@ -1901,10 +1903,11 @@ class ConcurrentVessel:
         rates = self._rate_buffer
 
         for name in self.order:
-            rates[self._member_slices[name]] = self.members[name].derivatives
+            rates = np.set_at(rates, self._member_slices[name],
+                              self.members[name].derivatives)
 
         for label, block in self._tear_blocks.items():
-            rates[block] = self._tear_residuals[label]
+            rates = np.set_at(rates, block, self._tear_residuals[label])
 
         self.derivatives = rates
 
@@ -1989,13 +1992,22 @@ class ConcurrentVessel:
         ------
         TearConvergenceError
             From ``_iterate``, if a recycle does not converge.
+
+        Notes
+        -----
+        A traced point has no value to compare with the last one, so it is
+        always evaluated, and it leaves no memo for the next call to match.
         """
 
         states = np.asarray(states, dtype=float)
-        key = (float(time), states.tobytes())
 
-        if key == self._eval_key:
-            return
+        if np.is_traced((time, states)):
+            key = None
+        else:
+            key = (float(time), states.tobytes())
+
+            if key == self._eval_key:
+                return
 
         self._eval_key = None
 
@@ -2385,8 +2397,8 @@ class ConcurrentVessel:
         Returns
         -------
         dict
-            ``{field: value}`` in the fields' units, a float for a
-            one-element field and an array otherwise.
+            ``{field: value}`` in the fields' units, a float (under a trace,
+            a traced scalar) for a one-element field and an array otherwise.
         """
 
         scales = self._tear_scales[link.label]
@@ -2395,7 +2407,8 @@ class ConcurrentVessel:
         for field, dim in self._tear_layouts[link.label]:
             block = (states[self._tear_slices[link.label][field]]
                      * scales[field])  # [field units]
-            values[field] = float(block[0]) if dim == 1 else block.copy()
+            values[field] = (np.as_float(block[0]) if dim == 1
+                             else block.copy())  # [field units]
 
         return values
 

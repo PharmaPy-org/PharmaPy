@@ -740,7 +740,8 @@ class MultiPhaseVessel():
         dict
             ``{name: value}`` with the names, order and units of
             ``_outlet_fields``. A scalar field (``'temp'`` [K],
-            ``'vol_flow'`` [m**3/s] or ``'vol'`` [m**3]) is a float; an
+            ``'vol_flow'`` [m**3/s] or ``'vol'`` [m**3]) is a float, or a
+            traced scalar when the point is traced; an
             array field (``'mole_conc'`` [kmol/m**3], a population state)
             is a copy, shape ``(num_species,)`` or ``(num_states,)``. A
             field this vessel does not hold is left out.
@@ -793,7 +794,8 @@ class MultiPhaseVessel():
 
             value = np.asarray(value, dtype=float)
 
-            out[name] = float(value) if value.ndim == 0 else value.copy()
+            out[name] = (np.as_float(value) if value.ndim == 0
+                         else value.copy())
 
         return out
 
@@ -2075,6 +2077,32 @@ class MultiPhaseVessel():
 
         Returns None when there is nothing to split -- a static feed, or a
         single-phase one whose share is the whole flow either way.
+
+        Parameters
+        ----------
+        connection : StreamConnection
+            The inlet connection, whose ``phase_mappings`` name the phases
+            the feed carries.
+        trajectory : dict or None
+            ``{name: value}`` of the feed at the current time, in the
+            vocabulary of ``_outlet_fields``: ``'vol_flow'`` [m**3/s] of the
+            whole stream and, for a slurry, its population per m**3 of
+            slurry, a number density [#/(um m**3 slurry)] or moments
+            [um**k/m**3 slurry].
+
+        Returns
+        -------
+        dict or None
+            ``{PhaseRef: flow}``, the volumetric flow of each phase
+            [m**3/s], or None. A phase that is not a liquid takes its
+            population's volume fraction, zero without one; the liquids
+            share the rest equally.
+
+        Notes
+        -----
+        A feed coupled live to another vessel (``ConcurrentVessel``) carries
+        that vessel's traced state. A traced fraction is clipped with
+        ``np.maximum`` and ``np.minimum``.
         """
         if not trajectory or 'vol_flow' not in trajectory:
             return None
@@ -2084,9 +2112,11 @@ class MultiPhaseVessel():
         if len(refs) < 2:
             return None
 
-        total_flow = float(trajectory['vol_flow'])
-        shares = {}
-        solid_fraction = 0.0
+        traced = np.is_traced(trajectory)
+
+        total_flow = np.as_float(trajectory['vol_flow'])  # [m**3/s]
+        shares = {}  # [-]
+        solid_fraction = 0.0  # [-]
 
         for ref in refs:
 
@@ -2112,10 +2142,12 @@ class MultiPhaseVessel():
                 fraction = mechanism.solid_volume_fraction(
                     np.asarray(trajectory[name], dtype=float))
 
-            shares[ref] = max(fraction, 0.0)
+            shares[ref] = (np.maximum(fraction, 0.0) if traced
+                           else max(fraction, 0.0))  # [-]
             solid_fraction += shares[ref]
 
-        solid_fraction = min(solid_fraction, 1.0)
+        solid_fraction = (np.minimum(solid_fraction, 1.0) if traced
+                          else min(solid_fraction, 1.0))  # [-]
 
         remaining = [ref for ref in refs if ref not in shares]
 
