@@ -1457,16 +1457,21 @@ class ThermoPhysicalManager:
         prop_name = self._validate_density_phase(phase)
         rhoMass = self._scalar_values(prop_name)  # [kg/m**3]
         num_sp = len(rhoMass)
+        # Only a missing density can be refused, so complete data is not
+        # checked species by species.
+        has_gaps = np.isnan(rhoMass).any()
         if weights is None:
-            self._check_species_rows(
-                prop_name, rhoMass, np.arange(num_sp),
-                np.ones(num_sp, dtype=bool),
-                'are evaluated as pure components, so their density')
+            if has_gaps:
+                self._check_species_rows(
+                    prop_name, rhoMass, np.arange(num_sp),
+                    np.ones(num_sp, dtype=bool),
+                    'are evaluated as pure components, so their density')
         else:
             evaluated = self._validate_species_weights(weights) != 0  # [-]
-            self._check_species_rows(
-                prop_name, rhoMass, np.arange(num_sp), evaluated,
-                'carry a nonzero weight, so their pure density')
+            if has_gaps:
+                self._check_species_rows(
+                    prop_name, rhoMass, np.arange(num_sp), evaluated,
+                    'carry a nonzero weight, so their pure density')
             # Unweighted species are not evaluated: a 0.0 placeholder.
             rhoMass = np.where(evaluated, rhoMass, 0.0)  # [kg/m**3]
 
