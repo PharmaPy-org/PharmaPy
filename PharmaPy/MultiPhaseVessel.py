@@ -2369,6 +2369,33 @@ class MultiPhaseVessel():
         time_grid=None,
         **kwargs,
     ):
+        """
+        Integrate the vessel and store the result on it.
+
+        Parameters
+        ----------
+        runtime : float, optional
+            Duration to integrate [s].
+        time_grid : array-like, optional
+            Output times [s], used when ``runtime`` is not given.
+        **kwargs
+            Passed to the integrator's ``solve``, e.g. ``verbose``, or
+            ``parameters`` for a backend that compiles the right-hand side
+            (``PharmaPy.TracedBackends``).
+
+        Returns
+        -------
+        time : numpy.ndarray
+            Output times [s].
+        states : numpy.ndarray
+            Solver states at those times, each in its own units.
+
+        Notes
+        -----
+        The first solve starts from the initial state. A later one continues
+        from where the last ended, or from the initial state after
+        ``reset()``.
+        """
         self.compile_structure()
         return self.integrator.solve(
             self,

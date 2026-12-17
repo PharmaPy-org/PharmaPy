@@ -2763,7 +2763,8 @@ class ConcurrentVessel:
         time_grid : array-like, optional
             Output times [s].
         **kwargs
-            Passed to the backend's ``solve``, e.g. ``verbose``.
+            Passed to the backend's ``solve``, e.g. ``verbose`` or
+            ``parameters``.
 
         Returns
         -------

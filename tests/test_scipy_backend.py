@@ -23,9 +23,11 @@ import os
 import numpy as np
 import pytest
 
+from PharmaPy import IntegratorBackends
 from PharmaPy.DataClasses import StateEvent
 from PharmaPy.IntegratorBackends import ScipyBackend
 from PharmaPy.Kinetics import RxnKinetics
+from PharmaPy.Parameters import Parameters
 from PharmaPy.Phases_Refactored import LiquidPhase
 from PharmaPy.Reactors_Refactored import BatchReactor
 from PharmaPy.Utilities import CoolingWater
@@ -404,3 +406,29 @@ def test_a_unit_that_declares_no_tolerance_keeps_the_scalar_default():
 
     assert reactor.solver_absolute_tolerances(DEFAULT_ATOL) is None
     assert ScipyBackend().solve_ivp_options(reactor)["atol"] == DEFAULT_ATOL
+
+
+@pytest.mark.parametrize("name", [
+    "ScipyBackend",
+    pytest.param("AssimuloBackend", marks=pytest.mark.assimulo),
+    pytest.param("AssimuloDAEBackend", marks=pytest.mark.assimulo),
+])
+def test_declared_parameters_change_nothing_on_a_numeric_backend(name):
+    """Accepted, so that a script can switch to a backend that compiles.
+
+    A numeric backend reads the numbers from their owners anyway, so the
+    trajectories are the same bit for bit.
+    """
+    if name != "ScipyBackend":
+        pytest.importorskip("assimulo")
+
+    runs = []
+
+    for declare in (False, True):
+        vessel = build_reactor(getattr(IntegratorBackends, name)())
+        declared = ({"parameters": Parameters.kinetics(vessel)} if declare
+                    else {})
+        runs.append(vessel.solve_unit(time_grid=GRID, verbose=False,
+                                      **declared)[1])
+
+    np.testing.assert_array_equal(*runs)
