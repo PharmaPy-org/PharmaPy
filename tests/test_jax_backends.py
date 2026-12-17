@@ -32,7 +32,8 @@ from PharmaPy.DataClasses import StateEvent  # noqa: E402
 from PharmaPy.IntegratorBackends import (  # noqa: E402
     AssimuloBackend, AssimuloDAEBackend, ScipyBackend)
 from PharmaPy.Parameters import Parameters  # noqa: E402
-from PharmaPy.Reactors_Refactored import BatchReactor  # noqa: E402
+from PharmaPy.Reactors_Refactored import (  # noqa: E402
+    BatchReactor, ContinuousReactor)
 from PharmaPy.TracedBackends import (  # noqa: E402
     JaxAssimuloBackend, JaxBackend)
 
@@ -200,7 +201,10 @@ def test_every_form_gives_the_parents_trajectory(backends, name):
 
     grid = grid_for(compiled)
     time_numeric, expected = solve(numeric, time_grid=grid)
-    time, states = solve(compiled, time_grid=grid)
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*difference quotients")
+        time, states = solve(compiled, time_grid=grid)
 
     # Located events are reported beside the grid.
     states = states[np.searchsorted(time, grid)]
@@ -210,6 +214,9 @@ def test_every_form_gives_the_parents_trajectory(backends, name):
     # The solver did run on the compiled model, and the results are stored.
     model = compiled.integrator.model
     assert model.counts["rhs"] > grid.size
+    assert compiled.integrator.statistics["jacobian_evaluations"] == (
+        model.counts["jac"])
+    assert compiled.integrator.statistics["patched_columns"] == 0
     assert model.traces == 1
     assert compiled.elapsed_time == grid[-1]
 
@@ -415,16 +422,16 @@ def test_the_defaults():
     assert JaxBackend().method == "LSODA"
     assert JaxBackend().check_undeclared
     assert JaxAssimuloBackend().check_undeclared
+    assert not JaxBackend().allow_hidden_state
+    assert not JaxAssimuloBackend().allow_hidden_state
     assert not JaxBackend(check_undeclared=False).check_undeclared
     assert not JaxAssimuloBackend(check_undeclared=False).check_undeclared
 
 
 def test_the_check_after_compiling_cannot_be_switched_off():
-    """A controller that reads the live vessel through a plain function."""
-    vessels = []
-    unit = forms.reactor(
-        controller=forms.ReadsALiveVessel(lambda: vessels[0]))
-    vessels.append(unit)
+    """A controller whose numeric branch a trace never takes."""
+    unit = forms.reactor(controller=forms.BranchesOnTheTimeType(
+        lambda time: forms.TEMP_RXN))
     unit.integrator = JaxBackend(OPTIONS, check_undeclared=False)
 
     with pytest.raises(RuntimeError, match="does not reproduce the unit"):
@@ -521,6 +528,219 @@ def test_a_run_stops_at_the_parents_event(backends):
 
     assert 0.0 < ends[0] < 1000.0
     assert ends[1] == pytest.approx(ends[0], rel=100 * GAP)
+
+
+# ---------------------------------------------------------------------
+# Jacobian columns that are difference quotients
+# ---------------------------------------------------------------------
+
+@pytest.mark.parametrize("backend", [
+    pytest.param(lambda: JaxBackend(method="BDF"), id="scipy"),
+    pytest.param(JaxAssimuloBackend, id="cvode", marks=needs_assimulo)])
+def test_patched_columns_are_reported_and_warned(backend):
+    """B stays at zero, where its square root has an infinite slope.
+
+    LSODA starts without a Jacobian, so the SciPy case runs on BDF.
+    """
+    if backend is JaxAssimuloBackend:
+        pytest.importorskip("assimulo")
+
+    unit = forms.reactor_without_b()
+    unit.integrator = backend()
+
+    with pytest.warns(RuntimeWarning, match="difference quotients"):
+        solve(unit, runtime=STEP)
+
+    statistics = unit.integrator.statistics
+    assert statistics["jacobian_evaluations"] >= 1
+    assert statistics["jacobian_columns"] == (
+        statistics["jacobian_evaluations"] * forms.CHARGE.size)
+    assert statistics["patched_columns"] == statistics["jacobian_columns"]
+
+
+# ---------------------------------------------------------------------
+# Units whose rates depend on their history
+# ---------------------------------------------------------------------
+
+HALFWAY = 30.0  # [s], within one STEP
+
+
+def halfway():
+    """Return an event at ``HALFWAY`` that changes nothing.
+
+    Returns
+    -------
+    StateEvent
+        Not terminal; its function is the time to go [s].
+    """
+    return StateEvent("half way", lambda time, state, unit: time - HALFWAY)
+
+
+def with_memory():
+    """Return a reactor whose controller keeps an integral as an attribute."""
+    return forms.reactor(controller=forms.FeedOnTheErrorInC(integral=True))
+
+
+@pytest.mark.parametrize("backends", BACKENDS)
+def test_a_unit_with_memory_is_refused_unless_allowed(backends):
+    require_assimulo(backends)
+    unit = with_memory()
+    unit.integrator = backends[1](OPTIONS)
+
+    with pytest.raises(NotImplementedError,
+                       match="keeps memory.*allow_hidden_state=True"):
+        solve(unit, runtime=STEP)
+
+
+@pytest.mark.parametrize("backends", BACKENDS)
+def test_an_allowed_unit_with_memory_is_guarded(backends):
+    """It warns at the first located event and compiles for the next solve.
+
+    The comparison before a solve is off, so only the guard can make it
+    compile again.
+    """
+    require_assimulo(backends)
+    unit = with_memory()
+    unit.state_event_list = [halfway()]
+    unit.integrator = backend = backends[1](
+        OPTIONS, check_undeclared=False, allow_hidden_state=True)
+
+    with pytest.warns(RuntimeWarning) as caught:
+        solve(unit, runtime=STEP)
+
+    messages = [str(warning.message) for warning in caught
+                if issubclass(warning.category, RuntimeWarning)]
+    assert "compiled as it is now" in messages[0]
+    assert "no longer matches the unit: at t=30 s" in messages[1]
+    assert backend.statistics["hidden_state_differences"] == len(messages) - 1
+    assert backend.statistics["hidden_state_differences"] >= 1
+    assert backend.statistics["hidden_state_guards"] == 2  # the event, the end
+    assert backend.compilations == 1
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        solve(unit, runtime=STEP)
+
+    assert backend.compilations == 2
+
+
+RAISED_TEMP = forms.TEMP_RXN + 15.0  # [K], the set point after HALFWAY
+
+
+class RaisesTheSetPoint(ContinuousReactor):
+    """A reactor whose own event handler raises its temperature set point."""
+
+    def handle_event(self, time, event_indices):
+        """Raise the controller's first temperature, then handle as usual.
+
+        Parameters
+        ----------
+        time : float
+            Time of the event [s].
+        event_indices : sequence of int
+            The events located.
+
+        Returns
+        -------
+        bool
+            Whether the run ends.
+        """
+        self.controller.first = RAISED_TEMP  # [K]
+
+        return super().handle_event(time, event_indices)
+
+
+def set_point_reactor():
+    """Return a ``RaisesTheSetPoint`` with level control and ``halfway``."""
+    unit = forms.reactor(RaisesTheSetPoint, controller=declared.Stages(
+        target_volume=0.99 * forms.VOLUME, K=declared.GAIN))  # [m**3], [1/s]
+    unit.state_event_list = [halfway()]
+
+    return unit
+
+
+@pytest.mark.parametrize("backends", BACKENDS)
+def test_a_declared_number_an_event_changes_takes_effect_at_once(backends):
+    """The handler raises the declared set point at 30 s, within the solve.
+
+    The compiled model reads the declared numbers again after the event, so
+    it follows the parent, which reads the unit, and the guard finds no
+    difference.
+    """
+    require_assimulo(backends)
+    parent, child = backends
+    runs = []
+
+    for backend in (parent(OPTIONS), child(OPTIONS, allow_hidden_state=True)):
+        unit = set_point_reactor()
+        unit.integrator = backend
+        parameters = Parameters().add("temp", unit.controller, "first")
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            runs.append(solve(unit, runtime=STEP, parameters=parameters))
+
+        assert unit.controller.first == RAISED_TEMP
+        assert not [warning for warning in caught
+                    if "no longer matches" in str(warning.message)]
+
+    (_, expected), (_, states) = runs
+    assert_same_states(unit, states[-1], expected[-1])
+    assert backend.statistics["hidden_state_guards"] == 2
+
+
+@pytest.mark.parametrize("backends", BACKENDS)
+def test_an_own_event_handler_is_refused_unless_allowed(backends):
+    require_assimulo(backends)
+    unit = set_point_reactor()
+    unit.integrator = backends[1](OPTIONS)
+
+    with pytest.raises(NotImplementedError, match=(
+            r"RaisesTheSetPoint.handle_event.*allow_hidden_state=True")):
+        solve(unit, runtime=STEP)
+
+
+def test_an_event_callback_is_refused_unless_allowed():
+    """``StateEvent`` spells the field ``callbakc``; nothing calls it yet."""
+    unit = forms.reactor()
+    unit.state_event_list = [StateEvent(
+        "half way", lambda time, state, unit: time - HALFWAY,
+        callbakc=lambda *args: None)]
+    unit.integrator = JaxBackend(OPTIONS)
+
+    with pytest.raises(NotImplementedError,
+                       match="the callback of event 'half way'"):
+        solve(unit, runtime=STEP)
+
+
+@pytest.mark.parametrize("backends", BACKENDS)
+def test_guards_change_nothing_without_memory(backends):
+    """The on/off reactor locates its event at 122 s.
+
+    With the option the event and the end of the solve are compared, and the
+    result is bitwise the same; without it nothing is compared. On the
+    default options SciPy's root lies on the outlet's switching surface,
+    where a comparison at the event state itself finds a gap.
+    """
+    require_assimulo(backends)
+    runs, counts = [], []
+
+    for allow in (False, True):
+        unit = forms.on_off_reactor()
+        unit.integrator = backend = backends[1](
+            allow_hidden_state=allow)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            runs.append(solve(unit, runtime=10 * STEP))
+
+        counts.append((backend.statistics["hidden_state_guards"],
+                       backend.statistics["hidden_state_differences"]))
+
+    (time_off, states_off), (time_on, states_on) = runs
+    np.testing.assert_array_equal(time_on, time_off)
+    np.testing.assert_array_equal(states_on, states_off)
+    assert counts == [(0, 0), (2, 0)]
 
 
 # ---------------------------------------------------------------------

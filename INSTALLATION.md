@@ -17,7 +17,7 @@ The installation commands intentionally produce different environments:
 | `python -m pip install .` | No | Core library for users |
 | `pixi install --locked` | No | Reproducible core development |
 | `pixi install -e assimulo --locked` | Yes | Solver-backed development and use |
-| `pixi install -e jax --locked` | Yes | Compiled right-hand sides with JAX; Linux only |
+| `pixi install -e jax --locked` | Yes | Compiled right-hand sides with JAX and CasADi; Linux only |
 | `pixi install --all --locked` | Yes, in the separate `assimulo` environment | Maintainer verification of every environment the system supports |
 
 ## Package and import names
@@ -127,6 +127,12 @@ or newer and works on Linux, macOS and Windows:
 python -m pip install ".[jax]"
 ```
 
+The `casadi` extra adds CasADi 3.7.2 or newer for `CasadiBackend`:
+
+```bash
+python -m pip install ".[casadi]"
+```
+
 ## Why pixi is used
 
 pip remains the primary installation mechanism for the PharmaPy package. pixi
@@ -172,8 +178,8 @@ The available environments are:
 - `default`: core dependencies without Assimulo
 - `assimulo`: the full solver stack with Assimulo 3.4.3 and SUNDIALS
 - `docs`: the documentation toolchain
-- `jax`: JAX beside Assimulo, on `linux-64` only. `pixi install --all` skips
-  it on Windows; use the `jax` extra with pip there
+- `jax`: JAX and CasADi beside Assimulo, on `linux-64` only. `pixi install
+  --all` skips it on Windows; use the `jax` or `casadi` extra with pip there
 
 For work that requires Assimulo, install its locked environment explicitly:
 

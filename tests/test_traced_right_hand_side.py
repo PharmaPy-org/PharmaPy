@@ -32,7 +32,8 @@ from PharmaPy.CrystallizationKernels import (  # noqa: E402
     BinaryFragmentation, ConstantKernel, ConstantSelection)
 from PharmaPy.Crystallizers_Refactored import (  # noqa: E402
     BatchCrystallizer, ContinuousCrystallizer, SemiBatchCrystallizer)
-from PharmaPy.DataClasses import OperatingKey, PhaseRef  # noqa: E402
+from PharmaPy.DataClasses import (  # noqa: E402
+    OperatingKey, PhaseRef, StateKey)
 from PharmaPy.Errors import PharmaPyNonImplementedError  # noqa: E402
 from PharmaPy.Interpolation import PiecewiseLagrange  # noqa: E402
 from PharmaPy.Kinetics import CrystKinetics, RxnKinetics  # noqa: E402
@@ -257,6 +258,43 @@ def reactor_on_a_recorded_feed():
     feed.y_inlet = history
 
     return reactor(feed=feed)
+
+
+def square_root_in_b(conc, exponent):
+    """Return a custom rate law with a square root of B.
+
+    Parameters
+    ----------
+    conc : array-like
+        Concentrations of A, B, C, D and the solvent [mol/L].
+    exponent : numpy.ndarray
+        The power of B, one entry [-].
+
+    Returns
+    -------
+    array-like
+        ``A B**exponent`` and ``C A``, one term per reaction
+        [(mol/L)**order]. At B = 0 the first has an infinite slope.
+    """
+    return xp.stack([conc[0] * conc[1] ** exponent[0], conc[2] * conc[0]])
+
+
+def reactor_without_b():
+    """Build a batch reactor on ``square_root_in_b`` with no B.
+
+    Returns
+    -------
+    BatchReactor
+        Charged with A alone, so B stays at zero, and the exact Jacobian is
+        not finite at any point of a solve.
+    """
+    unit = reactor(BatchReactor, kinetic_model=square_root_in_b,
+                   params_f=np.array([0.5]))  # [-]
+    charge = CHARGE * np.array([1.0, 0.0, 0.0, 0.0, 0.0])  # [kmol/m**3]
+    unit.Phases = LiquidPhase(DATA_PATH, temp=TEMP_RXN, mole_conc=charge,
+                              vol=VOLUME, name_solv="solvent")
+
+    return unit
 
 
 def on_off_reactor():
@@ -833,15 +871,124 @@ class ReadsALiveVessel(ContinuousVesselController):
 
 
 def test_a_live_object_behind_a_function_is_caught():
-    """It traces without an error and would compute with a frozen state."""
+    """It traces without an error and would compute with a frozen state.
+
+    Its rates follow the last point the vessel was evaluated at, which the
+    comparison sees before it compares with the compiled model.
+    """
     vessels = []
     unit = reactor(controller=ReadsALiveVessel(lambda: vessels[0]))
     vessels.append(unit)
     time, states = start(unit)
     states = with_every_species(states)
 
+    with pytest.raises(PharmaPyNonImplementedError,
+                       match="keeps memory.*live vessel"):
+        TracedModel(unit, time, states)
+
+
+class BranchesOnTheTimeType(ContinuousVesselController):
+    """Run 5 K hotter when the time is a number, which a trace never is."""
+
+    def update_state(self, time, completed_state, unit):
+        """Add 5 K to the profile for a numeric time.
+
+        Parameters
+        ----------
+        time, completed_state, unit
+            As ``Controller.update_state``.
+        """
+        super().update_state(time, completed_state, unit)
+
+        if isinstance(time, float):
+            for key in self.states:
+                self.states[key] = self.states[key] + 5.0  # [K]
+
+
+def test_a_branch_on_the_time_type_is_caught():
+    """No memory, but the compiled rates are not the unit's."""
+    unit = reactor(controller=BranchesOnTheTimeType(lambda time: TEMP_RXN))
+    time, states = start(unit)
+    states = with_every_species(states)
+
     with pytest.raises(RuntimeError, match="does not reproduce the unit"):
         TracedModel(unit, time, states)
+
+
+class FeedOnTheErrorInC(ContinuousVesselController):
+    """Set the feed from the error in C, with or without an integral term.
+
+    The integral is a Python attribute that every evaluation adds to: memory
+    that a trace freezes. Without it the controller is proportional.
+    """
+
+    SET_POINT = 0.5  # [kg] of C in the reactor
+    GAIN = 2.0  # [1/kg], relative flow change per kg of error
+    INTEGRAL_TIME = 30.0  # [s]
+    FLOOR = 0.05  # [-], smallest share of the nominal feed
+
+    def __init__(self, integral):
+        """Choose the form.
+
+        Parameters
+        ----------
+        integral : bool
+            Keep an integral term as an attribute.
+        """
+        super().__init__(lambda time: TEMP_RXN)
+        self.integral = integral
+        self.accumulated = 0.0  # [kg s]
+        self.last_time = None  # [s]
+
+    def actuate(self, time, completed_state, unit, resolved_inlets=None,
+                resolved_outlets=None):
+        """Set the feed flow on the first pass and the outlet on the second.
+
+        Parameters
+        ----------
+        time, completed_state, unit, resolved_inlets, resolved_outlets
+            As ``Controller.actuate``.
+        """
+        if resolved_inlets is not None:
+            super().actuate(time, completed_state, unit, resolved_inlets,
+                            resolved_outlets)
+            return
+
+        masses = completed_state[StateKey("mass_j", PhaseRef("liquid", 0))]
+        error = self.SET_POINT - masses[2]  # [kg]
+
+        if self.integral:
+            if self.last_time is not None:
+                self.accumulated = self.accumulated + error * (
+                    time - self.last_time)  # [kg s]
+
+            self.last_time = time  # [s]
+
+        action = error + self.accumulated / self.INTEGRAL_TIME  # [kg]
+        key = OperatingKey("vol_flow", connection=0,
+                           phaseref=PhaseRef("liquid", 0), port="inlet")
+        self.operating_conditions[key] = FEED_FLOW * xp.maximum(
+            1.0 + self.GAIN * action, self.FLOOR)  # [m**3/s]
+
+
+@pytest.mark.parametrize("integral", [False, True])
+def test_a_controller_with_memory_is_refused(integral):
+    """Its rates at the start move once it has seen later points.
+
+    The comparison runs the unit at the start, at a nudged state and at 16
+    times up to ``end_time``, then at the start again.
+    """
+    unit = reactor(controller=FeedOnTheErrorInC(integral))
+    time, states = start(unit)
+    end_time = 60.0  # [s]
+
+    if not integral:
+        TracedModel(unit, time, states, end_time=end_time)
+        return
+
+    with pytest.raises(PharmaPyNonImplementedError,
+                       match=r"keeps memory.*solver states.*588"):
+        TracedModel(unit, time, states, end_time=end_time)
 
 
 # ---------------------------------------------------------------------
