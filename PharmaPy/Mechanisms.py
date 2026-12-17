@@ -3,6 +3,7 @@ import inspect
 import warnings
 import numpy as np
 import copy
+from dataclasses import replace
 from PharmaPy.DataClasses import (StateVariable,PhaseConnection,PhaseMapping,
                                   PhaseRef,PhaseStateCollection,PhaseStateVariable,
                                   StateKey,StateCollection,StreamConnection,IntraPhaseProcess,
@@ -322,9 +323,11 @@ class CrossPhaseTransferMechanism(Mechanism):
         pass
 class MechanismView:
 
-    def __init__(self, mechanism, direction):
+    def __init__(self, mechanism, direction, pair=None):
         self.mechanism = mechanism
         self.direction = direction
+        # The ReversibleTransferMechanism this view belongs to, or None.
+        self.pair = pair
 
     def __getattr__(self, name):
         mechanism = object.__getattribute__(self, 'mechanism')
@@ -336,6 +339,7 @@ class MechanismView:
 
         copied.mechanism = copy.deepcopy(self.mechanism, memo)
         copied.direction = self.direction
+        copied.pair = copy.deepcopy(self.pair, memo)
 
         return copied
 
@@ -369,17 +373,22 @@ class MechanismView:
         returns, so only one view may keep a net rate of exactly zero. The
         forward view keeps it, so the balance is counted once, as the
         original ``method_of_moments`` of ``Crystallizers.py`` evaluates it
-        once. Zero is a common state, not only a boundary: nuclei born at
-        zero size carry no mass, so a moment or QMOM crystallizer with its
-        default ``rad`` = 0, started from zero moments, has a net mass rate
-        of exactly zero while it nucleates. When both views kept that
-        result, mu_0 grew at twice the nucleation rate.
+        once. The two views of a pair also share one evaluation of it
+        (``ReversibleTransferMechanism.evaluate``). Zero is a common state,
+        not only a boundary: nuclei born at zero size carry no mass, so a
+        moment or QMOM crystallizer with its default ``rad`` = 0, started
+        from zero moments, has a net mass rate of exactly zero while it
+        nucleates. When both views kept that result, mu_0 grew at twice the
+        nucleation rate.
         """
 
-        result = self.mechanism.get_solver_state_rates(
-            *args,
-            **kwargs,
-        )
+        if self.pair is None:
+            result = self.mechanism.get_solver_state_rates(
+                *args,
+                **kwargs,
+            )
+        else:
+            result = self.pair.evaluate(self.direction, *args, **kwargs)
 
         if self.direction == "forward":
             if result.net_mass_rate < 0:
@@ -408,14 +417,97 @@ class MechanismView:
 
     
 class ReversibleTransferMechanism:
+    """Two views of one mechanism, for a transfer that can run both ways.
+
+    Parameters
+    ----------
+    source_mechanism : CrossPhaseTransferMechanism
+        Mechanism whose ``net_mass_rate`` [kg/s] takes either sign, such as a
+        population balance that crystallizes and dissolves.
+
+    Attributes
+    ----------
+    forward, reverse : MechanismView
+        The views for the two phase connections. Each keeps the rates on its
+        own side of a zero net mass rate.
+
+    Notes
+    -----
+    The vessel asks both views at every right-hand-side evaluation, with the
+    same state, and one of them drops the result. A population balance is
+    most of a crystallizer's right-hand side, so ``evaluate`` computes it for
+    the view asked first and hands it to the other.
+    """
 
     def __init__(
         self,
         source_mechanism:CrossPhaseTransferMechanism,
     ):
 
-        self.forward = MechanismView(source_mechanism,"forward")
-        self.reverse  = MechanismView(source_mechanism,"reverse")
+        self.mechanism = source_mechanism
+        self._handover = None
+        self.forward = MechanismView(source_mechanism,"forward",self)
+        self.reverse  = MechanismView(source_mechanism,"reverse",self)
+
+    def __deepcopy__(self, memo):
+        # Without the result in hand, which belongs to the original's state.
+        copied = type(self).__new__(type(self))
+        memo[id(self)] = copied
+
+        copied.mechanism = copy.deepcopy(self.mechanism, memo)
+        copied._handover = None
+        copied.forward = copy.deepcopy(self.forward, memo)
+        copied.reverse = copy.deepcopy(self.reverse, memo)
+
+        return copied
+
+    def evaluate(self, direction, *, connection, completed_state, time,
+                 **kwargs):
+        """Return the mechanism's result, computed once for both views.
+
+        Parameters
+        ----------
+        direction : {'forward', 'reverse'}
+            View that asks.
+        connection : PhaseConnection
+            The view's own phase connection.
+        completed_state : dict
+            Solver and derived states keyed by ``StateKey``. The vessel makes
+            a new one for every evaluation, which is how the second view is
+            recognized as asking about the same point.
+        time : float
+            Integration time [s].
+        **kwargs
+            Passed on to the mechanism: the source and sink phases.
+
+        Returns
+        -------
+        TransferResult
+            The mechanism's result, with an ``aux`` of the view's own: the
+            vessel writes to it, and reads the connection from it.
+
+        Notes
+        -----
+        A result is handed over once, to the other view, for the same
+        ``completed_state`` and ``time`` objects. Anything else computes
+        afresh, so no result outlives its evaluation.
+        """
+        handover, self._handover = self._handover, None
+
+        if handover is not None:
+            asked_first, state, when, result = handover
+
+            if (asked_first != direction and state is completed_state
+                    and when is time):
+                return replace(
+                    result, aux={**result.aux, "connection": connection})
+
+        result = self.mechanism.get_solver_state_rates(
+            connection=connection, completed_state=completed_state,
+            time=time, **kwargs)
+        self._handover = (direction, completed_state, time, result)
+
+        return result
 
     
 class ReactionMechanism(Mechanism):
