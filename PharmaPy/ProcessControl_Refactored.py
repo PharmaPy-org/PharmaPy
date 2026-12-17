@@ -2,12 +2,41 @@ from PharmaPy.DataClasses import (PhaseConnection,PhaseMapping,PhaseRef,PhaseSta
                                   IntraPhaseProcess,StateCollection,StateKey,StateVariable,StreamConnection,
                                   OperatingKey, StateEvent)
 from typing import Any
+import copy
 from PharmaPy import xp as np
 
 eps = np.finfo(float).eps
 
 
 class Controller:
+    """
+    A vessel's controller: it sets manipulated variables and controlled states.
+
+    A vessel has one controller, which may act on several variables.
+    ``actuate`` sets manipulated variables in ``operating_conditions``, and
+    ``update_state`` sets controlled states, such as an imposed temperature, in
+    ``states``.
+
+    A controller that needs memory, such as the integral of a PI loop,
+    declares it in ``solver_states``, as a mechanism declares its own, and
+    gives its rate in ``get_solver_state_rates``, or for a state declared
+    ``state_type='alg'`` its residual in ``get_solver_state_residuals``. The
+    vessel integrates these states with its others, so the memory follows the
+    accepted trajectory only, is replayed with the results and is an input of
+    a compiled right-hand side. The control law reads them from
+    ``completed_state``. An attribute of the same name gives the starting
+    value only (``initial_solver_state``). Memory kept in an attribute that
+    ``actuate`` adds to would also add up the trial points an integrator
+    evaluates and rejects, and a compiled right-hand side would freeze it.
+
+    The vessel registers these states when its phases are set, so give the
+    vessel its controller before that: in its constructor, or before
+    assigning ``Phases``.
+    """
+
+    # StateVariable templates of the controller's own solver states. The
+    # vessel registers copies with no phase, as it registers global_temp.
+    solver_states = ()
 
     def __init__(self):
         self.states = {}
@@ -16,6 +45,177 @@ class Controller:
     def reset(self):
         self.states.clear()
         self.operating_conditions.clear()
+
+    @property
+    def solver_state_keys(self):
+        """
+        Keys of the solver states this controller declares.
+
+        Returns
+        -------
+        tuple of StateKey
+            One key per entry of ``solver_states``, in that order, with no
+            phase.
+        """
+        return tuple(StateKey(state.name) for state in self.solver_states)
+
+    def owns_state(self, state_key):
+        """
+        Return whether a solver state is one this controller declares.
+
+        Parameters
+        ----------
+        state_key : StateKey
+            Key of a solver state.
+
+        Returns
+        -------
+        bool
+        """
+        return state_key in self.solver_state_keys
+
+    def add_solver_state_variables(self, collection, overwrite=False):
+        """
+        Register this controller's solver states with a vessel.
+
+        Parameters
+        ----------
+        collection : StateCollection
+            The vessel's solver states. Each state is added as a copy with no
+            phase.
+        overwrite : bool, optional
+            Replace a state of the same key already in ``collection``. Default
+            False.
+        """
+        for state in self.solver_states:
+            copied = copy.deepcopy(state)
+            copied.phaseref = None
+            collection.add(copied, overwrite)
+
+    def initial_solver_state(self, state_key, unit=None):
+        """
+        Return the value a solver state of this controller starts from.
+
+        Parameters
+        ----------
+        state_key : StateKey
+            One of ``solver_state_keys``.
+        unit : MultiPhaseVessel, optional
+            The vessel, for a subclass whose starting value comes from it,
+            such as a filtered measurement that starts at the measurement.
+
+        Returns
+        -------
+        float or numpy.ndarray or None
+            The attribute of the state's name, in the state's units; None if
+            there is none.
+
+        Notes
+        -----
+        The vessel keeps that attribute at the value it evaluated last
+        (``update_solver_states``). A solve that continues another therefore
+        starts where it ended, and ``MultiPhaseVessel.reset()`` puts the
+        attribute back to the value the first solve started from.
+        """
+        return getattr(self, state_key.name, None)
+
+    def update_solver_states(self, completed_state, keys=None):
+        """
+        Hold each solver state's attribute at the value just evaluated.
+
+        Parameters
+        ----------
+        completed_state : dict
+            States keyed by ``StateKey``, each in its own units.
+        keys : tuple of StateKey, optional
+            States to copy; ``solver_state_keys`` by default. The vessel
+            passes the keys it cached when it compiled.
+
+        Notes
+        -----
+        The attribute gives the next solve its starting value only. A control
+        law that read it instead of ``completed_state`` would follow the last
+        point evaluated, which a compiled right-hand side cannot see.
+        """
+        if keys is None:
+            keys = self.solver_state_keys
+
+        for key in keys:
+            if key in completed_state:
+                setattr(self, key.name, completed_state[key])
+
+    def get_solver_state_rates(
+        self,
+        time,
+        completed_state,
+        unit,
+        resolved_inlets=None,
+        resolved_outlets=None,
+        operating_conditions=None,
+    ):
+        """
+        Return the rates of this controller's differential solver states.
+
+        Parameters
+        ----------
+        time : float
+            Time [s].
+        completed_state : dict
+            States keyed by ``StateKey``, each in its own units, this
+            controller's among them.
+        unit : MultiPhaseVessel
+            The vessel, its phases at ``completed_state``.
+        resolved_inlets, resolved_outlets : StreamConditions, optional
+            The streams of the same evaluation. The outlets are those after
+            the no-backflow floor and the positivity limiter: what left.
+        operating_conditions : dict, optional
+            The operating conditions of the same evaluation, keyed by
+            ``OperatingKey``.
+
+        Returns
+        -------
+        dict
+            ``{StateKey: rate}`` for each differential state of
+            ``solver_states``, in its units per second. Empty here.
+
+        Notes
+        -----
+        The vessel calls this after its balances, and only for a controller
+        that declares solver states.
+        """
+        return {}
+
+    def get_solver_state_residuals(
+        self,
+        time,
+        completed_state,
+        unit,
+        resolved_inlets=None,
+        resolved_outlets=None,
+        operating_conditions=None,
+    ):
+        """
+        Return the residuals of this controller's algebraic solver states.
+
+        Parameters
+        ----------
+        time, completed_state, unit, resolved_inlets, resolved_outlets, operating_conditions
+            As ``get_solver_state_rates``.
+
+        Returns
+        -------
+        dict
+            ``{StateKey: residual}`` for each state of ``solver_states``
+            declared ``state_type='alg'``, zero where it is consistent, in the
+            units of its constraint. Empty here.
+
+        Notes
+        -----
+        An algebraic state, for a control law that is implicit, makes the
+        vessel a differential-algebraic system. It needs a backend that solves
+        one, such as ``AssimuloDAEBackend`` or ``CasadiBackend``.
+        """
+        return {}
 
     def compute_states(
         self,
@@ -434,12 +634,30 @@ class DefaultContinuousVesselVolume(Controller):
             for transfer in connection
         )
 
-    def requested_outlet_flow(self, unit, resolved_inlets=None):
+    def requested_outlet_flow(self, unit, resolved_inlets=None,
+                              completed_state=None):
         """
         The outlet the loop asks for before the no-backflow floor.
 
         Shared by actuate and the switching event so both describe the same
         surface.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel
+            Vessel whose volume ``unit.Phases.vol`` [m**3] is held.
+        resolved_inlets : StreamConditions, optional
+            Inlets resolved for the point; the template streams when None
+            (``total_inlet_flow``).
+        completed_state : dict, optional
+            States of the point, keyed by ``StateKey``. Unused here; a
+            subclass whose law reads its own solver states, such as an
+            integral, reads them from it.
+
+        Returns
+        -------
+        float
+            ``inlet + K * (V - V_target)`` [m**3/s].
         """
 
         inlet_flow = self.total_inlet_flow(unit, resolved_inlets)
@@ -484,7 +702,10 @@ class DefaultContinuousVesselVolume(Controller):
         placed with the feed that ``actuate`` sees in the right-hand side.
         The connections' template streams would place it with a flow the
         vessel never receives whenever the feed follows an upstream unit's
-        outlet trajectory, a ``DynamicInlet`` or a controller override.
+        outlet trajectory, a ``DynamicInlet`` or a controller override. It
+        also passes the point's ``completed_state`` to
+        ``requested_outlet_flow``, so a law that reads its own solver states
+        places the surface with the values the right-hand side uses.
         """
 
         if not unit.outlet_connections:
@@ -508,14 +729,17 @@ class DefaultContinuousVesselVolume(Controller):
             Returns
             -------
             float
-                ``inlet + K * (V - V_target)`` [m**3/s], with the inlet flow
-                resolved at ``time``. Zero where the outlet opens or closes.
+                ``requested_outlet_flow`` [m**3/s] at the point, with the
+                inlet flow resolved at ``time`` and the controller's solver
+                states taken from ``completed_state``. Zero where the outlet
+                opens or closes.
             """
 
             resolved_inlets = unit.resolve_current_inlets(
                 time, completed_state)
 
-            return float(self.requested_outlet_flow(unit, resolved_inlets))
+            return float(self.requested_outlet_flow(unit, resolved_inlets,
+                                                    completed_state))
 
         return [
             StateEvent(
