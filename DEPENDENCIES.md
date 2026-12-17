@@ -35,6 +35,9 @@ JAX is optional and compiles the right-hand side of the refactored vessels
 for `linux-64` only, because conda-forge has no `jaxlib` for `win-64`; on
 Windows the extra installs the wheels from PyPI. It also holds Assimulo
 3.4.3, whose build needs NumPy 1.26, so the lock resolves to JAX 0.7.1.
+CasADi, for `CasadiBackend`, is the pip extra `casadi` (with JAX) and is in
+the same pixi feature; conda-forge's `linux-64` build of CasADi 3.7.2 imports
+beside that NumPy.
 
 `pyclapeyron`, `JuliaCall`, and a compatible Julia 1.10 runtime are optional
 prototype dependencies used only by the exploratory
@@ -48,7 +51,7 @@ environment following
 pixi is the recommended developer/CI environment manager: its `[tool.pixi]`
 configuration in `pyproject.toml` provides a `default` (core, Assimulo-free),
 an `assimulo` (full backend), a `docs` (documentation toolchain), and a `jax`
-(JAX beside Assimulo, `linux-64` only) environment backed by a committed
+(JAX and CasADi beside Assimulo, `linux-64` only) environment backed by a committed
 `pixi.lock`, which is this repository's locked, reproducible way to obtain the conda-forge
 solver stack. `[project]` remains the source of truth for pip users under the
 `pharmapy-sim` distribution name; the Python import remains `PharmaPy`. The pixi
@@ -81,6 +84,8 @@ optional extra.
 - `jax>=0.7.1`: kept in the `jax` optional extra. The lower bound is the
   oldest release the compiled right-hand side was tested with. JAX 0.7.1
   needs Python 3.11, so pip refuses this extra on Python 3.9 and 3.10.
+- `casadi>=3.7.2`: kept in the `casadi` optional extra, beside JAX. The lower
+  bound is the release `CasadiBackend` was tested with.
 
 ## Documentation dependencies
 

@@ -81,8 +81,9 @@ class IntegratorBackend(ABC):
 
         raise NotImplementedError(
             f"{type(self).__name__} solves ODEs only, but this unit declares "
-            f"algebraic state(s) {keys}. Use AssimuloDAEBackend, or "
-            "DiffeqpyBackend, which handles them through a mass matrix."
+            f"algebraic state(s) {keys}. Use AssimuloDAEBackend, "
+            "CasadiBackend (PharmaPy.TracedBackends) or DiffeqpyBackend, "
+            "which handles them through a mass matrix."
         )
 
     def invalidate(self):

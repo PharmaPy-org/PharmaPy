@@ -56,6 +56,11 @@ assimulo = [
 jax = [
     "jax>=0.7.1",
 ]
+# CasadiBackend: CasADi on the model JAX compiles.
+casadi = [
+    "jax>=0.7.1",
+    "casadi>=3.7.2",
+]
 test = [
     "pytest",
 ]
@@ -107,7 +112,7 @@ PharmaPy = [
 # Sphinx docs CI job and Read the Docs run.
 #
 # A fourth, `jax`, runs the tests that compile a right-hand side (`-m jax`),
-# with Assimulo beside JAX. It is linux-64 only, because conda-forge has no
+# with Assimulo and CasADi beside JAX. It is linux-64 only, because conda-forge has no
 # jaxlib for win-64. On Windows install the `jax` extra with pip instead; see
 # TESTING.md.
 #
@@ -151,6 +156,8 @@ platforms = ["linux-64"]
 
 [tool.pixi.feature.jax.dependencies]
 jax = ">=0.7.1"
+# CasadiBackend. Mirrors the `casadi` extra.
+casadi = ">=3.7.2"
 # JAX's ml_dtypes 0.7.0 is built for NumPy 2 and fails to import beside the
 # NumPy 1.26 that Assimulo brings, though its metadata allows it.
 ml_dtypes = "<0.6"

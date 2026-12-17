@@ -1061,9 +1061,129 @@ number, or an object replaced on the unit, is then ignored without a warning.
 :code:`reactor.integrator.invalidate()` makes the next solve compile again,
 from the initial state.
 
-Not supported, and refused with an error: sensitivities
+Events are handled on the unit, not on the compiled model. After every event
+the backends read the declared numbers again, so an event that changes a
+declared number takes effect at once.
+
+State the compiled model cannot see
+-----------------------------------
+
+The compiled model is a fixed function of the time, the solver states and
+the declared numbers. JAX records the unit's Python code once, and every
+other number it reads is stored in the compiled function as it was then.
+Python code that later changes such a number changes the unit but not the
+compiled model. Nothing inside the compiled function can notice, so the
+solve goes on with the old number and returns a wrong answer without an
+error. Two kinds of unit do this.
+
+**Memory kept as an attribute.** A controller that adds to an attribute at
+every evaluation, for example an integral term:
+
+.. code-block:: python
+
+    class IntegratingLevel(DefaultContinuousVesselVolume):
+
+        def actuate(self, time, completed_state, unit,
+                    resolved_inlets=None, resolved_outlets=None):
+            error = unit.Phases.vol - self.target_volume  # [m**3]
+            self.integral += error * (time - self.last_time)  # [m**3 s]
+            self.last_time = time  # [s]
+            ...
+
+The compiled model keeps the integral it saw when it was compiled; the unit
+keeps adding to it. Such memory is wrong without JAX too: a solver
+evaluates the right-hand side at trial points, out of time order, and at
+steps it then rejects, so the attribute also adds up errors the solver
+threw away. A latch is the same kind of memory, such as an on/off switch
+that remembers its last position to give hysteresis. Keep memory as a solver
+state of the controller instead, which the solver integrates and the
+compiled model receives.
+
+**An event handler of its own.** A vessel whose :code:`handle_event` changes a
+number, for example a set point after the first event:
+
+.. code-block:: python
+
+    class StagedReactor(ContinuousReactor):
+
+        def handle_event(self, time, event_indices):
+            self.controller.target_volume = 2e-3  # [m**3]
+            return False  # do not stop
+
+Events are handled on the unit, so the compiled model goes on with the old
+target. Declare the numbers a handler changes: the backends read declared
+numbers again after every event, so the new target takes effect at once.
+
+Both are refused when the unit is compiled. The check costs nothing extra:
+the comparison that follows every compilation already evaluates the start
+state first and last, and a unit with memory gives two different answers
+there. It cannot see memory that only changes in conditions that comparison
+does not reach.
+
+To run such a unit anyway, for example a handler whose changes are all
+declared, pass :code:`allow_hidden_state=True` to the backend. Every located
+event and the end of every solve then compare the compiled model with the
+unit, at the cost of one more evaluation of each; a difference gives a
+warning, is counted in :code:`statistics` and makes the next solve compile
+again. :code:`CasadiBackend` locates no events, so it refuses a handler of
+its own all the same.
+
+Statistics
+----------
+
+
+:code:`reactor.integrator.statistics` reports, for the last solve, how often
+the exact Jacobian was evaluated and how many of its columns were difference
+quotients because a derivative was not finite (:code:`patched_columns`), as
+for a square root of a concentration at zero in a custom rate law. More than
+5 % of the columns gives a warning.
+
+Not supported
+-------------
+
+Refused with an error: sensitivities
 (:code:`eval_sens=True`), algebraic states and recycles (use
-:code:`AssimuloDAEBackend`), and the units below that cannot be compiled.
+:code:`AssimuloDAEBackend`, or :code:`CasadiBackend` below), and the units
+below that cannot be compiled.
+
+CasADi
+------
+
+:code:`CasadiBackend` solves the compiled model with CasADi's CVODES, or with
+IDAS when the unit has algebraic states (:code:`python -m pip install
+".[casadi]"`). It is the compiled route for a :code:`ConcurrentVessel` with
+:code:`tear_mode='algebraic'`. Options, the unit's step cap and its absolute
+tolerances are merged as in :code:`AssimuloBackend`, and declared numbers and
+:code:`check_undeclared` work as above. It does not stop at events: the
+solver steps through them, and a unit with an event that ends the run is
+refused. Without :code:`time_grid` a solve reports 201 times
+(:code:`n_points`).
+
+For control, solve short steps from the current state with the set point
+declared, and leave the comparison out:
+
+.. code-block:: python
+
+    from PharmaPy.TracedBackends import CasadiBackend
+
+    # The reactor's controller was built with a target_volume.
+    reactor.integrator = CasadiBackend(check_undeclared=False)
+    set_point = Parameters().add('level', reactor.controller,
+                                 'target_volume')  # [m**3]
+    reactor.solve_unit(runtime=600.0, parameters=set_point)  # compiles
+
+    for target in targets:  # [m**3]
+        reactor.controller.target_volume = target
+        start = reactor.elapsed_time  # [s]
+        reactor.solve_unit(time_grid=np.linspace(start, start + 10.0, 11))
+
+Steps with the same output times, counted from their start, reuse CasADi's
+integrator as well as the compiled model. Most of what is left of such a
+step is building the results, one evaluation of the unit per output time,
+so give few output times.
+
+What can be declared
+--------------------
 
 :code:`PharmaPy.Parameters.Parameters` can declare kinetic constants, a set
 point or gain, a feed's composition, temperature and flow, and a utility's
@@ -1073,6 +1193,9 @@ inlet temperature:
 
     parameters.add('level', reactor.controller, 'target_volume')  # [m**3]
     parameters.add('feed_conc', feed, 'mass_conc')  # [kg/m**3]
+
+The compiled model
+------------------
 
 :code:`PharmaPy.TracedBackends.TracedModel` is the compiled model itself, for
 use outside a backend. It gives the rates and their exact Jacobian:
@@ -1096,6 +1219,9 @@ use outside a backend. It gives the rates and their exact Jacobian:
 model with the unit at the start, at a state next to it, at 16 times up to
 :code:`end_time` and at points of the previous solve. It cannot see a change
 that has no effect at any of those points; declare such a number.
+
+Limits
+------
 
 JAX is set to double precision for the whole process. QMOM with
 size-dependent growth, agglomeration and breakage kernels, and a recycle

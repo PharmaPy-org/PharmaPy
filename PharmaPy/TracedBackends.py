@@ -3,7 +3,8 @@ Integrator backends that compile a unit's right-hand side with JAX.
 
 ``JaxBackend`` is ``ScipyBackend`` and ``JaxAssimuloBackend`` is
 ``AssimuloBackend`` (CVode), each on the compiled right-hand side with its
-exact Jacobian. Give one to a unit as its integrator; see
+exact Jacobian. ``CasadiBackend`` integrates it with CasADi's CVODES, or IDAS
+when the unit has algebraic states. Give one to a unit as its integrator; see
 ``_CompiledModelBackend`` for what they share and refuse.
 
 ``TracedModel`` records the ``unit_model`` of a ``MultiPhaseVessel`` or a
@@ -26,8 +27,8 @@ compiling takes about a second and a call takes well under a millisecond.
   unit before each solve, and compiles again with a warning if one has
   changed. ``check_undeclared=False`` on a backend leaves the comparison out.
 
-JAX is optional. It is imported when a backend is built or a model is
-compiled, not when this module is imported.
+JAX and CasADi are optional. They are imported when a backend is built or a
+model is compiled, not when this module is imported.
 """
 
 import warnings
@@ -37,7 +38,8 @@ import numpy as np
 
 from PharmaPy import xp
 from PharmaPy.Errors import PharmaPyNonImplementedError, PharmaPyTypeError
-from PharmaPy.IntegratorBackends import AssimuloBackend, ScipyBackend
+from PharmaPy.IntegratorBackends import (AssimuloBackend, IntegratorBackend,
+                                         ScipyBackend, _AssimuloOptions)
 from PharmaPy.Parameters import Parameters
 
 # ---------------------------------------------------------------------
@@ -82,6 +84,18 @@ WINDOW_POINTS = 16
 # least; at most twice as many.
 KEPT_POINTS = 8
 
+# Share of the Jacobian columns of one solve that may be difference
+# quotients before a backend warns [-] (TracedModel.jac). A design choice. A
+# column is patched where an exact derivative is not finite: a power below
+# one of a quantity at zero, such as a square root of a concentration in a
+# custom rate law while the species is absent. The built-in rate laws keep
+# such powers finite, and in one-hour solves of seven reactor and
+# crystallizer forms on both JAX backends no column was patched. One state in
+# twenty patched for a whole solve, or every state for one Jacobian in twenty,
+# is past it: then the Jacobian is often not the exact one, which costs
+# evaluations and may mean that an equation needs care at its boundary.
+PATCHED_SHARE = 0.05
+
 
 def import_jax():
     """
@@ -116,6 +130,63 @@ def import_jax():
     jax.config.update("jax_enable_x64", True)
 
     return jax
+
+
+def import_casadi():
+    """
+    Import CasADi.
+
+    Returns
+    -------
+    module
+        ``casadi``.
+
+    Raises
+    ------
+    ImportError
+        If CasADi is not installed, with how to install it.
+    """
+    try:
+        import casadi
+    except ImportError as error:
+        raise ImportError(
+            "CasadiBackend needs CasADi, which is not installed. Install it "
+            "with: python -m pip install \"casadi>=3.7.2\"."
+        ) from error
+
+    return casadi
+
+
+def _own_event_handlers(unit):
+    """
+    Return the vessels of a unit that handle events in their own way.
+
+    Parameters
+    ----------
+    unit : MultiPhaseVessel or ConcurrentVessel
+        A unit, with the members of a ConcurrentVessel.
+
+    Returns
+    -------
+    list of str
+        ``Class.handle_event`` for each vessel whose ``handle_event`` is not
+        that of ``MultiPhaseVessel`` or ``ConcurrentVessel``, on its class or
+        on the vessel itself.
+    """
+    from PharmaPy.ConcurrentVessel import ConcurrentVessel
+    from PharmaPy.MultiPhaseVessel import MultiPhaseVessel
+
+    found = []
+
+    for vessel in [unit] + list(getattr(unit, 'members', {}).values()):
+        base = (ConcurrentVessel if isinstance(vessel, ConcurrentVessel)
+                else MultiPhaseVessel)
+
+        if ('handle_event' in vars(vessel)
+                or type(vessel).handle_event is not base.handle_event):
+            found.append(f"{type(vessel).__name__}.handle_event")
+
+    return found
 
 
 def _time_argument(time):
@@ -173,6 +244,12 @@ class TracedModel:
     end_time : float, optional
         Time the solve ends at [s]. The compiled model is then also compared
         with the unit at times up to it.
+    allow_hidden_state : bool, optional
+        Compile, with a warning, a unit that keeps or changes state where the
+        compiled model cannot see it, instead of refusing it: rates that
+        depend on where it was evaluated before (``_check_memory``), or an
+        event handler that may change the unit (``_check_event_handling``).
+        Default False. A backend then guards its solves with ``guard``.
 
     Attributes
     ----------
@@ -193,7 +270,10 @@ class TracedModel:
     ImportError
         If JAX is not installed.
     PharmaPyNonImplementedError
-        If the unit holds something that cannot be recorded yet, naming it.
+        If the unit holds something that cannot be recorded yet, naming it;
+        or, without ``allow_hidden_state``, if its rates depend on the points
+        it was evaluated at before (``_check_memory``) or an event handler
+        may change it (``_check_event_handling``).
     RuntimeError
         If the compiled model does not reproduce the unit (``mismatch``).
 
@@ -223,9 +303,12 @@ class TracedModel:
     Methods take and return NumPy arrays.
     """
 
-    def __init__(self, unit, time, states, parameters=None, end_time=None):
+    def __init__(self, unit, time, states, parameters=None, end_time=None,
+                 allow_hidden_state=False):
         self._jax = import_jax()
         self.unit = unit
+        self.allow_hidden_state = bool(allow_hidden_state)
+        self._check_event_handling(unit)
 
         states = _vector_argument(states)
         self.n_states = states.size
@@ -262,7 +345,11 @@ class TracedModel:
         self.jacobian_seconds = None  # [s]
         self._jac_time = None
 
-        problem = self.mismatch(unit, time, states, end_time)
+        problem, start_rates = self._compare(unit, time, states, end_time)
+
+        # With memory the comparison cannot tell anything else apart.
+        if self._check_memory(unit, *start_rates):
+            problem = None
 
         if problem is not None:
             raise RuntimeError(
@@ -596,7 +683,8 @@ class TracedModel:
         Notes
         -----
         The exact derivative is infinite where a fractional power meets zero,
-        such as a reaction order below one at a zero concentration. Such a
+        such as a square root of a concentration at zero in a custom rate
+        law. Such a
         column is replaced by a forward difference, the finite slope that
         any other backend would use there, and counted in
         ``patched_columns``.
@@ -662,6 +750,38 @@ class TracedModel:
 
         return np.array(self._jac_time(*self._arguments(time, states)),
                         dtype=float)
+
+    def casadi_function(self, name="pharmapy_rhs"):
+        """
+        Return the compiled right-hand side as a CasADi function.
+
+        Parameters
+        ----------
+        name : str, optional
+            Name of the function in CasADi.
+
+        Returns
+        -------
+        casadi.Function
+            ``f(t, x)``: time [s], shape ``(1, 1)``, and solver states, shape
+            ``(n_states, 1)``, each in its own units, to ``rhs`` [state
+            units/s]. Its Jacobian is ``jac_time`` and ``jac``. Keep the
+            object as long as anything built on it is used: CasADi does not
+            keep the Python objects behind it alive.
+
+        Raises
+        ------
+        ImportError
+            If CasADi is not installed.
+
+        Notes
+        -----
+        CasADi evaluates it numerically, through Python, and cannot see
+        inside it: no sparsity, no generated code, no second derivatives.
+        Declared parameters enter with the values ``refresh_parameters`` last
+        read.
+        """
+        return _casadi_rhs(self, name)
 
     # ------------------------------------------------------------------
     # Still the unit's model?
@@ -783,6 +903,25 @@ class TracedModel:
 
         Declare such numbers as parameters.
         """
+        return self._compare(unit, time, states, end_time)[0]
+
+    def _compare(self, unit, time, states, end_time=None):
+        """
+        Compare the compiled model with the unit; see ``mismatch``.
+
+        Parameters
+        ----------
+        unit, time, states, end_time
+            As ``mismatch`` takes them.
+
+        Returns
+        -------
+        problem : str or None
+            As ``mismatch`` returns it.
+        start_rates : tuple of numpy.ndarray
+            The unit's own rates at the start state, evaluated first and
+            evaluated last, each in the states' units per second.
+        """
         states = _vector_argument(states)
         start_sizes = self._term_sizes(time, states)
         nudged = self._nudged(time, states)
@@ -803,39 +942,265 @@ class TracedModel:
         # rates depend on the point evaluated before, not only on this one.
         points.append((time, states, start_sizes))
 
-        slices = unit.solver_state_collection.slices
         worst = 1.0  # [-], difference over tolerance
         problem = None
+        numeric_rates = []  # [state units/s]
 
         for when, at, sizes in points:
-            numeric = np.array(unit.unit_model(when, at), dtype=float)
-            compiled = self._rates(when, at)
+            excess, description, numeric = self._point_gap(unit, when, at,
+                                                           sizes)
+            numeric_rates.append(numeric)
 
-            same = (numeric == compiled) | (np.isnan(numeric)
-                                            & np.isnan(compiled))
-            sizes = np.where(np.isfinite(numeric), np.abs(numeric), 0) + sizes
+            if excess > worst:
+                worst, problem = excess, description
 
-            for key, block in slices.items():
-                allowed = (MATCH_RTOL * sizes[block]
-                           + MATCH_BLOCK_RTOL * np.max(sizes[block],
-                                                       initial=0.0))
-                gap = np.abs(numeric[block] - compiled[block])
-                gap = np.where(np.isfinite(gap), gap, np.inf)
+        return problem, (numeric_rates[0], numeric_rates[-1])
 
-                with np.errstate(divide='ignore', invalid='ignore'):
-                    excess = np.where(same[block], 0.0, gap / allowed)  # [-]
+    def _point_gap(self, unit, time, states, sizes):
+        """
+        Compare the compiled and the unit's rates at one point.
 
-                index = int(np.argmax(excess))
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            Unit to compare with; it is evaluated at the point.
+        time : float
+            Time [s].
+        states : numpy.ndarray
+            Solver states, each in its own units.
+        sizes : numpy.ndarray
+            ``_term_sizes`` at the point [state units/s].
 
-                if excess[index] > worst:
-                    worst = excess[index]
-                    name = unit.solver_state_collection.format_key(key)
-                    problem = (
-                        f"at t={float(when):g} s the rate of {name}[{index}] "
-                        f"is {numeric[block][index]:.6g} for the unit and "
-                        f"{compiled[block][index]:.6g} compiled")
+        Returns
+        -------
+        excess : float
+            The largest gap over what it may be (``mismatch``) [-]. Above 1
+            the two differ.
+        description : str
+            Where it is, with both rates and the gap.
+        numeric : numpy.ndarray
+            The unit's rates [state units/s].
+        """
+        numeric = np.array(unit.unit_model(time, states), dtype=float)
+        compiled = self._rates(time, states)
 
-        return problem
+        same = (numeric == compiled) | (np.isnan(numeric)
+                                        & np.isnan(compiled))
+        sizes = np.where(np.isfinite(numeric), np.abs(numeric), 0) + sizes
+        worst, description = 0.0, ""
+
+        for key, block in unit.solver_state_collection.slices.items():
+            allowed = (MATCH_RTOL * sizes[block]
+                       + MATCH_BLOCK_RTOL * np.max(sizes[block], initial=0.0))
+            gap = np.abs(numeric[block] - compiled[block])
+            gap = np.where(np.isfinite(gap), gap, np.inf)
+
+            with np.errstate(divide='ignore', invalid='ignore'):
+                excess = np.where(same[block], 0.0, gap / allowed)  # [-]
+
+            index = int(np.argmax(excess))
+
+            if excess[index] > worst:
+                worst = float(excess[index])
+                name = unit.solver_state_collection.format_key(key)
+                description = (
+                    f"at t={float(time):g} s the rate of {name}[{index}] is "
+                    f"{numeric[block][index]:.6g} for the unit and "
+                    f"{compiled[block][index]:.6g} compiled, a gap of "
+                    f"{gap[index]:.3g} where {allowed[index]:.3g} is "
+                    "rounding")
+
+        return worst, description, numeric
+
+    def guard(self, unit, time, states):
+        """
+        Compare the compiled model with the unit at one point of a solve.
+
+        For a unit compiled with ``allow_hidden_state``; the backends
+        call it at every located event and at the end of every solve.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            The unit being solved. It is evaluated at the point.
+        time : float
+            Time [s].
+        states : array-like
+            Solver states, each in its own units.
+
+        Returns
+        -------
+        str or None
+            None when the two agree by ``mismatch``'s rule, else where they
+            differ most.
+
+        Notes
+        -----
+        The comparison is at the nudged state (``_nudged``), as after
+        compiling. An event lies on a switching surface, where the two can
+        take different branches by rounding alone, such as an outlet that
+        opens at a target volume; memory moves the rates on either side.
+
+        Costs one evaluation of the unit and of the compiled rates and
+        Jacobian, and up to ``FILL_ROUNDS`` more of the compiled rates.
+        """
+        nudged = self._nudged(time, _vector_argument(states))
+        excess, description, _ = self._point_gap(
+            unit, time, nudged, self._term_sizes(time, nudged))
+
+        return description if excess > 1 else None
+
+    def _check_event_handling(self, unit):
+        """
+        Find event handling that may change the unit within a solve.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            Unit to compile, after ``compile_structure()``.
+
+        Raises
+        ------
+        PharmaPyNonImplementedError
+            Without ``allow_hidden_state``, if the unit or a member of it
+            overrides ``handle_event``, or a compiled event has a callback,
+            naming them.
+
+        Warns
+        -----
+        RuntimeWarning
+            For the same, with ``allow_hidden_state``.
+
+        Notes
+        -----
+        Events are handled on the unit, not on the compiled model. The
+        handlers of ``MultiPhaseVessel`` and ``ConcurrentVessel`` change
+        nothing; they only decide whether the run ends. Another handler may
+        change a number the compiled model froze, and the solve would go on
+        with the old one. The backends read the declared parameters again
+        after every event, so a handler that changes a declared number takes
+        effect at once.
+        """
+        found = _own_event_handlers(unit)
+
+        for event in unit.compiled_events:
+            # StateEvent spells the field ``callbakc``; nothing calls it yet.
+            if (getattr(event, 'callbakc', None) is not None
+                    or getattr(event, 'callback', None) is not None):
+                found.append(f"the callback of event {event.name!r}")
+
+        if not found:
+            return
+
+        what = (f"This {type(unit).__name__} handles events in its own way "
+                f"({', '.join(found)}), on the unit, where the compiled "
+                "model cannot see what the handler changes.")
+
+        if self.allow_hidden_state:
+            warnings.warn(
+                f"{what} It is compiled because allow_hidden_state is set: "
+                "the declared parameters are read again after every event, "
+                "and every located event and the end of every solve compare "
+                "the compiled model with the unit.", RuntimeWarning,
+                stacklevel=3)
+            return
+
+        raise PharmaPyNonImplementedError(
+            f"{what} A change to a number that is not declared would be "
+            "ignored for the rest of the solve. Declare what the handler "
+            "changes (PharmaPy.Parameters), which is read again after every "
+            "event, and give the backend allow_hidden_state=True, which also "
+            "compares the compiled model with the unit after every event "
+            "and at the end of every solve.")
+
+    def _check_memory(self, unit, first, last):
+        """
+        Find a unit whose rates depend on where it was evaluated before.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            The unit compiled.
+        first, last : numpy.ndarray
+            Its own rates at the start state, evaluated first and evaluated
+            last by ``_compare``, with the other points in between [state
+            units/s].
+
+        Returns
+        -------
+        bool
+            True if the two differ and ``allow_hidden_state`` is set.
+
+        Raises
+        ------
+        PharmaPyNonImplementedError
+            If the two are not exactly equal and the unit is not allowed to
+            depend on its history, naming the state that moved most.
+
+        Warns
+        -----
+        RuntimeWarning
+            If they differ and it is allowed.
+
+        Notes
+        -----
+        Memory kept as a Python attribute, such as an integral term that a
+        controller adds to at each call, or read from the live vessel, whose
+        phases hold the last point evaluated, is frozen by the trace at its
+        value at compiling, and the compiled model would then be wrong within
+        a solve without a warning. The same evaluation at the same point gives
+        the same numbers bit for bit unless something kept memory, so no
+        tolerance is used. It costs no evaluation of its own and runs once
+        per compilation, not before every solve.
+
+        Memory that only moves in conditions none of the compared points
+        reaches is not seen. Without ``end_time`` every point is at the start
+        time, so memory of time differences is not seen either; the backends
+        always give it.
+        """
+        if np.array_equal(first, last, equal_nan=True):
+            return False
+
+        with np.errstate(invalid='ignore'):
+            moved = np.abs(last - first)  # [state units/s]
+
+        index = int(np.argmax(np.where(np.isnan(moved), np.inf, moved)))
+        key = next(key for key, block in
+                   unit.solver_state_collection.slices.items()
+                   if block.start <= index < block.stop)
+        name = unit.solver_state_collection.format_key(key)
+        position = index - unit.solver_state_collection.slices[key].start
+
+        found = (
+            f"The rates of this {type(unit).__name__} at its start state "
+            "changed after it was evaluated at other points: the rate of "
+            f"{name}[{position}] went from {first[index]:.6g} to "
+            f"{last[index]:.6g}.")
+
+        if self.allow_hidden_state:
+            warnings.warn(
+                f"{found} It is compiled as it is now, because "
+                "allow_hidden_state is set: every located event and "
+                "the end of every solve compare the compiled model with the "
+                "unit, warn if they differ and compile again for the next "
+                "solve.", RuntimeWarning, stacklevel=3)
+
+            return True
+
+        raise PharmaPyNonImplementedError(
+            f"{found} Something on the unit keeps memory between "
+            "evaluations, such as a controller that adds to an integral "
+            "term in actuate or update_state, or one that reads the live "
+            "vessel, whose phases hold the last point evaluated. A compiled "
+            "model would freeze it and give wrong results without a "
+            "warning. Read the vessel through the arguments a controller is "
+            "given, and keep memory as solver states; controllers that own "
+            "solver states come with chain PR 5 of "
+            "https://github.com/PharmaPy-org/PharmaPy/issues/588. To run it "
+            "anyway, give the backend allow_hidden_state=True: each "
+            "located event and the end of each solve then cost one more "
+            "evaluation of the unit and of the compiled model, and a "
+            "difference gives a warning and a new compilation.")
 
     def reusable_for(self, unit, time, states, parameters=None,
                      end_time=None, check=True):
@@ -905,7 +1270,158 @@ class TracedModel:
                 "compiling, declare it (PharmaPy.Parameters).",
                 RuntimeWarning, stacklevel=2)
 
-        return TracedModel(unit, time, states, parameters, end_time)
+        return TracedModel(unit, time, states, parameters, end_time,
+                           self.allow_hidden_state)
+
+
+def _casadi_rhs(model, name):
+    """
+    Wrap a compiled model as a CasADi function with its exact Jacobian.
+
+    Parameters
+    ----------
+    model : TracedModel
+        The compiled model.
+    name : str
+        Name of the function in CasADi.
+
+    Returns
+    -------
+    casadi.Callback
+        ``f(t, x)``, as ``TracedModel.casadi_function`` describes it.
+
+    Notes
+    -----
+    Both functions work on CasADi's buffers directly (``eval_buffer``), which
+    saves converting every argument to and from CasADi's matrices. CasADi
+    stores a matrix column by column.
+
+    CasADi forms forward derivatives from the Jacobian in chunks of 64
+    directions, and asks for the whole Jacobian for each chunk at the same
+    point: four times per Newton matrix at 205 states. The last one is kept
+    and given again for the same time and states.
+    """
+    ca = import_casadi()
+    n = model.n_states
+    sizes = (1, n)  # inputs: time [s], states
+    # (time [s], states as bytes) and d f / d x there.
+    last = {'point': None, 'jacobian': None}
+
+    def time_and_states(arg):
+        """Return the time [s] and states of CasADi's input buffers."""
+        time, states = (np.zeros(size) if buffer is None
+                        else np.frombuffer(buffer, dtype=float, count=size)
+                        for buffer, size in zip(arg, sizes))
+
+        return float(time[0]), states
+
+    class Jacobian(ca.Callback):
+        """``d f / d t`` and ``d f / d x``, from inputs ``t``, ``x``, ``f``."""
+
+        def __init__(self, name, opts):
+            """Build it under the name and options CasADi gives."""
+            ca.Callback.__init__(self)
+            self.construct(name, opts)
+
+        def get_n_in(self):
+            """Return 3: ``t``, ``x`` and the value of ``f``."""
+            return 3
+
+        def get_n_out(self):
+            """Return 2: ``d f / d t`` and ``d f / d x``."""
+            return 2
+
+        def get_sparsity_in(self, index):
+            """Return the dense shape of input ``index``."""
+            return ca.Sparsity.dense((1, n, n)[index], 1)
+
+        def get_sparsity_out(self, index):
+            """Return the dense shape of output ``index``."""
+            return ca.Sparsity.dense(n, sizes[index])
+
+        def has_eval_buffer(self):
+            """Return True: evaluate on CasADi's buffers."""
+            return True
+
+        def eval_buffer(self, arg, res):
+            """Write the blocks CasADi asks for into ``res``; return 0."""
+            time, states = time_and_states(arg)
+
+            # CasADi passes None for a block it does not need; an integrator
+            # needs the states' block only.
+            if res[0] is not None:
+                np.frombuffer(res[0], dtype=float)[:] = model.jac_time(
+                    time, states)
+
+            if res[1] is not None:
+                point = (time, states.tobytes())
+
+                if last['point'] != point:
+                    last['jacobian'] = model.jac(time, states)
+                    last['point'] = point
+
+                np.frombuffer(res[1], dtype=float).reshape(
+                    (n, n), order="F")[:] = last['jacobian']
+
+            return 0
+
+    class RightHandSide(ca.Callback):
+        """``f(t, x)``, evaluated by the compiled model."""
+
+        def __init__(self):
+            """Build it under the function's name."""
+            ca.Callback.__init__(self)
+            # CasADi keeps no reference to the Jacobians it asks for.
+            self.derivatives = []
+            self.construct(name, {})
+
+        def get_n_in(self):
+            """Return 2: ``t`` and ``x``."""
+            return 2
+
+        def get_n_out(self):
+            """Return 1: the rates."""
+            return 1
+
+        def get_name_in(self, index):
+            """Return the name of input ``index``."""
+            return ("t", "x")[index]
+
+        def get_name_out(self, index):
+            """Return the name of the output."""
+            return "ode"
+
+        def get_sparsity_in(self, index):
+            """Return the dense shape of input ``index``."""
+            return ca.Sparsity.dense(sizes[index], 1)
+
+        def get_sparsity_out(self, index):
+            """Return the dense shape of the output."""
+            return ca.Sparsity.dense(n, 1)
+
+        def has_eval_buffer(self):
+            """Return True: evaluate on CasADi's buffers."""
+            return True
+
+        def eval_buffer(self, arg, res):
+            """Write the rates [state units/s] into ``res``; return 0."""
+            np.frombuffer(res[0], dtype=float)[:] = model.rhs(
+                *time_and_states(arg))
+
+            return 0
+
+        def has_jacobian(self):
+            """Return True: the exact Jacobian is available."""
+            return True
+
+        def get_jacobian(self, name, inames, onames, opts):
+            """Return the Jacobian function, and keep it alive."""
+            jacobian = Jacobian(name, opts)
+            self.derivatives.append(jacobian)
+
+            return jacobian
+
+    return RightHandSide()
 
 
 class _CompiledModelBackend:
@@ -913,7 +1429,7 @@ class _CompiledModelBackend:
     What the integrator backends on a ``TracedModel`` have in common.
 
     Comes before an ``IntegratorBackend`` among the bases of a class. The
-    parent integrates, locates the events and stores the results as always.
+    parent integrates, handles the events and stores the results as always.
     Events and the replay of the results run on the unit itself, not on the
     compiled model.
 
@@ -925,6 +1441,16 @@ class _CompiledModelBackend:
         Compare the compiled model with the unit before every solve after the
         first, to find a changed number that was not declared. Default True.
         May also be set between solves.
+    allow_hidden_state : bool, optional
+        Compile a unit that keeps or changes state where the compiled model
+        cannot see it, instead of refusing it: one whose rates depend on
+        where it was evaluated before, such as with a controller that keeps
+        an integral term as an attribute, or one with its own event handler.
+        Default False. Each located event and the end of each solve then cost
+        one more evaluation of the unit and of the compiled model
+        (``TracedModel.guard``); a difference gives a warning, is counted in
+        ``statistics`` and makes the next solve compile again. Read when the
+        model is compiled.
     **kwargs
         The parent's other arguments.
 
@@ -954,15 +1480,25 @@ class _CompiledModelBackend:
     -----
     The comparison that follows every compilation is always made.
 
+    After every event the unit handled, the declared parameters are read
+    again (``_after_event``), so a handler that changes a declared number
+    takes effect at once. With ``allow_hidden_state`` the compiled model is
+    then also compared with the unit; on a difference the solve goes on with
+    the model as compiled and only the next one compiles again. Without it,
+    nothing is compared during a solve.
+
     Refused: sensitivities and Jacobian-vector products; algebraic states and
-    recycles; and what ``TracedModel`` cannot compile.
+    recycles, except algebraic ones on a backend that ``supports_algebraic``;
+    and what ``TracedModel`` cannot compile.
     """
 
-    def __init__(self, options=None, check_undeclared=True, **kwargs):
+    def __init__(self, options=None, check_undeclared=True,
+                 allow_hidden_state=False, **kwargs):
         import_jax()
         super().__init__(options=options, **kwargs)
 
         self.check_undeclared = check_undeclared
+        self.allow_hidden_state = bool(allow_hidden_state)
         self.parameters = None
         self.model = None
         self.compilations = 0
@@ -971,6 +1507,14 @@ class _CompiledModelBackend:
         self._duration = None
         # The model was just compiled for the solve that is about to start.
         self._fresh = False
+        # A guard found the model out of date: compile before the next solve.
+        self._stale = False
+        # Comparisons made during solves, and those that found a difference.
+        self._guards = {'checks': 0, 'differences': 0}
+        # The Jacobians of the last solve (``_count_jacobians``).
+        self._jacobians = {}
+        # The boundary just found was an event, not a re-arm (JaxBackend).
+        self._handled = False
 
     def _refuse_unsupported(self, unit, eval_sens, jac_v_prod):
         """
@@ -1006,14 +1550,24 @@ class _CompiledModelBackend:
         # The links that close a recycle of a ConcurrentVessel.
         tears = getattr(unit, 'tears', None)
 
-        if tears:
-            labels = ', '.join(link.label for link in tears)
+        if not tears:
+            return
 
+        labels = ', '.join(link.label for link in tears)
+
+        if not self.supports_algebraic:
             raise PharmaPyNonImplementedError(
                 f"{name} cannot solve a ConcurrentVessel with a recycle "
                 f"({labels}): converged by iteration it cannot be compiled, "
                 "and as algebraic states it needs a DAE solver. Use "
-                "AssimuloDAEBackend with tear_mode='algebraic'.")
+                "CasadiBackend or AssimuloDAEBackend with "
+                "tear_mode='algebraic'.")
+
+        if unit.active_tear_mode != 'algebraic':
+            raise PharmaPyNonImplementedError(
+                f"{name} cannot solve a ConcurrentVessel whose recycle "
+                f"({labels}) is converged by iteration: that cannot be "
+                "compiled. Use tear_mode='algebraic'.")
 
     @staticmethod
     def _end_time(unit, runtime, time_grid):
@@ -1072,9 +1626,11 @@ class _CompiledModelBackend:
         end_time = (None if self._duration is None
                     else self._end_time(unit, *self._duration))  # [s]
         self.model = TracedModel(unit, unit.elapsed_time, states,
-                                 self.parameters, end_time)
+                                 self.parameters, end_time,
+                                 self.allow_hidden_state)
         self.compilations += 1
         self._fresh = end_time is not None
+        self._stale = False
         self._compiled = True
 
         return states
@@ -1174,23 +1730,164 @@ class _CompiledModelBackend:
         -----
         Every solve passes here. After the first it reads the declared
         numbers again and, with ``check_undeclared``, compares the model with
-        the unit.
+        the unit. A model a guard found out of date during the last solve is
+        compiled again. With ``allow_hidden_state`` the end of the
+        solve is guarded (``_guard``).
         """
         if not self._compiled:
             raise RuntimeError("Integrator has not been compiled.")
 
-        if not self._fresh:
+        end_time = self._end_time(unit, runtime, time_grid)  # [s]
+
+        if self._stale:
+            model = TracedModel(
+                unit, unit.elapsed_time, unit.create_solver_init_states(),
+                self.parameters, end_time,
+                self.model.allow_hidden_state)
+        elif not self._fresh:
             model = self.model.reusable_for(
                 unit, unit.elapsed_time, unit.create_solver_init_states(),
-                self.parameters, self._end_time(unit, runtime, time_grid),
-                check=self.check_undeclared)
-            self.compilations += model is not self.model
-            self.model = model
+                self.parameters, end_time, check=self.check_undeclared)
+        else:
+            model = self.model
 
-        self._fresh = False
+        self.compilations += model is not self.model
+        self.model = model
+        self._fresh = self._stale = False
+        before = (model.counts['jac'], model.patched_columns)
 
-        return super().fast_solve(unit, runtime=runtime, time_grid=time_grid,
-                                  verbose=verbose)
+        time, states = super().fast_solve(unit, runtime=runtime,
+                                          time_grid=time_grid,
+                                          verbose=verbose)
+
+        self._count_jacobians(unit, *before)
+
+        if self.model.allow_hidden_state:
+            self._guard(unit, time[-1], states[-1])
+
+        return time, states
+
+    def _count_jacobians(self, unit, evaluations, patched):
+        """
+        Count the Jacobians of the solve that just ended.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            The unit solved.
+        evaluations, patched : int
+            ``TracedModel.counts['jac']`` and ``patched_columns`` before the
+            solve.
+
+        Warns
+        -----
+        RuntimeWarning
+            If more than ``PATCHED_SHARE`` of the columns evaluated were
+            difference quotients (``TracedModel.jac``).
+        """
+        model = self.model
+        evaluations = model.counts['jac'] - evaluations
+        columns = evaluations * model.n_states
+        patched = model.patched_columns - patched
+        self._jacobians = {'jacobian_evaluations': evaluations,
+                           'jacobian_columns': columns,
+                           'patched_columns': patched}
+
+        if patched > PATCHED_SHARE * columns:
+            warnings.warn(
+                f"{patched} of the {columns} Jacobian columns of this solve "
+                f"of a {type(unit).__name__} were difference quotients, "
+                "because their exact derivatives were not finite, as for a "
+                "power below one of a concentration at zero in a custom rate "
+                "law. The solver gets on, but such a column is not exact and "
+                "costs evaluations; the equation may need care at its "
+                "boundary.", RuntimeWarning, stacklevel=2)
+
+    def _after_event(self, unit, time, states):
+        """
+        Bring the compiled model up to date after the unit handled an event.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            The unit being solved.
+        time : float
+            Time of the event [s].
+        states : array-like
+            Solver states there, each in its own units.
+
+        Notes
+        -----
+        Reads the declared parameters again, a few microseconds, and with
+        ``allow_hidden_state`` compares the compiled model with the unit
+        (``_guard``).
+        """
+        self.model.refresh_parameters()
+
+        if self.model.allow_hidden_state:
+            self._guard(unit, time, states)
+
+    def _guard(self, unit, time, states):
+        """
+        Compare the compiled model with the unit during a solve.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            The unit being solved.
+        time : float
+            Time of a located event or of the end of the solve [s].
+        states : array-like
+            Solver states there, each in its own units.
+
+        Warns
+        -----
+        RuntimeWarning
+            If they differ, with the state, the time and the gap. The solve
+            goes on; the next one compiles again.
+        """
+        self._guards['checks'] += 1
+        problem = self.model.guard(unit, time, states)
+
+        if problem is None:
+            return
+
+        self._guards['differences'] += 1
+        self._stale = True
+
+        warnings.warn(
+            f"The compiled model of this {type(unit).__name__} no longer "
+            f"matches the unit: {problem}. The unit keeps state the compiled "
+            "model cannot see (allow_hidden_state): this solve goes on with "
+            "the model as compiled, and the next one compiles it again.",
+            RuntimeWarning, stacklevel=2)
+
+    @property
+    def statistics(self):
+        """
+        Return the parent's counters and those of the guards.
+
+        Returns
+        -------
+        dict
+            The parent's ``statistics`` where it has them. For the last
+            solve: ``jacobian_evaluations`` of the compiled Jacobian,
+            ``jacobian_columns`` evaluated and ``patched_columns``, those that
+            were difference quotients (``TracedModel.jac``). Since the
+            backend was built: ``hidden_state_guards``, the comparisons made
+            during solves, and ``hidden_state_differences``, those that found a
+            difference.
+        """
+        try:
+            counters = dict(super().statistics)
+        except AttributeError:
+            counters = {}
+
+        counters.update(self._jacobians)
+        counters.update(hidden_state_guards=self._guards['checks'],
+                        hidden_state_differences=self._guards['differences'])
+
+        return counters
 
 
 class JaxBackend(_CompiledModelBackend, ScipyBackend):
@@ -1211,6 +1908,10 @@ class JaxBackend(_CompiledModelBackend, ScipyBackend):
     check_undeclared : bool, optional
         Look for changed numbers that were not declared before each solve.
         Default True; see ``_CompiledModelBackend``.
+    allow_hidden_state : bool, optional
+        Compile and guard a unit that keeps or changes state the compiled
+        model cannot see instead of refusing it. Default False; see
+        ``_CompiledModelBackend``.
     **kwargs
         Other arguments of ``ScipyBackend``, such as ``event_rtol``.
     """
@@ -1218,9 +1919,48 @@ class JaxBackend(_CompiledModelBackend, ScipyBackend):
     IMPLICIT_METHODS = ("BDF", "LSODA", "Radau")
 
     def __init__(self, options=None, method="LSODA", check_undeclared=True,
-                 **kwargs):
+                 allow_hidden_state=False, **kwargs):
         super().__init__(options=options, method=method,
-                         check_undeclared=check_undeclared, **kwargs)
+                         check_undeclared=check_undeclared,
+                         allow_hidden_state=allow_hidden_state,
+                         **kwargs)
+
+    def find_triggered(self, unit, index, time, states):
+        """
+        Note whether a boundary is an event, then find what it triggers.
+
+        A boundary that only re-arms an event is not one: the unit is not
+        asked to handle it.
+
+        Parameters
+        ----------
+        unit, index, time, states
+            As ``ScipyBackend.find_triggered`` takes them.
+
+        Returns
+        -------
+        list of int
+            As ``ScipyBackend.find_triggered``.
+        """
+        self._handled = not self._events[index].disarmed
+
+        return super().find_triggered(unit, index, time, states)
+
+    def arm_events(self, unit, time, states):
+        """
+        Update the compiled model after an event, then arm the next segment.
+
+        Parameters
+        ----------
+        unit, time, states
+            As ``ScipyBackend.arm_events`` takes them: the start of the next
+            segment, after an event the unit has handled.
+        """
+        if self._handled:
+            self._handled = False
+            self._after_event(unit, time, states)
+
+        super().arm_events(unit, time, states)
 
     def solve_ivp_options(self, unit):
         """
@@ -1262,6 +2002,10 @@ class JaxAssimuloBackend(_CompiledModelBackend, AssimuloBackend):
     check_undeclared : bool, optional
         Look for changed numbers that were not declared before each solve.
         Default True; see ``_CompiledModelBackend``.
+    allow_hidden_state : bool, optional
+        Compile and guard a unit that keeps or changes state the compiled
+        model cannot see instead of refusing it. Default False; see
+        ``_CompiledModelBackend``.
     """
 
     def set_ode_problem(self, unit, states_init):
@@ -1283,3 +2027,504 @@ class JaxAssimuloBackend(_CompiledModelBackend, AssimuloBackend):
             return self.model.jac(time, states)
 
         self._problem.jac = jac
+
+        if unit.compiled_events:
+            handle = self._problem.handle_event
+
+            def handled(solver, event_info):
+                """Handle a located event, then update the compiled model."""
+                handle(solver, event_info)
+                self._after_event(unit, solver.t, solver.y)
+
+            self._problem.handle_event = handled
+
+
+# ---------------------------------------------------------------------
+# CasADi
+# ---------------------------------------------------------------------
+
+# How far apart two output grids may be and still count as one [-], relative
+# to the largest time: a few roundings of ``time - start``, so that a grid of
+# the same steps after another start time reuses the integrator.
+GRID_ROUNDING = 8 * np.finfo(float).eps
+
+
+class _CasadiIntegrator(_AssimuloOptions, IntegratorBackend):
+    """
+    CasADi's CVODES, or IDAS for algebraic states, on a compiled model.
+
+    The integrating half of ``CasadiBackend``, which supplies the model
+    (``self.model``); see there. Events are not located.
+
+    Parameters
+    ----------
+    options : dict, optional
+        Solver options, merged as ``AssimuloBackend`` merges them, in
+        Assimulo's names (``ALIASES``) or CasADi's.
+    n_points : int, optional
+        Output times of a solve given ``runtime`` and no ``time_grid``,
+        the start included [-].
+
+    Raises
+    ------
+    ValueError
+        If ``n_points`` is below 2.
+    """
+
+    supports_algebraic = True
+
+    # CVode's and IDA's defaults under Assimulo, so that equal options give
+    # this backend the settings AssimuloBackend has: the 1 s step cap of
+    # ``_AssimuloOptions`` and tolerances of 1e-6 [-] and 1e-6 [state units].
+    # CasADi's own abstol is 1e-8.
+    DEFAULT_OPTIONS = {'maxh': 1.0, 'rtol': 1e-6, 'atol': 1e-6}
+
+    # Assimulo's option names -> CasADi's. Other names go to CasADi as they
+    # are, and CasADi refuses one it does not know, naming it.
+    ALIASES = {
+        'rtol': 'reltol',
+        'maxh': 'max_step_size',  # [s]
+        'maxsteps': 'max_num_steps',
+        'inith': 'step0',  # [s]
+        'maxord': 'max_multistep_order',
+    }
+
+    # Assimulo's direct linear solvers -> CasADi's. CSparse's LU, because
+    # with CasADi's default sparse QR, CVODES gave up (CV_TOO_MUCH_WORK) at
+    # 4.6 s on the moments crystallizer and at 1.5e-4 s on the QMOM one of
+    # tests/test_traced_right_hand_side.py, whose states span some thirty
+    # orders of magnitude; with CSparse they took 405 and 139 steps to 10 s
+    # (CasADi 3.7.2).
+    LINEAR_SOLVERS = {'DENSE': 'csparse', 'SPARSE': 'csparse'}
+
+    def __init__(self, options=None, n_points=201):
+        if int(n_points) < 2:
+            raise ValueError(
+                f"n_points must be 2 or more (the start and the end), not "
+                f"{n_points}.")
+
+        super().__init__()
+
+        self.options = dict(options) if options else {}
+        self._caller_options = dict(self.options)
+        self._solver = None  # CasADi builds its solver inside a call
+        self.n_points = int(n_points)
+
+        # CasADi's settings, and each state's scale [state units].
+        self._settings = None
+        self._scales = None
+        # The built integrator, its model, grid and CasADi functions.
+        self._built = None
+        self._stats = {}
+
+    def compile_integrator(self, unit, eval_sens=False, jac_v_prod=False,
+                           options=None, verbose=True, any_event=True):
+        """
+        Reset the unit and work out the solver's settings.
+
+        Parameters
+        ----------
+        unit, eval_sens, jac_v_prod, options, verbose, any_event
+            As ``IntegratorBackend.solve`` takes them; ``options`` are for
+            this compilation and rank below the constructor's.
+
+        Returns
+        -------
+        numpy.ndarray
+            Solver states at the start, each in its own units.
+        """
+        unit.reset()
+
+        states_init = unit.create_solver_init_states()
+        unit.save_initial_solver_state(states_init, unit.elapsed_time)
+
+        self.check_algebraic_support(unit)
+
+        self._caller_options = {**(options or {}), **self.options}
+        self._built = None
+
+        unit.configure_solver()
+        self._settings, self._scales = self._solver_settings(unit, options)
+        self._compiled = True
+
+        return states_init
+
+    def _solver_settings(self, unit, call_options):
+        """
+        Translate the merged options into CasADi's, with scaled states.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            Compiled unit.
+        call_options : dict or None
+            Options of this compilation.
+
+        Returns
+        -------
+        settings : dict
+            CasADi's integrator options.
+        scales : numpy.ndarray
+            Shape ``(n_states,)`` [state units]: the solver integrates each
+            state divided by its scale.
+
+        Raises
+        ------
+        ValueError
+            If an absolute tolerance is not positive.
+
+        Notes
+        -----
+        CasADi takes one absolute tolerance, ``abstol``. A unit's per-state
+        tolerances (``declared_absolute_tolerances``, unless the caller set
+        ``atol``) and an array ``atol`` are honoured by integrating
+        ``x_i / s_i`` with ``s_i = atol_i / abstol``: the error test then
+        weighs state i by ``1 / (rtol |x_i| + atol_i)``, as CVode does with
+        the same tolerances. ``abstol`` is the scalar ``atol``, or the
+        largest entry of an array one.
+        """
+        merged = self.solver_options(call_options)
+        default = merged.pop('atol')  # [state units]
+        atol = default
+
+        if 'atol' not in self._caller_options:
+            declared = self.declared_absolute_tolerances(unit, default)
+
+            if declared is not None:
+                atol = declared
+
+        tolerances = np.array(np.broadcast_to(
+            np.asarray(atol, dtype=float),
+            (unit.solver_state_collection.dim,)))  # [state units]
+
+        if not np.all(tolerances > 0):
+            raise ValueError(
+                "CasadiBackend needs positive absolute tolerances (atol).")
+
+        abstol = float(np.max(default))  # [state units]
+
+        settings = {self.ALIASES.get(name, name): value
+                    for name, value in merged.items()}
+        settings['abstol'] = abstol
+
+        solver = settings.get('linear_solver', 'csparse')
+        settings['linear_solver'] = self.LINEAR_SOLVERS.get(solver, solver)
+
+        return settings, tolerances / abstol
+
+    def _output_times(self, start, runtime, time_grid):
+        """
+        Return the times a solve reports.
+
+        Parameters
+        ----------
+        start : float
+            Time the solve starts at [s].
+        runtime : float or None
+            Duration [s]; it sets the end when given.
+        time_grid : array-like or None
+            Output times [s]; those after the start and up to the end are
+            reported.
+
+        Returns
+        -------
+        times : numpy.ndarray
+            Output times [s], the start first and the end last.
+        relative : numpy.ndarray
+            The same after the start, less the start [s].
+
+        Raises
+        ------
+        ValueError
+            If both are None, or the end is not after the start.
+        """
+        if time_grid is None:
+            if runtime is None:
+                raise ValueError(
+                    "Either runtime or time_grid must be supplied.")
+
+            relative = np.linspace(0.0, float(runtime),
+                                   self.n_points)[1:]  # [s]
+
+            return np.concatenate(([start], start + relative)), relative
+
+        grid = np.asarray(time_grid, dtype=float).reshape(-1)  # [s]
+        end = grid[-1] if runtime is None else start + float(runtime)  # [s]
+
+        if not end > start:
+            raise ValueError(
+                f"The solve would end at t={end:g} s, not after its start "
+                f"at t={start:g} s.")
+
+        points = grid[(grid > start) & (grid <= end)]  # [s]
+
+        if not points.size or points[-1] < end:
+            points = np.append(points, end)
+
+        return np.concatenate(([start], points)), points - start
+
+    def _integrator(self, unit, relative, start):
+        """
+        Return the CasADi integrator for a solve, built once per grid.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            Unit being solved.
+        relative : numpy.ndarray
+            Output times less the start [s].
+        start : float
+            Time the solve starts at [s].
+
+        Returns
+        -------
+        casadi.Function
+            Takes ``x0`` (and ``z0``) as scaled states and ``p`` as the start
+            time [s].
+
+        Notes
+        -----
+        The integrator runs on the time since the start, ``tau``, and passes
+        ``p + tau`` to the model, so the next solve with the same output
+        times counted from its start, a control step, reuses it. That saved
+        about 1 ms per 10 s step at 5 to 40 states and 11 ms at 205.
+        """
+        built = self._built
+        rounding = GRID_ROUNDING * (abs(start) + abs(start + relative[-1]))
+
+        if (built is not None and built['model'] is self.model
+                and built['relative'].shape == relative.shape
+                and np.all(np.abs(built['relative'] - relative) <= rounding)):
+            return built['integrator']
+
+        ca = import_casadi()
+        algebraic = np.asarray(unit.solver_state_collection.algebraic_mask,
+                               dtype=bool)
+        differential = np.flatnonzero(~algebraic)
+        residual = np.flatnonzero(algebraic)
+
+        tau = ca.MX.sym("t")  # [s] since the start
+        start_time = ca.MX.sym("t0")  # [s]
+        x = ca.MX.sym("x", differential.size)
+        z = ca.MX.sym("z", residual.size)
+
+        # The solver's states, scaled, back in the unit's order.
+        position = np.empty(algebraic.size, dtype=int)
+        position[differential] = np.arange(differential.size)
+        position[residual] = differential.size + np.arange(residual.size)
+        scales = ca.DM(self._scales)  # [state units]
+        states = scales * ca.vertcat(x, z)[position.tolist()]
+
+        function = self.model.casadi_function()
+        rates = function(start_time + tau, states)
+
+        dae = {'t': tau, 'x': x, 'p': start_time,
+               'ode': (rates / scales)[differential.tolist()]}
+        settings = dict(self._settings)
+
+        if residual.size:
+            dae['z'] = z
+            dae['alg'] = rates[residual.tolist()]
+            # Out of the error test, as AssimuloDAEBackend leaves them.
+            settings.setdefault('suppress_algebraic', True)
+
+        integrator = ca.integrator(
+            "pharmapy", "idas" if residual.size else "cvodes", dae, 0.0,
+            relative.tolist(), settings)
+
+        self._built = {'model': self.model, 'relative': relative,
+                       'integrator': integrator,
+                       'function': function}
+
+        return integrator
+
+    def solve(self, unit, runtime=None, time_grid=None, eval_sens=False,
+              jac_v_prod=False, verbose=True, options=None, any_event=True,
+              parameters=None):
+        """
+        Integrate a unit and store the results on it.
+
+        Parameters
+        ----------
+        unit, runtime, time_grid, eval_sens, jac_v_prod, verbose, options
+            As ``IntegratorBackend.solve`` takes them.
+        any_event, parameters
+            Not used here.
+
+        Returns
+        -------
+        time, states : numpy.ndarray
+            As ``IntegratorBackend.solve``.
+        """
+        if not self._compiled:
+            self.compile_integrator(unit, eval_sens, jac_v_prod, options,
+                                    verbose, any_event)
+
+        time, states = self.fast_solve(unit, runtime=runtime,
+                                       time_grid=time_grid, verbose=verbose)
+
+        unit.retrieve_results(time, states)
+
+        return time, states
+
+    def fast_solve(self, unit, runtime=None, time_grid=None, verbose=True):
+        """
+        Integrate from the unit's current state, without storing results.
+
+        Parameters
+        ----------
+        unit, runtime, time_grid
+            As ``solve`` takes them.
+        verbose : bool, optional
+            Not used: CasADi prints no report.
+
+        Returns
+        -------
+        time : numpy.ndarray
+            Output times [s] (``_output_times``).
+        states : numpy.ndarray
+            Solver states at those times, shape ``(num_times, num_states)``,
+            each in its own units.
+
+        Raises
+        ------
+        RuntimeError
+            Before ``compile_integrator`` has run, or if CasADi's solver
+            fails.
+        """
+        if not self._compiled:
+            raise RuntimeError("Integrator has not been compiled.")
+
+        start = float(unit.elapsed_time)  # [s]
+        times, relative = self._output_times(start, runtime, time_grid)
+        integrator = self._integrator(unit, relative, start)
+
+        algebraic = np.asarray(unit.solver_state_collection.algebraic_mask,
+                               dtype=bool)
+        states_init = _vector_argument(unit.create_solver_init_states())
+        scaled = states_init / self._scales  # [-]
+        inputs = {'x0': scaled[~algebraic], 'p': start}
+
+        if algebraic.any():
+            inputs['z0'] = scaled[algebraic]
+
+        result = integrator(**inputs)
+        self._stats = integrator.stats()
+
+        states = np.empty((times.size, states_init.size))
+        states[0] = states_init
+        states[1:, ~algebraic] = np.asarray(result['xf'].full()).T
+
+        if algebraic.any():
+            states[1:, algebraic] = np.asarray(result['zf'].full()).T
+
+        states[1:] *= self._scales
+
+        return times, states
+
+    @property
+    def statistics(self):
+        """
+        Return CasADi's counters of the last solve.
+
+        Returns
+        -------
+        dict
+            ``integrator.stats()``, such as ``nsteps`` and ``nfevals``.
+        """
+        return dict(self._stats)
+
+
+class CasadiBackend(_CompiledModelBackend, _CasadiIntegrator):
+    """
+    CasADi's CVODES, or IDAS for algebraic states, on the compiled model.
+
+    The model reaches CasADi as a function with its exact Jacobian
+    (``TracedModel.casadi_function``), which CasADi factorizes with CSparse;
+    a unit's request for another linear solver is recorded only. A
+    ``ConcurrentVessel`` with ``tear_mode='algebraic'`` goes to IDAS, which
+    makes the tear states consistent before the first step. This is the
+    only compiled route for a recycle.
+
+    Parameters
+    ----------
+    options : dict, optional
+        Solver options, merged as ``AssimuloBackend`` merges them: a 1 s step
+        cap, then the unit's (10 s for a crystallizer), then the caller's.
+        Assimulo's names ``atol``, ``rtol``, ``maxh`` [s], ``maxsteps``,
+        ``inith`` [s] and ``maxord`` are translated; other names go to CasADi
+        as they are. Tolerances default to 1e-6, as CVode's, and the unit's
+        per-state absolute tolerances apply unless ``atol`` is given.
+    n_points : int, optional
+        Output times, the start included, of a solve given ``runtime`` and
+        no ``time_grid``. Default 201. CasADi cannot report every step, as
+        CVode does then.
+    check_undeclared : bool, optional
+        Look for changed numbers that were not declared before each solve.
+        Default True; see ``_CompiledModelBackend``.
+    allow_hidden_state : bool, optional
+        Compile and guard a unit whose rates depend on its history instead
+        of refusing it. Default False; see ``_CompiledModelBackend``. CasADi
+        locates no events, so only the end of each solve is guarded, and a
+        unit with its own event handler is refused all the same.
+
+    Raises
+    ------
+    ImportError
+        If JAX or CasADi is not installed.
+
+    Notes
+    -----
+    Events are not located: the solver steps through them under its error
+    control and step cap. An event of a unit in this base only marks where
+    the right-hand side has a corner and changes no state, and stepping
+    through gave CVode's answers to the integration tolerance. CasADi
+    3.7.2's own event support, which it calls experimental, did not stop at
+    a crossing even on ``x' = 1``, so a unit with an event that ends the run
+    is refused.
+
+    A solve with the output times of the last one, counted from its start,
+    reuses the CasADi integrator; see ``_CasadiIntegrator._integrator``.
+    """
+
+    def __init__(self, options=None, n_points=201, check_undeclared=True,
+                 allow_hidden_state=False):
+        import_casadi()
+        super().__init__(options=options, check_undeclared=check_undeclared,
+                         allow_hidden_state=allow_hidden_state,
+                         n_points=n_points)
+
+    def _refuse_unsupported(self, unit, eval_sens, jac_v_prod):
+        """
+        Refuse what this backend cannot do, before the unit is touched.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            Unit to solve, after ``compile_structure()``.
+        eval_sens, jac_v_prod : bool
+            As ``IntegratorBackend.solve`` takes them.
+
+        Raises
+        ------
+        NotImplementedError
+            As ``_CompiledModelBackend`` refuses, and for an event that ends
+            the run or a handler of its own, naming them.
+        """
+        super()._refuse_unsupported(unit, eval_sens, jac_v_prod)
+
+        handlers = _own_event_handlers(unit)
+
+        if handlers:
+            raise PharmaPyNonImplementedError(
+                f"CasadiBackend locates no events, so {', '.join(handlers)} "
+                "would never run. Use JaxAssimuloBackend or JaxBackend.")
+
+        terminal = [event.name for event in unit.compiled_events
+                    if getattr(event, 'terminal', False)]
+
+        if terminal:
+            raise PharmaPyNonImplementedError(
+                f"CasadiBackend cannot end a run at an event, and "
+                f"{terminal} would end this one. Use JaxAssimuloBackend or "
+                "JaxBackend, which stop there.")
