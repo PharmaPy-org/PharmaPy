@@ -1012,29 +1012,74 @@ of its outlet goes back to R01, and the other half feeds R03:
 Compiled right-hand sides
 =========================
 
-:code:`PharmaPy.TracedBackends.TracedModel` compiles the balances of a unit
-built on :code:`MultiPhaseVessel`, or of a :code:`ConcurrentVessel`, with JAX
-(:code:`python -m pip install ".[jax]"` in a source checkout, Python 3.11 or
-newer). The compiled functions give the rates and their exact Jacobian.
-Integrator backends that solve with them are not available yet, so
-:code:`solve_unit` does not use them.
+The integrator backends :code:`JaxBackend` and :code:`JaxAssimuloBackend`
+(:code:`PharmaPy.TracedBackends`) compile the balances of a unit built on
+:code:`MultiPhaseVessel`, or of a :code:`ConcurrentVessel` without a recycle,
+with JAX (:code:`python -m pip install ".[jax]"` in a source checkout,
+Python 3.11 or newer). The solver then evaluates the compiled right-hand side
+and its exact Jacobian. :code:`JaxBackend` is :code:`ScipyBackend` with LSODA
+by default, :code:`JaxAssimuloBackend` is :code:`AssimuloBackend` (CVode);
+options, the unit's step cap and tolerances, events and results are those of
+the parent backend.
 
-Compiling takes a second or more, so keep the model and reuse it. Declare the
-numbers that change from solve to solve, such as kinetic constants, a set
-point or gain, a feed's composition, temperature and flow, or a utility's
-inlet temperature, in :code:`PharmaPy.Parameters.Parameters`. They are inputs
-of the compiled functions and are read again by
-:code:`model.reusable_for(...)`:
+Compiling takes one to several seconds, so a single solve is not faster. The
+gain is in a loop that solves the same unit many times, for fitting,
+optimization or model predictive control: the model is compiled once and
+kept. Declare the numbers that change in :code:`PharmaPy.Parameters` and pass
+them to the first solve:
 
 .. code-block:: python
 
     from PharmaPy.Parameters import Parameters
-    from PharmaPy.TracedBackends import TracedModel
+    from PharmaPy.TracedBackends import JaxAssimuloBackend
 
+    reactor.integrator = JaxAssimuloBackend()
     parameters = Parameters.kinetics(reactor)  # every kinetic constant
+    parameters.add('feed_flow', feed, 'vol_flow')  # [m**3/s]
+    grid = np.linspace(0.0, 3600.0, 61)  # [s]
+
+    reactor.solve_unit(time_grid=grid, parameters=parameters)  # compiles
+
+    for flow in flows:  # [m**3/s]
+        feed.updatePhase(vol_flow=flow)
+        reactor.reset()  # back to the initial state and time 0
+        reactor.solve_unit(time_grid=grid)  # same model, new flow
+
+    reactor.integrator.compilations  # 1
+
+Without :code:`reset()` a solve continues from where the last one ended, as a
+control step does; give it :code:`runtime=` then. Few output times
+(:code:`time_grid`) keep the cost of building the results low, which the
+compiled model does not reduce.
+
+Before each solve after the first the backend compares the compiled model
+with the unit. If a number that was not declared has changed, it warns and
+compiles again. A loop that declares everything it changes can leave the
+comparison out with :code:`JaxAssimuloBackend(check_undeclared=False)`, or
+:code:`reactor.integrator.check_undeclared = False`. A change of any other
+number, or an object replaced on the unit, is then ignored without a warning.
+:code:`reactor.integrator.invalidate()` makes the next solve compile again,
+from the initial state.
+
+Not supported, and refused with an error: sensitivities
+(:code:`eval_sens=True`), algebraic states and recycles (use
+:code:`AssimuloDAEBackend`), and the units below that cannot be compiled.
+
+:code:`PharmaPy.Parameters.Parameters` can declare kinetic constants, a set
+point or gain, a feed's composition, temperature and flow, and a utility's
+inlet temperature:
+
+.. code-block:: python
+
     parameters.add('level', reactor.controller, 'target_volume')  # [m**3]
     parameters.add('feed_conc', feed, 'mass_conc')  # [kg/m**3]
-    parameters.add('feed_flow', feed, 'vol_flow')  # [m**3/s]
+
+:code:`PharmaPy.TracedBackends.TracedModel` is the compiled model itself, for
+use outside a backend. It gives the rates and their exact Jacobian:
+
+.. code-block:: python
+
+    from PharmaPy.TracedBackends import TracedModel
 
     reactor.compile_structure()
     states = reactor.create_solver_init_states()
@@ -1047,12 +1092,10 @@ of the compiled functions and are read again by
     model = model.reusable_for(reactor, 0.0, states, parameters,
                                end_time=3600.0)  # the same model
 
-Every other number is fixed when the model is compiled.
-:code:`reusable_for` compares the model with the unit at the start, at a state
-next to it, at 16 times up to :code:`end_time` and at points of the previous
-solve. If a number that was not declared has changed, it warns and compiles
-again. It cannot see a change that has no effect at any of those points;
-declare such a number.
+:code:`reusable_for` is the comparison the backends make. It compares the
+model with the unit at the start, at a state next to it, at 16 times up to
+:code:`end_time` and at points of the previous solve. It cannot see a change
+that has no effect at any of those points; declare such a number.
 
 JAX is set to double precision for the whole process. QMOM with
 size-dependent growth, agglomeration and breakage kernels, and a recycle

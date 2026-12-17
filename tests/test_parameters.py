@@ -339,18 +339,25 @@ def test_a_write_that_does_not_undo_the_read_is_refused():
 
 
 def test_compiling_without_jax_says_how_to_install_it(tmp_path):
-    """The import is blocked in a child process, so this runs anywhere."""
+    """The import is blocked in a child process, so this runs anywhere.
+
+    The module itself imports, and building a backend already fails.
+    """
     script = textwrap.dedent("""
         import sys
 
         sys.modules["jax"] = None
 
-        from PharmaPy.TracedBackends import TracedModel
+        from PharmaPy.TracedBackends import (JaxAssimuloBackend, JaxBackend,
+                                             TracedModel)
 
-        try:
-            TracedModel(None, 0.0, [1.0])
-        except ImportError as error:
-            print("jax>=0.7.1" in str(error) and "pip install" in str(error))
+        for make in (lambda: TracedModel(None, 0.0, [1.0]), JaxBackend,
+                     JaxAssimuloBackend):
+            try:
+                make()
+            except ImportError as error:
+                print("jax>=0.7.1" in str(error)
+                      and "pip install" in str(error))
         """)
     environment = dict(os.environ, MPLCONFIGDIR=str(tmp_path))
     result = subprocess.run([sys.executable, "-c", script], cwd=REPO_ROOT,
@@ -358,4 +365,4 @@ def test_compiling_without_jax_says_how_to_install_it(tmp_path):
                             check=False)
 
     assert result.returncode == 0, result.stderr
-    assert result.stdout.split() == ["True"]
+    assert result.stdout.split() == ["True"] * 3

@@ -49,7 +49,8 @@ tests and its Linux signal is still reported if another platform fails.
 ## JAX tests
 
 The tests marked `jax` compile the right-hand side of every refactored vessel
-form and compare it with the numeric code. They fail when an edit breaks the
+form and compare it with the numeric code, and solve with the JAX backends
+against their numeric parents. They fail when an edit breaks the
 rules of `AGENTS.md`, "Traceable right-hand-side code". Without JAX their
 modules are skipped when pytest collects them. On Linux:
 

@@ -203,8 +203,44 @@ class IntegratorBackend(ABC):
         verbose=True,
         options=None,
         any_event=True,
+        parameters=None,
     ):
-        pass
+        """
+        Integrate a unit and store the result on it.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            Unit to solve, after ``compile_structure()``. The first solve
+            resets it; a later one continues from its current state.
+        runtime : float, optional
+            Duration to integrate [s].
+        time_grid : array-like, optional
+            Output times [s], used when ``runtime`` is not given.
+        eval_sens, jac_v_prod : bool, optional
+            Compute sensitivities; use Jacobian-vector products. Not every
+            backend can.
+        verbose : bool, optional
+            Print the solver's report.
+        options : dict, optional
+            Solver options for the first solve.
+        any_event : bool, optional
+            Not used.
+        parameters : PharmaPy.Parameters.Parameters, optional
+            Numbers that change from solve to solve. Only a backend that
+            compiles the right-hand side needs them. The others accept them
+            and do nothing: they read every number from its owner at each
+            evaluation, so a change already takes effect, and a script can
+            switch backends without other edits.
+
+        Returns
+        -------
+        time : numpy.ndarray
+            Output times [s], shape ``(num_times,)``.
+        states : numpy.ndarray
+            Solver states at those times, shape ``(num_times, num_states)``,
+            each in its own units.
+        """
 
     def fast_solve(
         self,
@@ -398,7 +434,13 @@ class AssimuloBackend(_AssimuloOptions, IntegratorBackend):
             verbose=True,
             options=None,
             any_event=True,
+            parameters=None,
     ):
+        """Integrate a unit; see ``IntegratorBackend.solve``.
+
+        ``parameters`` is accepted and has no effect: this backend reads
+        every number from its owner at each evaluation.
+        """
 
         if (
             not self._compiled
@@ -466,9 +508,23 @@ class AssimuloBackend(_AssimuloOptions, IntegratorBackend):
             unit,
             states_init,
     ):
+        """
+        Build the Assimulo problem of a unit, with its events.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            Unit to integrate, at its start time.
+        states_init : numpy.ndarray
+            Solver states at the start, each in its own units.
+
+        Notes
+        -----
+        Stored as ``self._problem``.
+        """
 
         def model(time, states, sw=None):
-            rhs = unit.unit_model(time=time, states=states)
+            rhs = self.evaluate_rhs(unit, time, states)
 
             if len(rhs) != len(states):
                 raise RuntimeError(
@@ -498,6 +554,28 @@ class AssimuloBackend(_AssimuloOptions, IntegratorBackend):
             )
 
         self._problem = problem
+
+    def evaluate_rhs(self, unit, time, states):
+        """
+        Evaluate the right-hand side CVode integrates.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            Unit being solved.
+        time : float
+            Time [s].
+        states : numpy.ndarray
+            Solver states, each in its own units.
+
+        Returns
+        -------
+        numpy.ndarray
+            Rates in the states' units per second. Here the unit's own
+            buffer, which Assimulo copies; ``JaxAssimuloBackend`` evaluates
+            the compiled model instead.
+        """
+        return unit.unit_model(time=time, states=states)
 
     def unit_jacobian(self, t, y):
         return self.jac_states_fun(t, y)
@@ -722,7 +800,13 @@ class AssimuloDAEBackend(_AssimuloOptions, IntegratorBackend):
             verbose=True,
             options=None,
             any_event=True,
+            parameters=None,
     ):
+        """Integrate a unit; see ``IntegratorBackend.solve``.
+
+        ``parameters`` is accepted and has no effect: this backend reads
+        every number from its owner at each evaluation.
+        """
 
         if (
             not self._compiled
@@ -1159,7 +1243,13 @@ class DiffeqpyBackend(IntegratorBackend):
             verbose=True,
             options=None,
             any_event=True,
+            parameters=None,
     ):
+        """Integrate a unit; see ``IntegratorBackend.solve``.
+
+        ``parameters`` is accepted and has no effect: this backend reads
+        every number from its owner at each evaluation.
+        """
 
         if (
             not self._compiled
@@ -1574,13 +1664,18 @@ class ScipyBackend(IntegratorBackend):
 
     def make_rhs(self, unit):
         """
-        Wrap the unit's model as a solve_ivp right-hand side.
+        Wrap ``evaluate_rhs`` as a solve_ivp right-hand side.
 
-        The copy is not optional. unit_model refills and returns the same
-        ``_solver_rate_buffer`` on every call, and scipy wraps a right-hand
-        side in ``np.asarray(fun(t, y), dtype=float)``, which does not copy an
-        array that is already float64 - so the solver would be left holding a
-        buffer the next evaluation overwrites.
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            Unit to integrate.
+
+        Returns
+        -------
+        callable
+            ``rhs(time, states)`` with time in [s]. It raises RuntimeError
+            when the integration has stopped advancing (``stall_calls``).
         """
 
         def rhs(time, states):
@@ -1621,12 +1716,41 @@ class ScipyBackend(IntegratorBackend):
                         "expensive per unit of time."
                     )
 
-            return np.array(
-                unit.unit_model(time=time, states=states),
-                dtype=float,
-            )
+            return self.evaluate_rhs(unit, time, states)
 
         return rhs
+
+    def evaluate_rhs(self, unit, time, states):
+        """
+        Evaluate the right-hand side solve_ivp integrates.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            Unit being solved.
+        time : float
+            Time [s].
+        states : numpy.ndarray
+            Solver states, each in its own units.
+
+        Returns
+        -------
+        numpy.ndarray
+            Rates in the states' units per second. ``JaxBackend`` evaluates
+            the compiled model instead.
+
+        Notes
+        -----
+        The copy is not optional. unit_model refills and returns the same
+        ``_solver_rate_buffer`` on every call, and scipy wraps a right-hand
+        side in ``np.asarray(fun(t, y), dtype=float)``, which does not copy an
+        array that is already float64 - so the solver would be left holding a
+        buffer the next evaluation overwrites.
+        """
+        return np.array(
+            unit.unit_model(time=time, states=states),
+            dtype=float,
+        )
 
     def make_events(self, unit):
         """Wrap each of the unit's StateEvents for solve_ivp."""
@@ -1803,7 +1927,13 @@ class ScipyBackend(IntegratorBackend):
         return states_init
 
     def solve(self, unit, runtime=None, time_grid=None, eval_sens=False,
-              jac_v_prod=False, verbose=True, options=None, any_event=True):
+              jac_v_prod=False, verbose=True, options=None, any_event=True,
+              parameters=None):
+        """Integrate a unit; see ``IntegratorBackend.solve``.
+
+        ``parameters`` is accepted and has no effect: this backend reads
+        every number from its owner at each evaluation.
+        """
 
         if (
             not self._compiled

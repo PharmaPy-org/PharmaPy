@@ -34,7 +34,7 @@ from PharmaPy.Parameters import Parameters, find_kinetics  # noqa: E402
 from PharmaPy.ProcessControl_Refactored import (  # noqa: E402
     ContinuousVesselController, SimpleTemperatureController)
 from PharmaPy.Reactors_Refactored import BatchReactor  # noqa: E402
-from PharmaPy.TracedBackends import TracedModel  # noqa: E402
+from PharmaPy.TracedBackends import KEPT_POINTS, TracedModel  # noqa: E402
 
 pytestmark = [pytest.mark.jax, pytest.mark.unit]
 
@@ -598,6 +598,46 @@ def test_a_trace_species_is_not_hidden_by_the_solvent():
     unit.compile_structure()
 
     assert model.mismatch(unit, time, states) is not None
+
+
+def test_the_points_kept_are_those_of_the_last_solve():
+    """A loop of many solves does not fill them with the early ones."""
+    unit = forms.reactor()
+    time, states = forms.start(unit)
+    model = TracedModel(unit, time, states)
+
+    for solve in range(3):
+        begin = solve * FIRST_SOLVE  # [s]
+        assert model.reusable_for(unit, begin, states) is model
+
+        for when in np.linspace(begin, begin + FIRST_SOLVE, 200):
+            model.rhs(when, states)
+
+        kept = [when for when, _ in model._kept]
+        assert len(kept) >= KEPT_POINTS
+        assert min(kept) == begin
+        assert max(kept) > begin + 0.8 * FIRST_SOLVE
+
+
+def test_a_comparison_can_be_left_out():
+    """The declared numbers are read all the same."""
+    unit = forms.reactor()
+    time, states = forms.start(unit)
+    feed = feed_of(unit)
+    parameters = Parameters().add("feed_flow", feed, "vol_flow")
+    model = TracedModel(unit, time, states, parameters)
+    undeclared_rates = model.rhs(time, states)
+
+    feed.updatePhase(vol_flow=2 * forms.FEED_FLOW)
+    assert model.reusable_for(unit, time, states, parameters,
+                              check=False) is model
+    doubled = model.rhs(time, states)
+    assert not np.allclose(doubled, undeclared_rates, rtol=1e-3)
+
+    scaled_kinetics(unit, 1.1)
+    assert model.reusable_for(unit, time, states, parameters,
+                              check=False) is model
+    np.testing.assert_array_equal(model.rhs(time, states), doubled)
 
 
 def test_another_declaration_compiles_without_a_warning():

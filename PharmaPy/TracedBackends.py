@@ -1,17 +1,17 @@
 """
-A unit's right-hand side compiled by JAX, with its exact derivatives.
+Integrator backends that compile a unit's right-hand side with JAX.
+
+``JaxBackend`` is ``ScipyBackend`` and ``JaxAssimuloBackend`` is
+``AssimuloBackend`` (CVode), each on the compiled right-hand side with its
+exact Jacobian. Give one to a unit as its integrator; see
+``_CompiledModelBackend`` for what they share and refuse.
 
 ``TracedModel`` records the ``unit_model`` of a ``MultiPhaseVessel`` or a
 ``ConcurrentVessel`` once, with stand-in values (a trace), and compiles the
 record. Nothing about the vessel is rewritten for this: the code it runs
 through follows the rules of ``PharmaPy.xp``. The result runs without the
 Python objects and gives exact Jacobians, which the other integrator backends
-form by difference quotients.
-
-Integrator backends that use it are not part of PharmaPy yet
-(https://github.com/PharmaPy-org/PharmaPy/issues/588). Until then this module
-is for developers, and for anyone who wants the compiled functions
-themselves.
+form by difference quotients. It can also be used on its own.
 
 Solving again
 -------------
@@ -24,10 +24,10 @@ compiling takes about a second and a call takes well under a millisecond.
 - Every other number the right-hand side reads is frozen when the model is
   compiled. ``TracedModel.reusable_for`` compares the compiled model with the
   unit before each solve, and compiles again with a warning if one has
-  changed.
+  changed. ``check_undeclared=False`` on a backend leaves the comparison out.
 
-JAX is optional. It is imported when a model is compiled, not when this
-module is imported.
+JAX is optional. It is imported when a backend is built or a model is
+compiled, not when this module is imported.
 """
 
 import warnings
@@ -36,6 +36,8 @@ from time import perf_counter
 import numpy as np
 
 from PharmaPy import xp
+from PharmaPy.Errors import PharmaPyNonImplementedError, PharmaPyTypeError
+from PharmaPy.IntegratorBackends import AssimuloBackend, ScipyBackend
 from PharmaPy.Parameters import Parameters
 
 # ---------------------------------------------------------------------
@@ -174,6 +176,8 @@ class TracedModel:
 
     Attributes
     ----------
+    unit : MultiPhaseVessel or ConcurrentVessel
+        The unit it was compiled from.
     counts : dict
         How often ``rhs`` and ``jac`` were called.
     patched_columns : int
@@ -221,7 +225,7 @@ class TracedModel:
 
     def __init__(self, unit, time, states, parameters=None, end_time=None):
         self._jax = import_jax()
-        self._unit = unit
+        self.unit = unit
 
         states = _vector_argument(states)
         self.n_states = states.size
@@ -230,6 +234,9 @@ class TracedModel:
         self.parameters = parameters
         self._all_inputs = Parameters(
             () if parameters is None else parameters.blocks)
+
+        # As declared now: the caller may add to the same object later.
+        self._signature = self._all_inputs.signature()
 
         if getattr(unit, '_tear_slices', None):
             self._all_inputs.add('tear_scales', unit, 'tear_scales')
@@ -831,7 +838,7 @@ class TracedModel:
         return problem
 
     def reusable_for(self, unit, time, states, parameters=None,
-                     end_time=None):
+                     end_time=None, check=True):
         """
         Return a model that computes what the unit does now.
 
@@ -851,6 +858,10 @@ class TracedModel:
             Declared parameters of the coming solve.
         end_time : float, optional
             Time the solve ends at [s].
+        check : bool, optional
+            Compare the model with the unit. Default True. False trusts that
+            every number that changed is declared: the change of another one
+            is ignored without a word.
 
         Returns
         -------
@@ -872,15 +883,18 @@ class TracedModel:
         """
         states = _vector_argument(states)
         declared = () if parameters is None else parameters.signature()
-        known = (() if self.parameters is None
-                 else self.parameters.signature())
 
-        if (unit is self._unit and states.size == self.n_states
-                and declared == known):
+        if (unit is self.unit and states.size == self.n_states
+                and declared == self._signature):
             self.refresh_parameters()
-            problem = self.mismatch(unit, time, states, end_time)
+            problem = (self.mismatch(unit, time, states, end_time) if check
+                       else None)
 
             if problem is None:
+                # The next comparison is about the solve that starts now.
+                self._kept = []
+                self._keep_every = 1
+
                 return self
 
             warnings.warn(
@@ -892,3 +906,380 @@ class TracedModel:
                 RuntimeWarning, stacklevel=2)
 
         return TracedModel(unit, time, states, parameters, end_time)
+
+
+class _CompiledModelBackend:
+    """
+    What the integrator backends on a ``TracedModel`` have in common.
+
+    Comes before an ``IntegratorBackend`` among the bases of a class. The
+    parent integrates, locates the events and stores the results as always.
+    Events and the replay of the results run on the unit itself, not on the
+    compiled model.
+
+    Parameters
+    ----------
+    options : dict, optional
+        The parent's solver options.
+    check_undeclared : bool, optional
+        Compare the compiled model with the unit before every solve after the
+        first, to find a changed number that was not declared. Default True.
+        May also be set between solves.
+    **kwargs
+        The parent's other arguments.
+
+    Attributes
+    ----------
+    model : TracedModel or None
+        The compiled model of the last solve.
+    parameters : PharmaPy.Parameters.Parameters or None
+        The declaration in force.
+    compilations : int
+        How often a model was compiled. Stays at 1 in a loop that declares
+        what it changes.
+
+    Raises
+    ------
+    ImportError
+        If JAX is not installed.
+
+    Warnings
+    --------
+    With ``check_undeclared=False`` a change of a number that is not declared
+    is ignored, and the solve returns the answer for the old value without a
+    warning. ``invalidate()`` makes the next solve compile again, and start
+    from the unit's initial state.
+
+    Notes
+    -----
+    The comparison that follows every compilation is always made.
+
+    Refused: sensitivities and Jacobian-vector products; algebraic states and
+    recycles; and what ``TracedModel`` cannot compile.
+    """
+
+    def __init__(self, options=None, check_undeclared=True, **kwargs):
+        import_jax()
+        super().__init__(options=options, **kwargs)
+
+        self.check_undeclared = check_undeclared
+        self.parameters = None
+        self.model = None
+        self.compilations = 0
+
+        # (runtime, time_grid) while ``solve`` runs, else None.
+        self._duration = None
+        # The model was just compiled for the solve that is about to start.
+        self._fresh = False
+
+    def _refuse_unsupported(self, unit, eval_sens, jac_v_prod):
+        """
+        Refuse what this backend cannot do, before the unit is touched.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            Unit to solve, after ``compile_structure()``.
+        eval_sens, jac_v_prod : bool
+            As ``IntegratorBackend.solve`` takes them.
+
+        Raises
+        ------
+        NotImplementedError
+            Naming the request or the states concerned.
+        """
+        name = type(self).__name__
+
+        if eval_sens:
+            raise PharmaPyNonImplementedError(
+                f"{name} does not compute sensitivities yet (eval_sens=True; "
+                "https://github.com/PharmaPy-org/PharmaPy/issues/588).")
+
+        if jac_v_prod:
+            raise PharmaPyNonImplementedError(
+                f"{name} has no Jacobian-vector products (jac_v_prod=True): "
+                "it gives the solver the exact Jacobian. Leave jac_v_prod "
+                "out.")
+
+        self.check_algebraic_support(unit)
+
+        # The links that close a recycle of a ConcurrentVessel.
+        tears = getattr(unit, 'tears', None)
+
+        if tears:
+            labels = ', '.join(link.label for link in tears)
+
+            raise PharmaPyNonImplementedError(
+                f"{name} cannot solve a ConcurrentVessel with a recycle "
+                f"({labels}): converged by iteration it cannot be compiled, "
+                "and as algebraic states it needs a DAE solver. Use "
+                "AssimuloDAEBackend with tear_mode='algebraic'.")
+
+    @staticmethod
+    def _end_time(unit, runtime, time_grid):
+        """
+        Return when a solve ends.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            Unit at the start of the solve.
+        runtime : float or None
+            Duration [s].
+        time_grid : array-like or None
+            Output times [s].
+
+        Returns
+        -------
+        float
+            End time [s].
+
+        Raises
+        ------
+        ValueError
+            If both are None.
+        """
+        if runtime is not None:
+            return float(unit.elapsed_time + runtime)
+
+        if time_grid is None:
+            raise ValueError("Either runtime or time_grid must be supplied.")
+
+        return float(time_grid[-1])
+
+    def compile_integrator(self, unit, eval_sens=False, jac_v_prod=False,
+                           options=None, verbose=True, any_event=True):
+        """
+        Reset the unit, set the solver up and compile the model.
+
+        Parameters
+        ----------
+        unit, eval_sens, jac_v_prod, options, verbose, any_event
+            As ``solve`` takes them.
+
+        Returns
+        -------
+        numpy.ndarray
+            Solver states at the start, each in its own units.
+        """
+        self._refuse_unsupported(unit, eval_sens, jac_v_prod)
+
+        states = super().compile_integrator(
+            unit, eval_sens, jac_v_prod, options, verbose, any_event)
+
+        # Not ready for a solve until the model exists.
+        self._compiled = False
+        end_time = (None if self._duration is None
+                    else self._end_time(unit, *self._duration))  # [s]
+        self.model = TracedModel(unit, unit.elapsed_time, states,
+                                 self.parameters, end_time)
+        self.compilations += 1
+        self._fresh = end_time is not None
+        self._compiled = True
+
+        return states
+
+    def evaluate_rhs(self, unit, time, states):
+        """
+        Evaluate the compiled right-hand side.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            Unit being solved; not evaluated.
+        time : float
+            Time [s].
+        states : numpy.ndarray
+            Solver states, each in its own units.
+
+        Returns
+        -------
+        numpy.ndarray
+            Rates in the states' units per second.
+        """
+        return self.model.rhs(time, states)
+
+    def solve(self, unit, runtime=None, time_grid=None, eval_sens=False,
+              jac_v_prod=False, verbose=True, options=None, any_event=True,
+              parameters=None):
+        """
+        Integrate a unit on the compiled model.
+
+        Parameters
+        ----------
+        unit, runtime, time_grid, verbose, options, any_event
+            As ``IntegratorBackend.solve`` takes them.
+        eval_sens, jac_v_prod : bool, optional
+            Refused when True.
+        parameters : PharmaPy.Parameters.Parameters, optional
+            Numbers that may change from solve to solve without compiling.
+            None keeps the last declaration; ``Parameters()`` drops it.
+            Another declaration compiles a new model.
+
+        Returns
+        -------
+        time, states : numpy.ndarray
+            As ``IntegratorBackend.solve``.
+
+        Warns
+        -----
+        RuntimeWarning
+            If a number that is not declared has changed, so that the model
+            was compiled again (``TracedModel.reusable_for``).
+        """
+        self._refuse_unsupported(unit, eval_sens, jac_v_prod)
+        self._end_time(unit, runtime, time_grid)  # refuses two Nones
+
+        if parameters is not None:
+            if not isinstance(parameters, Parameters):
+                raise PharmaPyTypeError(
+                    "parameters must be a PharmaPy.Parameters.Parameters, "
+                    f"not a {type(parameters).__name__}.")
+
+            self.parameters = parameters
+
+        if self.model is not None and self.model.unit is not unit:
+            # The parent's events belong to the unit it was set up for.
+            self.invalidate()
+
+        self._duration = (runtime, time_grid)
+
+        try:
+            return super().solve(
+                unit, runtime=runtime, time_grid=time_grid, verbose=verbose,
+                options=options, any_event=any_event)
+        finally:
+            self._duration = None
+
+    def fast_solve(self, unit, runtime=None, time_grid=None, verbose=True):
+        """
+        Integrate from the unit's current state, without storing results.
+
+        Parameters
+        ----------
+        unit, runtime, time_grid, verbose
+            As ``solve`` takes them.
+
+        Returns
+        -------
+        time, states : numpy.ndarray
+            As ``solve`` returns them.
+
+        Raises
+        ------
+        RuntimeError
+            Before ``compile_integrator`` has run.
+
+        Notes
+        -----
+        Every solve passes here. After the first it reads the declared
+        numbers again and, with ``check_undeclared``, compares the model with
+        the unit.
+        """
+        if not self._compiled:
+            raise RuntimeError("Integrator has not been compiled.")
+
+        if not self._fresh:
+            model = self.model.reusable_for(
+                unit, unit.elapsed_time, unit.create_solver_init_states(),
+                self.parameters, self._end_time(unit, runtime, time_grid),
+                check=self.check_undeclared)
+            self.compilations += model is not self.model
+            self.model = model
+
+        self._fresh = False
+
+        return super().fast_solve(unit, runtime=runtime, time_grid=time_grid,
+                                  verbose=verbose)
+
+
+class JaxBackend(_CompiledModelBackend, ScipyBackend):
+    """
+    ``ScipyBackend`` on the compiled right-hand side.
+
+    The implicit methods get the exact Jacobian. Events, options and limits
+    are those of ``ScipyBackend``.
+
+    Parameters
+    ----------
+    options : dict, optional
+        Solver options, as ``ScipyBackend`` takes them.
+    method : str, optional
+        A solve_ivp method. Default ``'LSODA'``, as ``default_integrator``
+        uses: ``ScipyBackend``'s own default, BDF, stalled or failed at
+        nucleation onset.
+    check_undeclared : bool, optional
+        Look for changed numbers that were not declared before each solve.
+        Default True; see ``_CompiledModelBackend``.
+    **kwargs
+        Other arguments of ``ScipyBackend``, such as ``event_rtol``.
+    """
+
+    IMPLICIT_METHODS = ("BDF", "LSODA", "Radau")
+
+    def __init__(self, options=None, method="LSODA", check_undeclared=True,
+                 **kwargs):
+        super().__init__(options=options, method=method,
+                         check_undeclared=check_undeclared, **kwargs)
+
+    def solve_ivp_options(self, unit):
+        """
+        Return the keyword arguments for solve_ivp.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            Compiled unit.
+
+        Returns
+        -------
+        dict
+            ``ScipyBackend.solve_ivp_options``, with the exact Jacobian for
+            an implicit method unless the caller's options set ``jac``, or
+            ``lband`` or ``uband``, with which LSODA takes a packed one.
+        """
+        kwargs = super().solve_ivp_options(unit)
+
+        if (self.method in self.IMPLICIT_METHODS
+                and not kwargs.keys() & {'lband', 'uband'}):
+            kwargs.setdefault('jac', self.model.jac)
+
+        return kwargs
+
+
+class JaxAssimuloBackend(_CompiledModelBackend, AssimuloBackend):
+    """
+    ``AssimuloBackend`` (CVode) on the compiled right-hand side.
+
+    CVode gets the exact Jacobian. Events, options, the unit's step cap,
+    linear solver and absolute tolerances are handled by
+    ``AssimuloBackend``.
+
+    Parameters
+    ----------
+    options : dict, optional
+        CVode options, as ``AssimuloBackend`` takes them.
+    check_undeclared : bool, optional
+        Look for changed numbers that were not declared before each solve.
+        Default True; see ``_CompiledModelBackend``.
+    """
+
+    def set_ode_problem(self, unit, states_init):
+        """
+        Build the Assimulo problem, with the exact Jacobian.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            Unit to integrate, at its start time.
+        states_init : numpy.ndarray
+            Solver states at the start, each in its own units.
+        """
+        super().set_ode_problem(unit, states_init)
+
+        def jac(time, states, sw=None):
+            """Return d rates / d states at a time [s]; ``sw`` is unused."""
+            # Looked up at each call: a later solve may replace the model.
+            return self.model.jac(time, states)
+
+        self._problem.jac = jac
