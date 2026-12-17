@@ -10,10 +10,11 @@ from collections import OrderedDict
 from collections.abc import Callable
 
 import PharmaPy.Kinetics as pk
+from PharmaPy.Errors import PharmaPyTypeError
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from PharmaPy.Mechanisms import Mechanism,CrossPhaseTransferMechanism,DirectTransfer
+    from PharmaPy.Mechanisms import Mechanism,CrossPhaseTransferMechanism
     from PharmaPy.Phases_Refactored import BasePhase
     from PharmaPy.MixedPhases_Refactored import MixedPhase,MixedStream
 ## Dataclasses
@@ -26,16 +27,92 @@ class PhaseRef:
     def __eq__(self,otherPhaseRef):
         return self.phase_type==otherPhaseRef.phase_type and self.index==otherPhaseRef.index
 
+_KINETICS_REMOVED = (
+    "PhaseConnection no longer takes kinetics: the argument was removed "
+    "because nothing read it. The connection's mechanism carries its own "
+    "rate law: a population balance holds its CrystKinetics "
+    "(connection.mechanism.mechanism_kinetics), and a DirectTransfer takes "
+    "its rate, as in DirectTransfer(rate). Delete the kinetics argument."
+)
+
+
 @dataclass
 class PhaseConnection:
+    """Material exchanged between two phases of one vessel.
+
+    The connection names the two phases. What moves between them, and how
+    fast, belongs to its mechanism: a population balance carries its
+    crystallization kinetics, a ``DirectTransfer`` its rate law.
+
+    Parameters
+    ----------
+    source_phaseref : PhaseRef
+        Phase the material leaves.
+    sink_phaseref : PhaseRef
+        Phase the material enters.
+    species_weights : numpy.ndarray or None, optional
+        Weights [-] that split a mechanism's total rate across species,
+        shape ``(num_species,)``. A ``DirectTransfer`` with a scalar rate
+        moves ``rate * species_weights`` of each species; the crystallizers
+        pass the crystal composition. None, the default, leaves the split to
+        the mechanism.
+    active_condition : callable, optional
+        ``active_condition(source_phase, sink_phase) -> bool``; the transfer
+        is skipped while it returns False. Always True by default.
+    mechanism : CrossPhaseTransferMechanism or None, optional
+        The transfer's rate law. ``MultiPhaseVessel.compile_structure``
+        refuses a connection left at None.
+
+    Raises
+    ------
+    PharmaPyTypeError
+        If a ``kinetics`` argument is passed, by keyword or as a
+        ``CrystKinetics`` or ``RxnKinetics`` in the third positional slot,
+        which was the kinetics' place and is now ``species_weights``.
+
+    Notes
+    -----
+    Earlier versions required ``kinetics``. Nothing read it, and it made a
+    connection whose mechanism needs no kinetics impossible to build, so it
+    was removed. To migrate, delete the argument: a population balance
+    keeps its kinetics, at ``connection.mechanism.mechanism_kinetics``.
+    """
     #TODO move this to connections when done
-    #active_condition checks the source sink and temp and must return a boolean
     source_phaseref: PhaseRef
     sink_phaseref: PhaseRef
-    kinetics:pk.CrystKinetics|pk.RxnKinetics
+    # `kinetics` was removed from here: the mechanism carries its own rate
+    # (a population balance its CrystKinetics, a DirectTransfer its rate).
+    # __new__ turns a call that still passes it into an error that says so.
     species_weights: np.ndarray | None = None
     active_condition: callable=lambda source_phase,sink_phase:True
     mechanism:"CrossPhaseTransferMechanism | None" = None
+
+    def __new__(cls, *args, **kwargs):
+        """Refuse the removed ``kinetics`` argument before ``__init__`` runs.
+
+        Parameters
+        ----------
+        *args, **kwargs
+            The constructor's arguments; ``__init__`` receives them as they
+            are.
+
+        Returns
+        -------
+        PhaseConnection
+            A new, uninitialized connection.
+
+        Raises
+        ------
+        PharmaPyTypeError
+            If ``kinetics`` is a keyword, or the third positional argument
+            is a ``CrystKinetics`` or ``RxnKinetics``.
+        """
+        if "kinetics" in kwargs or (
+                len(args) > 2
+                and isinstance(args[2], (pk.CrystKinetics, pk.RxnKinetics))):
+            raise PharmaPyTypeError(_KINETICS_REMOVED)
+
+        return super().__new__(cls)
 
 
 

@@ -537,20 +537,299 @@ class ReactionMechanism(Mechanism):
 
     
 class DirectTransfer(CrossPhaseTransferMechanism):
+    """Move species from a connection's source phase to its sink at a given rate.
+
+    The mechanism owns its rate law, so a ``PhaseConnection`` needs nothing
+    else to move material between two phases of one vessel, such as two
+    liquids, or a liquid and a vapour.
+
+    Parameters
+    ----------
+    rate : callable, float or array-like
+        Mass flow from source to sink [kg/s]. An array gives the flow of each
+        species, shape ``(num_species,)`` of the source phase, and a negative
+        entry flows from sink to source. A scalar is a total, split across
+        species by the connection's ``species_weights`` when it has them,
+        otherwise in the proportions of the source phase's own composition,
+        so the source gives material up as it is. A callable is called as
+        ``rate(source_phase, sink_phase, time, completed_state)`` at every
+        evaluation and returns either form.
+    heat_of_transfer : float, optional
+        Enthalpy change of the material moved [J/kg moved from source to
+        sink]: sink minus source, so negative when the transfer releases
+        heat, as a condensation does. The energy balance receives
+        ``-heat_of_transfer`` times the net mass moved [W]. Default 0.
+
+    Notes
+    -----
+    Assumptions:
+
+    * Both phases hold species masses (``mass_j``, the vessel's default
+      basis). A vessel on another basis is refused at the first evaluation.
+    * The vessel's positivity limiter throttles this transfer like any other,
+      so a rate that would empty the source is scaled down rather than
+      driving it negative. The heat of transfer is scaled with it.
+    * The transfer moves no volume (``transfer_volume_rate``). A population
+      carried per unit volume, such as crystals per m**3 of slurry, is
+      therefore not diluted by the volume such a transfer moves between
+      phases of different density.
+    """
+
+    def __init__(self, rate, heat_of_transfer=0.0):
+        super().__init__()
+        self.rate = rate  # [kg/s], or a callable that returns it
+        self.heat_of_transfer = heat_of_transfer  # [J/kg]
+
+    @classmethod
+    def first_order(cls, rate_constant, species=None, heat_of_transfer=0.0):
+        """Transfer each species at a rate proportional to its mass in the source.
+
+        Parameters
+        ----------
+        rate_constant : float
+            First-order rate constant [1/s]: species j moves at
+            ``rate_constant * mass_j`` [kg/s] of the source.
+        species : str or sequence of str, optional
+            Names of the species that move; None, the default, moves all.
+        heat_of_transfer : float, optional
+            As for ``DirectTransfer`` [J/kg]. Default 0.
+
+        Returns
+        -------
+        DirectTransfer
+            A transfer whose rate is ``first_order_rate``. Its
+            ``rate_constant`` and ``species`` are attributes read at every
+            evaluation, so a value set later takes effect, and a fit or a
+            controller can treat the rate constant as a parameter.
+        """
+        transfer = cls(rate=None, heat_of_transfer=heat_of_transfer)
+        transfer.rate_constant = rate_constant  # [1/s]
+        # A bare name is one species; iterating it would test substrings.
+        if isinstance(species, str):
+            species = (species,)
+        transfer.species = None if species is None else tuple(species)
+        transfer.rate = transfer.first_order_rate
+        return transfer
+
+    def first_order_rate(self, source_phase, sink_phase, time,
+                         completed_state):
+        """First-order rate of ``first_order``, from the current attributes.
+
+        Parameters
+        ----------
+        source_phase : BasePhase
+            Phase the material leaves, with ``mass_j`` [kg] and
+            ``name_species``.
+        sink_phase : BasePhase
+            Phase the material enters, unused here.
+        time : float
+            Integration time [s], unused here.
+        completed_state : dict
+            Solver and derived states, unused here.
+
+        Returns
+        -------
+        numpy.ndarray
+            Mass flow of each species from source to sink [kg/s], shape
+            ``(num_species,)``: ``rate_constant * mass_j`` for the moving
+            species, 0 for the others.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If ``species`` names a species the source phase does not have.
+        """
+        flows = self.rate_constant * source_phase.mass_j  # [kg/s]
+
+        if self.species is None:
+            return flows
+
+        names = source_phase.name_species
+        unknown = set(self.species).difference(names)
+        if unknown:
+            raise PharmaPyValueError(
+                f"DirectTransfer.first_order moves {sorted(unknown)}, which "
+                f"the source phase does not have. Its species are {names}.")
+
+        moving = np.array([name in self.species for name in names],
+                          dtype=float)  # [-]
+        return flows * moving
+
+    def species_flows(self, source_phase, sink_phase, connection,
+                      completed_state, time):
+        """Mass flow of each species from source to sink.
+
+        Parameters
+        ----------
+        source_phase : BasePhase
+            Phase the material leaves; its ``mass_frac`` [-] splits a scalar
+            rate when the connection has no ``species_weights``.
+        sink_phase : BasePhase
+            Phase the material enters.
+        connection : PhaseConnection
+            The connection this mechanism serves.
+        completed_state : dict
+            Solver and derived states keyed by ``StateKey``.
+        time : float
+            Integration time [s].
+
+        Returns
+        -------
+        numpy.ndarray
+            Mass flow of each species [kg/s], shape ``(num_species,)``;
+            negative entries flow from sink to source.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If the rate is an array without one entry per species of the
+            source phase.
+        """
+        if callable(self.rate):
+            flows = self.rate(source_phase, sink_phase, time,
+                              completed_state)  # [kg/s]
+        else:
+            flows = self.rate  # [kg/s]
+
+        flows = np.asarray(flows, dtype=float)  # [kg/s]
+
+        if flows.ndim == 0:
+            weights = connection.species_weights  # [-]
+
+            if weights is None:
+                weights = source_phase.mass_frac  # [-]
+
+            return flows * np.asarray(weights, dtype=float)  # [kg/s]
+
+        # A short array would broadcast onto every species without a word.
+        if flows.shape != (source_phase.num_species,):
+            raise PharmaPyValueError(
+                f"A DirectTransfer rate array needs one entry per species "
+                f"({source_phase.num_species} species); this one has shape "
+                f"{flows.shape}. Give a scalar to move a total.")
+
+        return flows
+
+    def transfer_volume_rate(self, flows, source_phase, sink_phase):
+        """Rate at which the transfer changes the vessel's held volume.
+
+        Parameters
+        ----------
+        flows : numpy.ndarray
+            Mass flow of each species from source to sink [kg/s], shape
+            ``(num_species,)``.
+        source_phase, sink_phase : BasePhase
+            The connection's phases.
+
+        Returns
+        -------
+        float
+            0.0 [m**3/s].
+
+        Notes
+        -----
+        A modelling assumption, kept in this one method so it can change
+        alone. The vessel uses a transfer's volume rate only to dilute or
+        concentrate states carried per unit volume
+        (``MultiPhaseVessel.add_dilution_terms``), such as a crystal
+        population per m**3 of slurry. Material that leaves one phase at one
+        density and arrives in another at a different density does change
+        the held volume; by returning 0, this transfer leaves such a state
+        as it is. A density-based rate would return the sink's volume gained
+        minus the source's volume lost, as
+        ``PopulationBalanceMechanism.transfer_volume_rate`` does.
+        """
+        return 0.0  # [m**3/s]
 
     def get_solver_state_rates(
             self,
             source_phase,
             sink_phase,
-            kinetics,
-            **kwargs):
+            connection,
+            completed_state,
+            time,
+        ) -> TransferResult:
+        """Species mass rates of both phases from the rate law.
 
-        return kinetics.get_rate(
-            source_phase,
-            sink_phase,
-            **kwargs
+        Parameters
+        ----------
+        source_phase : BasePhase
+            Phase the material leaves.
+        sink_phase : BasePhase
+            Phase the material enters.
+        connection : PhaseConnection
+            The connection this mechanism serves; its phase references key
+            the rates.
+        completed_state : dict
+            Solver and derived states keyed by ``StateKey``.
+        time : float
+            Integration time [s].
+
+        Returns
+        -------
+        TransferResult
+            d(mass_j)/dt [kg/s] of the source (minus the flows) and of the
+            sink (the flows), each of shape ``(num_species,)``; the net mass
+            rate into the sink [kg/s]; a volume rate of 0 [m**3/s]
+            (``transfer_volume_rate``); and an ``aux`` payload with the
+            ``connection``, the ``species_flows`` [kg/s] and the
+            ``net_mass_rate`` [kg/s], which ``get_heat_generation`` reads.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If either phase's material state is not ``mass_j``.
+        """
+        source_key = StateKey('mass_j', connection.source_phaseref)
+        sink_key = StateKey('mass_j', connection.sink_phaseref)
+
+        if source_key not in completed_state or sink_key not in completed_state:
+            raise PharmaPyValueError(
+                "DirectTransfer moves mass between phases whose material "
+                f"states are mass_j; {source_key} or {sink_key} is not a "
+                "state of this vessel.")
+
+        flows = self.species_flows(source_phase, sink_phase, connection,
+                                   completed_state, time)  # [kg/s]
+        net = np.sum(flows)  # [kg/s] into the sink
+
+        return TransferResult(
+            state_rates={source_key: -flows, sink_key: flows},
+            aux={
+                "connection": connection,
+                "species_flows": flows,  # [kg/s]
+                "net_mass_rate": net,  # [kg/s]
+            },
+            net_mass_rate=net,
+            net_vol_rate=self.transfer_volume_rate(flows, source_phase,
+                                                   sink_phase),  # [m**3/s]
         )
-    
+
+    def get_heat_generation(self, aux, completed_state, time):
+        """Heat released by the material this transfer moved.
+
+        Parameters
+        ----------
+        aux : dict
+            Payload of ``get_solver_state_rates``: ``net_mass_rate`` [kg/s]
+            into the sink, and ``limiter_factor`` [-] when the vessel's
+            positivity limiter throttled the transfer.
+        completed_state : dict
+            Solver and derived states, unused here.
+        time : float
+            Integration time [s], unused here.
+
+        Returns
+        -------
+        float
+            Heat rate into the vessel [W]: ``-heat_of_transfer`` times the
+            net mass that moved, which is the mechanism's net rate scaled by
+            the limiter's factor (1 when it did not engage).
+        """
+        moved = aux["net_mass_rate"] * aux.get("limiter_factor", 1.0)  # [kg/s]
+        return -self.heat_of_transfer * moved  # [W]
+
+
 class PopulationBalanceMechanism(CrossPhaseTransferMechanism):
     """
     Base class for crystallization population balance mechanisms.
