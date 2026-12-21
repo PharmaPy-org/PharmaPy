@@ -10,7 +10,9 @@ breaks the rules of ``AGENTS.md`` ("Traceable right-hand-side code"):
 - what cannot be compiled yet is refused with an error that names it;
 - a model that reads something a trace cannot follow is refused;
 - a controller's memory kept as an attribute is refused, and the same memory
-  kept as a solver state of the controller is compiled;
+  kept as a solver state of the controller is compiled, also in the PI(D)
+  loops of ``ProcessControl_Refactored`` and with the jacket temperature
+  they set;
 - the trace leaves the unit, and ``PharmaPy.xp``, as they were.
 
 The expected values always come from the unit's own numeric ``unit_model``.
@@ -43,13 +45,15 @@ from PharmaPy.Mechanisms import (  # noqa: E402
     MomentsPopulationBalance, OneDFVMMechanism, QMOMPopulationBalance)
 from PharmaPy.Phases_Refactored import LiquidPhase, SolidPhase  # noqa: E402
 from PharmaPy.ProcessControl_Refactored import (  # noqa: E402
-    ContinuousVesselController, SimpleTemperatureController,
-    TankLevelController)
+    ContinuousVesselController, JacketPIDContinuousVesselController,
+    PIDContinuousVesselController,
+    SimpleTemperatureController, TankLevelController)
 from PharmaPy.Reactors_Refactored import (  # noqa: E402
     BatchReactor, ContinuousReactor, SemiBatchReactor)
 from PharmaPy.Streams_Refactored import LiquidStream  # noqa: E402
 from PharmaPy.TracedBackends import TracedModel  # noqa: E402
 from PharmaPy.Utilities import CoolingWater  # noqa: E402
+import test_pid_control as pid  # noqa: E402
 
 pytestmark = [pytest.mark.jax, pytest.mark.unit]
 
@@ -211,13 +215,16 @@ def reactor(cls=ContinuousReactor, feed=None, controller=None, fed=True,
     return unit
 
 
-def jacketed_reactor(cooling_profile=None):
+def jacketed_reactor(cooling_profile=None, controller=None):
     """Build a continuous reactor with an energy balance and a jacket.
 
     Parameters
     ----------
     cooling_profile : object, optional
         ``DynamicInlet`` of the utility; a constant inlet temperature by
+        default.
+    controller : Controller, optional
+        The reactor's controller; ``DefaultContinuousVesselVolume`` by
         default.
 
     Returns
@@ -226,7 +233,8 @@ def jacketed_reactor(cooling_profile=None):
         Fed 10 K colder than its charge, so every term of the energy balance
         acts.
     """
-    unit = ContinuousReactor(h_conv=H_CONV, diam=DIAMETER)
+    unit = ContinuousReactor(h_conv=H_CONV, diam=DIAMETER,
+                             controller=controller)
     unit.Phases = LiquidPhase(DATA_PATH, temp=TEMP_RXN, mole_conc=CHARGE,
                               vol=VOLUME, name_solv="solvent")
     unit.RxnKinetics = RxnKinetics(path=DATA_PATH, rxn_list=RXNS,
@@ -318,6 +326,111 @@ def on_off_reactor():
     unit.Inlet = reaction_feed()
 
     return unit
+
+
+# Starting values of the PI(D) loops' integrals, away from zero so that the
+# points compared, which scale the start state, hold integral action: I / Ti
+# of about the proportional level offset (5.7e-6 m**3 over Ti = 240 s), of
+# 0.3 K (Ti = m cp / (U A) = 170 s), and of a tenth of the relative error.
+PID_LEVEL_INTEGRAL = 1.4e-3  # [m**3 s]
+PID_TEMPERATURE_INTEGRAL = 50.0  # [K s]
+PID_FEED_INTEGRAL = 360.0  # [s], of a relative error
+# The jacket's range [K]: it may bind at the points compared, where the
+# derivative of a temperature moved by 1 % acts.
+JACKET_LIMITS = (273.15, 373.15)
+# Absolute tolerances of the level loop's states (the controllers' abs_tol),
+# which the solvers' default of 1e-6 would resolve to a thousandth of the
+# integral (1e-3 m**3 s) and to 2e-5 of the filtered volume: 1e-10 resolves
+# both about as well as 1e-6 kg resolves the species masses of 1 to 50 kg, as
+# the backends' trajectory comparisons need. PI_LEVEL_ABS_TOL for a loop
+# without derivative action, which has no filtered volume.
+PI_LEVEL_ABS_TOL = {"level_integral": 1e-10}  # [m**3 s]
+PID_LEVEL_ABS_TOL = {**PI_LEVEL_ABS_TOL,
+                     "level_filtered": 1e-10}  # [m**3]
+
+
+def stepped_set_point(time):
+    """Return the jacket loop's set point, 10 K lower from ``SWITCH_TIME``.
+
+    Parameters
+    ----------
+    time : float
+        Time [s].
+
+    Returns
+    -------
+    float
+        Temperature [K]. A trace cannot follow the ``if``, so it becomes an
+        input of the compiled function.
+    """
+    return TEMP_RXN if time < SWITCH_TIME else TEMP_RXN - 10.0
+
+
+def pid_volume_reactor():
+    """Build a continuous reactor whose volume a PI loop holds.
+
+    Returns
+    -------
+    ContinuousReactor
+        At ``TEMP_RXN``, with the integral starting at ``PID_LEVEL_INTEGRAL``
+        and resolved to ``PI_LEVEL_ABS_TOL``.
+    """
+    controller = PIDContinuousVesselController(
+        lambda time: TEMP_RXN, abs_tol=PI_LEVEL_ABS_TOL)
+    controller.level_integral = PID_LEVEL_INTEGRAL  # [m**3 s]
+
+    return reactor(controller=controller)
+
+
+def jacket_pid_reactor(set_point=stepped_set_point):
+    """Build the jacketed reactor with PID loops on its volume and jacket.
+
+    Parameters
+    ----------
+    set_point : callable, optional
+        Temperature set point [K] as a function of time [s].
+
+    Returns
+    -------
+    ContinuousReactor
+        Derivative action on both loops, the jacket within ``JACKET_LIMITS``,
+        the integrals starting at ``PID_LEVEL_INTEGRAL`` and
+        ``PID_TEMPERATURE_INTEGRAL``, and the level loop's states resolved to
+        ``PID_LEVEL_ABS_TOL``.
+    """
+    controller = JacketPIDContinuousVesselController(
+        set_point, derivative_time=60.0,  # [s]
+        temperature={"jacket_limits": JACKET_LIMITS,
+                     "derivative_time": 30.0},  # [s]
+        abs_tol=PID_LEVEL_ABS_TOL)
+    controller.level_integral = PID_LEVEL_INTEGRAL  # [m**3 s]
+    controller.temperature_integral = PID_TEMPERATURE_INTEGRAL  # [K s]
+
+    return jacketed_reactor(controller=controller)
+
+
+def pi_controlled_pair():
+    """Build ``test_pid_control``'s pair, R02's volume held by a PI loop.
+
+    R01's feed follows R02's [A] through a PI loop
+    (``test_pid_control.PIFeedFromDownstream``), and R02 holds its volume
+    with ``PIDContinuousVesselController`` on the feed it gets from R01,
+    which a trace carries as a traced value.
+
+    Returns
+    -------
+    ConcurrentVessel
+        With R01's integral starting at ``PID_FEED_INTEGRAL`` and R02's at
+        ``PID_LEVEL_INTEGRAL``.
+    """
+    second = pid._reactor(PIDContinuousVesselController(
+        lambda time: TEMP_RXN, abs_tol=PI_LEVEL_ABS_TOL), fed=False)
+    first = pid._reactor(pid.PIFeedFromDownstream(second))
+    first.controller.feed_integral = PID_FEED_INTEGRAL  # [s]
+    second.controller.level_integral = PID_LEVEL_INTEGRAL  # [m**3 s]
+
+    return ConcurrentVessel({"R01": first, "R02": second},
+                            [StreamLink("R01", "R02")])
 
 
 def crystallizer(cls=ContinuousCrystallizer, form="fvm", controller=None,
@@ -476,6 +589,10 @@ FORMS = {
     "reactor_jacket": jacketed_reactor,
     "reactor_jacket_dynamic_utility": lambda: jacketed_reactor(
         SteppedUtility()),
+    # The PI(D) loops: the volume, the volume and the jacket temperature
+    # (which overrides the utility's), and a loop across members.
+    "reactor_pid_volume": pid_volume_reactor,
+    "reactor_jacket_pid": jacket_pid_reactor,
     "crystallizer_batch_fvm": lambda: crystallizer(
         BatchCrystallizer,
         controller=SimpleTemperatureController(PiecewiseLagrange(
@@ -489,6 +606,7 @@ FORMS = {
                                                     form="qmom"),
     "reactor_pair": reactor_pair,
     "reactor_pair_controlled": lambda: reactor_pair(controlled=True),
+    "reactor_pair_pi_controlled": pi_controlled_pair,
     "reactor_pair_recycle": lambda: reactor_pair(recycle=True),
     "crystallizer_train": crystallizer_train,
 }
@@ -800,6 +918,43 @@ def test_jac_time_follows_the_profile(profile):
     # The forward difference in time has a step of sqrt(eps) * 600 s = 9e-6 s,
     # so the rates' rounding of 1e-16 relative leaves 1e-11/s of each rate;
     # the slope relative to the rate is about 5e-4/s.
+    np.testing.assert_allclose(model.jac_time(when, states), expected,
+                               rtol=1e-5,
+                               atol=1e-6 * np.max(np.abs(expected)))
+
+
+@pytest.mark.parametrize("profile", ["traced", "plain"])
+def test_jac_time_follows_a_jacket_set_point(profile):
+    """d(rhs)/dt of the jacket loop: its set point alone depends on time.
+
+    So it is the slope of the set point times the change of the rates with
+    a constant set point, from the numeric unit.
+    """
+    slope = -10.0 / SWITCH_TIME  # [K/s]
+    profiles = {"traced": lambda time: TEMP_RXN + slope * time,
+                "plain": lambda time: (TEMP_RXN + slope * time
+                                       if time < SWITCH_TIME
+                                       else TEMP_RXN - 10.0)}
+
+    unit = jacket_pid_reactor(profiles[profile])
+    time, states = start(unit)
+    when = time + 600.0  # [s]
+    model = TracedModel(unit, time, states)
+
+    def rates_at(temp):
+        """Return the numeric rates of the reactor held at temp [K]."""
+        held = jacket_pid_reactor(lambda time: temp)
+        start(held)
+        return numeric_rates(held, when, states)
+
+    warmth = 1e-3  # [K], step of the reference difference
+    set_point = TEMP_RXN + slope * when  # [K]
+    expected = (rates_at(set_point + warmth)
+                - rates_at(set_point - warmth)) / (2 * warmth) * slope
+
+    # As test_jac_time_follows_the_profile: a forward difference in time of
+    # 9e-6 s leaves 1e-11/s of each rate to rounding, against slopes of
+    # some 1e-3/s of the rates here.
     np.testing.assert_allclose(model.jac_time(when, states), expected,
                                rtol=1e-5,
                                atol=1e-6 * np.max(np.abs(expected)))
@@ -1128,8 +1283,12 @@ def traced_values_in(value, seen):
     return sum(traced_values_in(item, seen) for item in items)
 
 
-def test_the_unit_keeps_numbers():
-    unit = crystallizer()
+@pytest.mark.parametrize("name", [
+    "crystallizer_continuous_fvm", "reactor_pid_volume", "reactor_jacket_pid",
+    "reactor_pair_pi_controlled"])
+def test_the_unit_keeps_numbers(name):
+    """Also the controllers, whose solver states the trace writes back."""
+    unit = FORMS[name]()
     time, states = start(unit)
     TracedModel(unit, time, states)
 
