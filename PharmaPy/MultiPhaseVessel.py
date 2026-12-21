@@ -64,6 +64,13 @@ class MultiPhaseVessel():
     # add_dilution_terms; the crystallizers switch it on.
     dilutes_intensive_states = False
 
+    # The controller's own solver states. define_solver_states records the
+    # keys it registers; compile_structure checks them against what the
+    # controller declares and caches them, and the right-hand side skips
+    # every controller-state hook while the cache is empty.
+    _registered_controller_keys = frozenset()
+    _controller_state_keys = ()
+
     def __init__(self,integrator=None,temp_ref=273.15,
      isothermal=False, reset_states=False, controller=None, h_conv=0, 
       state_events={},
@@ -1014,6 +1021,32 @@ class MultiPhaseVessel():
         return self.Phases[0].temp
     
     def get_state_value(self, statekey):
+        """
+        Return the value of a state that the solver vector does not give.
+
+        Parameters
+        ----------
+        statekey : StateKey
+            A solver or output state.
+
+        Returns
+        -------
+        object or None
+            The value, in the state's units: the phase attribute of a
+            phase-owned state, the controller's starting value of one of its
+            solver states, the vessel attribute, or the owning mechanism's
+            attribute; None if none has it.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If the controller declares the state but gives no starting value.
+
+        Notes
+        -----
+        A solver state reaches here only when a solve starts
+        (``create_solver_init_states``), since the solver gives it otherwise.
+        """
 
         # phase-associated state
         if statekey.phaseref is not None:
@@ -1029,6 +1062,21 @@ class MultiPhaseVessel():
             # list, but a mechanism attached to an intraphase process is not
             # in that list, so its states have to be found directly.
             return self.get_mechanism_state_value(statekey)
+
+        # A solver state of the controller (the keys compile_structure
+        # cached; none for most controllers).
+        if (self._controller_state_keys
+                and statekey in self._controller_state_keys):
+            value = self.controller.initial_solver_state(statekey, self)
+
+            if value is None:
+                raise PharmaPyValueError(
+                    f"{type(self.controller).__name__} declares the solver "
+                    f"state {statekey.name!r} but gives no value to start "
+                    "it from. Set the controller attribute "
+                    f"{statekey.name!r} or override initial_solver_state.")
+
+            return value
 
         # unit operation state
         value = getattr(self, statekey.name, None)
@@ -1203,8 +1251,25 @@ class MultiPhaseVessel():
         )
     
     def define_solver_states(self,overwrite=False):
+        """
+        Register the solver states in ``solver_state_collection``.
 
-        
+        Parameters
+        ----------
+        overwrite : bool, optional
+            Replace a state already registered under the same key. Default
+            False.
+
+        Notes
+        -----
+        In order: the phases' differential states, the vessel temperature
+        when there is an energy balance, the mechanisms' states and the
+        controller's own (``Controller.solver_states``). ``nomenclature``
+        runs this whenever the phases, phase connections or intraphase
+        processes are set, so the states of a controller assigned after the
+        last of these are not registered; ``compile_structure`` refuses it.
+        """
+
         for phase_state in self.phase_states:
             if phase_state.state.state_type!='diff': 
                 continue
@@ -1248,6 +1313,16 @@ class MultiPhaseVessel():
                 overwrite=overwrite,
                 phase_ref=process.phaseref,
             )
+
+        # The controller's own memory, such as an integral: global states,
+        # owned by no phase. compile_structure checks that the controller
+        # the vessel has then declares exactly the ones registered.
+        self.controller.add_solver_state_variables(
+            self.solver_state_collection, overwrite=overwrite)
+        self._registered_controller_keys = (
+            self._registered_controller_keys
+            | frozenset(self.controller.solver_state_keys))
+
     def define_output_states(self,overwrite=False):
         """Register post-solve output state variables in ``output_state_collection``.
 
@@ -1559,6 +1634,21 @@ class MultiPhaseVessel():
         # kmol/m3
         return mass / phase.mw / phase.vol
     def update_phases_from_state(self, completed_state):
+        """
+        Bring the phases, mechanisms and controller to a state.
+
+        Parameters
+        ----------
+        completed_state : dict
+            States keyed by ``StateKey``, each in its own units.
+
+        Notes
+        -----
+        Each phase takes its states, and the vessel temperature where it has
+        no temperature of its own. Mechanisms and the controller copy their
+        solver states onto their attributes, which give the next solve its
+        starting values; the controller only when it declares solver states.
+        """
 
         global_temp = completed_state.get(StateKey("global_temp"))
 
@@ -1584,6 +1674,10 @@ class MultiPhaseVessel():
 
         for mechanism in getattr(self, "_workspace_mechanisms", ()):
             mechanism.update_state(completed_state, unit=self)
+
+        if self._controller_state_keys:
+            self.controller.update_solver_states(
+                completed_state, self._controller_state_keys)
 
     def pack_state_rates(self, material_rates=None, global_rates=None,
                          algebraic_residuals=None):
@@ -1698,6 +1792,36 @@ class MultiPhaseVessel():
         return completed_state
     def unit_model(self, time, states, params=None, sw=None,
                     mat_bce=False, enrgy_bce=False,alg_bce=False, limiter_dt=None):
+        """
+        Return the rates of every solver state at one point.
+
+        Parameters
+        ----------
+        time : float
+            Time [s].
+        states : numpy.ndarray
+            Solver states, shape ``(num_solver_states,)``, each in its own
+            units.
+        params, sw : optional
+            Unused; part of the integrators' calling convention.
+        mat_bce, enrgy_bce : bool, optional
+            Return only the material rates, or only the rates of the states
+            no phase owns (temperature and the controller's states); the
+            other slots stay zero. Default False.
+        alg_bce : bool, optional
+            Return the algebraic residuals, a dict, when there are any.
+            Default False.
+        limiter_dt : float, optional
+            Horizon of the positivity limiter [s]; ``positivity_horizon`` by
+            default.
+
+        Returns
+        -------
+        numpy.ndarray
+            Shape ``(num_solver_states,)``: the derivative of each
+            differential state in its units per second, and the residual of
+            each algebraic state.
+        """
         if not hasattr(self, "model_call_count"):
             self.model_call_count = 0
         self.model_call_count += 1
@@ -1720,16 +1844,22 @@ class MultiPhaseVessel():
             energy_rates = self.energy_balances(time,completed_state, material_buffer)
             global_rates.update(energy_rates)
 
-        # utility_rates = self.utility_energy_balance(
-        #     time,completed_state)
-        # global_rates.update(utility_rates)
+        # The controller's own solver states, from the streams and operating
+        # conditions this evaluation applied. Skipped for a controller
+        # without them.
+        if self._controller_state_keys:
+            controller_rates = self.controller.get_solver_state_rates(
+                time, completed_state, self, **self._evaluated_streams())
+
+            if controller_rates:
+                global_rates.update(controller_rates)
 
         if enrgy_bce:
             return self.pack_state_rates(global_rates=global_rates)
 
-        # Skipped entirely, like the energy balance, when no mechanism
-        # declares an algebraic state: an ordinary ODE never builds or
-        # carries a residual vector.
+        # Skipped entirely, like the energy balance, when no mechanism or
+        # controller declares an algebraic state: an ordinary ODE never
+        # builds or carries a residual vector.
         algebraic_residuals = None
 
         if self.has_algebraic_balance:
@@ -1750,10 +1880,20 @@ class MultiPhaseVessel():
         return balances
 
     def compile_structure(self):
+        """
+        Lay out the solver states and the buffers for a solve.
 
-        """Compiles the array-based representation of the unit operation's state variables and their relationships to the underlying phases and mechanisms.
-        This method should be called after the unit operation's phases, mechanisms, and state variables have been defined, but before any simulation is run.
-        It prepares the internal data structures for efficient numerical computation."""
+        Call it once the phases, mechanisms and controller are set, before a
+        solve; ``solve_unit`` calls it at the top of every solve.
+
+        Raises
+        ------
+        PharmaPyValueError
+            From ``_compile_controller_states``, if the solver states
+            registered for the controller are not the ones it declares.
+        """
+
+        self._compile_controller_states()
 
         # State layouts
         self.solver_state_collection.compile()
@@ -1797,6 +1937,78 @@ class MultiPhaseVessel():
         self._compile_stream_workspaces()
         self._compile_positivity_layout()
         self.compile_events()
+
+    def _compile_controller_states(self):
+        """
+        Check and cache the controller's own solver states.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If the controller declares solver states the vessel has not
+            registered, as for a controller assigned after the phases, or the
+            vessel holds states registered for a controller it no longer has.
+            The first would never be integrated, the second never given a
+            rate.
+
+        Notes
+        -----
+        A one-time check per compile. The keys are cached as
+        ``_controller_state_keys``, which the right-hand side reads; while it
+        is empty, no controller-state hook runs.
+        """
+
+        declared = self.controller.solver_state_keys
+        registered = self.solver_state_collection.states
+
+        missing = [key.name for key in declared if key not in registered]
+        stale = sorted(key.name for key in self._registered_controller_keys
+                       if key not in declared)
+
+        if missing or stale:
+            found = []
+
+            if missing:
+                found.append(
+                    f"it declares solver states {missing} that the vessel "
+                    "has not registered, so they would not be integrated")
+
+            if stale:
+                found.append(
+                    f"the vessel holds solver states {stale} registered for "
+                    "a controller it no longer has")
+
+            raise PharmaPyValueError(
+                f"The controller of this {type(self).__name__} "
+                f"({type(self.controller).__name__}) does not match the "
+                f"vessel: {'; '.join(found)}. A vessel registers its "
+                "controller's solver states when its Phases are set, so "
+                "pass the controller to the vessel's constructor "
+                "(controller=...) or assign it before Phases.")
+
+        self._controller_state_keys = declared
+
+    def _evaluated_streams(self):
+        """
+        Return the streams and operating conditions of this evaluation.
+
+        Returns
+        -------
+        dict
+            ``resolved_inlets``, ``resolved_outlets`` (after the positivity
+            limiter) and ``operating_conditions``, as ``material_balances``
+            recorded them; None for each before the first evaluation. The
+            keyword arguments of the controller's ``get_solver_state_rates``
+            and ``get_solver_state_residuals``.
+        """
+
+        point = self._last_evaluation or {}
+
+        return {
+            "resolved_inlets": point.get("resolved_inlets"),
+            "resolved_outlets": point.get("resolved_outlets"),
+            "operating_conditions": point.get("operating_conditions"),
+        }
 
     def _compile_stream_workspaces(self):
         """
@@ -2647,9 +2859,29 @@ class MultiPhaseVessel():
         """
         Residuals for solver states defined by a constraint, not a rate.
 
-        Each mechanism returns {StateKey: residual}; a consistent solution is
-        one where every residual is zero. Only called when
-        has_algebraic_balance is True.
+        Each mechanism, and the controller when it declares solver states,
+        returns {StateKey: residual}; a consistent solution is one where every
+        residual is zero. Only called when has_algebraic_balance is True.
+
+        Parameters
+        ----------
+        time : float
+            Time [s].
+        completed_state : dict
+            States keyed by ``StateKey``, with the phases updated to them and
+            the material balances of the same point evaluated, whose streams
+            the controller is given.
+
+        Returns
+        -------
+        dict
+            ``{StateKey: residual}`` for every algebraic state, each in the
+            units of its constraint.
+
+        Raises
+        ------
+        KeyError
+            If an algebraic state gets no residual.
         """
 
         residuals = {}
@@ -2665,6 +2897,13 @@ class MultiPhaseVessel():
             if contribution:
                 residuals.update(contribution)
 
+        if self._controller_state_keys:
+            contribution = self.controller.get_solver_state_residuals(
+                time, completed_state, self, **self._evaluated_streams())
+
+            if contribution:
+                residuals.update(contribution)
+
         missing = [
             key for key in self.solver_state_collection.algebraic_keys
             if key not in residuals
@@ -2672,9 +2911,10 @@ class MultiPhaseVessel():
 
         if missing:
             raise KeyError(
-                "No mechanism supplied a residual for algebraic state(s) "
-                f"{[str(key) for key in missing]}. Every state registered "
-                "with state_type='alg' must be returned by some mechanism's "
+                "No mechanism or controller supplied a residual for "
+                f"algebraic state(s) {[str(key) for key in missing]}. Every "
+                "state registered with state_type='alg' must be returned by "
+                "some mechanism's or the controller's "
                 "get_solver_state_residuals."
             )
 

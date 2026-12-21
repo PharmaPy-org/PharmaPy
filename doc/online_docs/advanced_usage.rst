@@ -1009,6 +1009,110 @@ of its outlet goes back to R01, and the other half feeds R03:
     cv.product_fraction  # 0.5 [-]
     flst.CV01.R02.result.mole_conc_liquid0  # [kmol/m**3]
 
+Controllers with solver states
+==============================
+
+A controller (:code:`PharmaPy.ProcessControl_Refactored.Controller`) keeps
+memory, such as the integral of a PI loop, as solver states of its own. It
+declares them in :code:`solver_states`, gives their rates in
+:code:`get_solver_state_rates` and reads their values from the
+:code:`completed_state` its methods are given. The vessel adds them to its
+solver states with no phase, so the memory is integrated on the accepted
+trajectory only, reported and replayed with the result, and passed to a
+compiled right-hand side. An attribute of the same name gives the value the
+first solve starts from. A solve without :code:`reset()` continues from
+where the last one ended, as a control step does, and :code:`reset()`
+returns to that first value; a value the controller took from the vessel at
+its first evaluation, such as :code:`target_volume`, is kept. Memory kept in
+an attribute that :code:`actuate` adds to would also add up the trial points
+a solver evaluates and rejects (see `State the compiled model cannot see`_).
+
+In this example the outlet of a continuous reactor holds the volume with a
+PI loop, whose integral removes the offset that the proportional loop of
+:code:`ContinuousVesselController` leaves:
+
+.. code-block:: python
+
+    import numpy as np
+
+    from PharmaPy.DataClasses import OperatingKey, StateKey, StateVariable
+    from PharmaPy.Kinetics import RxnKinetics
+    from PharmaPy.Phases_Refactored import LiquidPhase
+    from PharmaPy.ProcessControl_Refactored import ContinuousVesselController
+    from PharmaPy.Reactors_Refactored import ContinuousReactor
+    from PharmaPy.Streams_Refactored import LiquidStream
+
+    class PILevel(ContinuousVesselController):
+        """Outlet flow F_in + Kc (e + I / Ti), with I the integral of e."""
+
+        solver_states = (StateVariable(name='level_integral', dim=1,
+                                       units='m3 s', state_type='diff'),)
+        INTEGRAL = StateKey('level_integral')
+        OUTLET = OperatingKey('vol_flow', connection=0, port='outlet')
+
+        def __init__(self, temp_func, integral_time):
+            super().__init__(temp_func)
+            self.integral_time = integral_time  # [s]
+            self.level_integral = 0.0  # [m**3 s], where the first solve starts
+
+        def requested_outlet_flow(self, unit, resolved_inlets=None,
+                                  completed_state=None):
+            inlet_flow = self.total_inlet_flow(unit, resolved_inlets)  # [m**3/s]
+            error = unit.Phases.vol - self.target_volume  # [m**3]
+            integral = completed_state[self.INTEGRAL]  # [m**3 s]
+            return inlet_flow + self.get_gain(inlet_flow) * (
+                error + integral / self.integral_time)
+
+        def actuate(self, time, completed_state, unit, resolved_inlets=None,
+                    resolved_outlets=None):
+            if resolved_inlets is None:
+                return
+            inlet_flow = self.total_inlet_flow(unit, resolved_inlets)  # [m**3/s]
+            self.operating_conditions[self.OUTLET] = self.soft_floor(
+                self.requested_outlet_flow(unit, resolved_inlets,
+                                           completed_state),
+                self.floor_width * inlet_flow)
+
+        def get_solver_state_rates(self, time, completed_state, unit,
+                                   **streams):
+            return {self.INTEGRAL: unit.Phases.vol - self.target_volume}
+
+    path = 'compound_database.json'  # A, B, C, D and a solvent
+    reactor = ContinuousReactor(
+        controller=PILevel(lambda time: 313.15, integral_time=240.0),
+        h_conv=1e4, diam=0.4)
+    reactor.Phases = LiquidPhase(path, temp=313.15, vol=0.06,
+                                 mole_conc=[0.33, 0.33, 0, 0, 0],
+                                 name_solv='solvent')
+    reactor.RxnKinetics = RxnKinetics(path=path,
+                                      rxn_list=['A + B --> C', 'C + A --> D'],
+                                      k_params=np.array([2.654e4, 5.3e2]),
+                                      ea_params=np.array([4e4, 3e4]))
+    reactor.Inlet = LiquidStream(path, temp=313.15, vol_flow=1e-5,
+                                 mole_conc=[0.5, 0.5, 0, 0, 0],
+                                 name_solv='solvent')
+
+    reactor.solve_unit(runtime=3600.0)  # [s]
+    reactor.solve_unit(runtime=600.0)  # continues the integral
+    reactor.result.level_integral  # [m**3 s]
+
+The vessel registers its controller's states when its :code:`Phases` are
+set, so pass the controller to the constructor or assign it before
+:code:`Phases`; a vessel refuses to solve with a controller whose states it
+did not register. As for any solver state, :code:`abs_tol` gives a state an
+absolute tolerance of its own when the solver's default does not suit its
+scale: the integral above reaches about 1e-3 m**3 s, which the default of
+1e-6 resolves to a thousandth.
+
+A state declared :code:`state_type='alg'` is defined by a residual instead
+(:code:`get_solver_state_residuals`), for a control law that is implicit,
+such as an outlet set so that the mass that leaves equals the mass that
+arrives. It makes the vessel differential-algebraic, which needs
+:code:`AssimuloDAEBackend` or :code:`CasadiBackend`. A
+:code:`ConcurrentVessel` member keeps its controller's states in the
+combined state vector, under the member's name, also when the controller
+measures another member.
+
 Compiled right-hand sides
 =========================
 
@@ -1096,8 +1200,8 @@ evaluates the right-hand side at trial points, out of time order, and at
 steps it then rejects, so the attribute also adds up errors the solver
 threw away. A latch is the same kind of memory, such as an on/off switch
 that remembers its last position to give hysteresis. Keep memory as a solver
-state of the controller instead, which the solver integrates and the
-compiled model receives.
+state of the controller instead (`Controllers with solver states`_), which
+the solver integrates and the compiled model receives.
 
 **An event handler of its own.** A vessel whose :code:`handle_event` changes a
 number, for example a set point after the first event:

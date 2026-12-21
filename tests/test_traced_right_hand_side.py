@@ -9,6 +9,8 @@ breaks the rules of ``AGENTS.md`` ("Traceable right-hand-side code"):
   exact Jacobian agrees with differences of the numeric rates;
 - what cannot be compiled yet is refused with an error that names it;
 - a model that reads something a trace cannot follow is refused;
+- a controller's memory kept as an attribute is refused, and the same memory
+  kept as a solver state of the controller is compiled;
 - the trace leaves the unit, and ``PharmaPy.xp``, as they were.
 
 The expected values always come from the unit's own numeric ``unit_model``.
@@ -33,7 +35,7 @@ from PharmaPy.CrystallizationKernels import (  # noqa: E402
 from PharmaPy.Crystallizers_Refactored import (  # noqa: E402
     BatchCrystallizer, ContinuousCrystallizer, SemiBatchCrystallizer)
 from PharmaPy.DataClasses import (  # noqa: E402
-    OperatingKey, PhaseRef, StateKey)
+    OperatingKey, PhaseRef, StateKey, StateVariable)
 from PharmaPy.Errors import PharmaPyNonImplementedError  # noqa: E402
 from PharmaPy.Interpolation import PiecewiseLagrange  # noqa: E402
 from PharmaPy.Kinetics import CrystKinetics, RxnKinetics  # noqa: E402
@@ -468,6 +470,9 @@ FORMS = {
         keq_params=KEQ_VALS, delta_hrxn=REACTION_ENTHALPY),
     "reactor_recorded_feed": reactor_on_a_recorded_feed,
     "reactor_on_off_outlet": on_off_reactor,
+    # A controller with a solver state of its own (an integral).
+    "reactor_controller_state": lambda: reactor(
+        controller=FeedOnTheIntegratedErrorInC()),
     "reactor_jacket": jacketed_reactor,
     "reactor_jacket_dynamic_utility": lambda: jacketed_reactor(
         SteppedUtility()),
@@ -971,6 +976,83 @@ class FeedOnTheErrorInC(ContinuousVesselController):
             1.0 + self.GAIN * action, self.FLOOR)  # [m**3/s]
 
 
+class FeedOnTheIntegratedErrorInC(ContinuousVesselController):
+    """``FeedOnTheErrorInC(integral=True)`` with its integral a solver state.
+
+    The same law, ``1 + gain (e + I / Ti)`` times the nominal feed, but the
+    integral ``I`` [kg s] of the error ``e`` in C is in the solver vector,
+    whose rate the controller gives, so the compiled model receives it.
+    """
+
+    SET_POINT = FeedOnTheErrorInC.SET_POINT  # [kg]
+    GAIN = FeedOnTheErrorInC.GAIN  # [1/kg]
+    INTEGRAL_TIME = FeedOnTheErrorInC.INTEGRAL_TIME  # [s]
+    FLOOR = FeedOnTheErrorInC.FLOOR  # [-]
+    # Starts away from zero, I / Ti = 0.1 kg, so that the points compared,
+    # which scale the start state, hold an integral that acts.
+    START = 3.0  # [kg s]
+
+    solver_states = (
+        StateVariable(name="feed_integral", dim=1, units="kg s",
+                      state_type="diff"),
+    )
+    INTEGRAL = StateKey("feed_integral")
+
+    def __init__(self):
+        """Start the integral at ``START``."""
+        super().__init__(lambda time: TEMP_RXN)
+        self.feed_integral = self.START  # [kg s]
+
+    def error(self, completed_state):
+        """Return the error in C [kg].
+
+        Parameters
+        ----------
+        completed_state : dict
+            States of the point.
+        """
+        masses = completed_state[StateKey("mass_j", PhaseRef("liquid", 0))]
+        return self.SET_POINT - masses[2]
+
+    def actuate(self, time, completed_state, unit, resolved_inlets=None,
+                resolved_outlets=None):
+        """Set the feed flow on the first pass and the outlet on the second.
+
+        Parameters
+        ----------
+        time, completed_state, unit, resolved_inlets, resolved_outlets
+            As ``Controller.actuate``.
+        """
+        if resolved_inlets is not None:
+            super().actuate(time, completed_state, unit, resolved_inlets,
+                            resolved_outlets)
+            return
+
+        action = (self.error(completed_state)
+                  + completed_state[self.INTEGRAL] / self.INTEGRAL_TIME)
+        key = OperatingKey("vol_flow", connection=0,
+                           phaseref=PhaseRef("liquid", 0), port="inlet")
+        self.operating_conditions[key] = FEED_FLOW * xp.maximum(
+            1.0 + self.GAIN * action, self.FLOOR)  # [m**3/s]
+
+    def get_solver_state_rates(self, time, completed_state, unit,
+                               resolved_inlets=None, resolved_outlets=None,
+                               operating_conditions=None):
+        """Return dI/dt = e.
+
+        Parameters
+        ----------
+        time, completed_state, unit, resolved_inlets, resolved_outlets, operating_conditions
+            As ``Controller.get_solver_state_rates``.
+
+        Returns
+        -------
+        dict
+            ``{feed_integral: e}`` [kg].
+        """
+        return {self.INTEGRAL: self.error(completed_state)}
+
+
 @pytest.mark.parametrize("integral", [False, True])
 def test_a_controller_with_memory_is_refused(integral):
     """Its rates at the start move once it has seen later points.
@@ -987,8 +1069,24 @@ def test_a_controller_with_memory_is_refused(integral):
         return
 
     with pytest.raises(PharmaPyNonImplementedError,
-                       match=r"keeps memory.*solver states.*588"):
+                       match=r"keeps memory.*Controller\.solver_states"):
         TracedModel(unit, time, states, end_time=end_time)
+
+
+def test_memory_kept_as_a_solver_state_is_compiled():
+    """The refused law above, with its integral a solver state.
+
+    The same comparison passes, and the compiled rates are the unit's at the
+    start and at the points away from it, where the integral differs. The
+    trace copies the integral onto the copied controller only.
+    """
+    unit = reactor(controller=FeedOnTheIntegratedErrorInC())
+    time, states = start(unit)
+
+    model = TracedModel(unit, time, states, end_time=60.0)  # [s]
+
+    assert_reproduces(model, unit, points_of(unit, time, states))
+    assert traced_values_in(unit, set()) == 0
 
 
 # ---------------------------------------------------------------------
