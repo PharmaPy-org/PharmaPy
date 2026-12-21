@@ -71,6 +71,13 @@ class MultiPhaseVessel():
     _registered_controller_keys = frozenset()
     _controller_state_keys = ()
 
+    # The jacket inlet temperature [K] as a manipulated variable. A
+    # controller that sets this operating condition overrides the utility's
+    # inlet temperature, its DynamicInlet included, for that evaluation (see
+    # _get_utility_inputs). It belongs to no stream, so stream resolution
+    # never reads it.
+    UTILITY_TEMPERATURE = OperatingKey("temp_in", port="utility")
+
     def __init__(self,integrator=None,temp_ref=273.15,
      isothermal=False, reset_states=False, controller=None, h_conv=0, 
       state_events={},
@@ -1526,36 +1533,53 @@ class MultiPhaseVessel():
         return m_flow
     
         
-    def _get_utility_inputs(self, time):
+    def _get_utility_inputs(self, time, operating_conditions=None):
         """Return utility inlet temperature and mass flow rate at ``time``.
 
         Parameters
         ----------
         time : float
             Integration time [s].
+        operating_conditions : dict, optional
+            Operating conditions of the point, keyed by ``OperatingKey``. A
+            jacket inlet temperature [K] set there by the controller, under
+            ``UTILITY_TEMPERATURE``, overrides the utility's.
 
         Returns
         -------
         temp_in : float
-            Utility inlet temperature [K].
+            Utility inlet temperature [K]: the controller's, when it sets
+            one, otherwise that of the ``DynamicInlet`` or of the utility.
         mass_flow : float
-            Utility mass flow rate [kg/s].
+            Utility mass flow rate [kg/s], from the ``DynamicInlet`` or the
+            utility.
 
         Notes
         -----
         The values of a ``DynamicInlet`` depend on the time alone, so they go
-        through ``np.of_time`` and a traced time works.
+        through ``np.of_time`` and a traced time works. The controller's
+        temperature wins over a ``DynamicInlet``'s; the mass flow still
+        follows the ``DynamicInlet``.
         """
         if getattr(self.Utility, "DynamicInlet", None) is not None:
             utility_inputs = np.of_time(
                 lambda now: self.Utility.get_inputs(float(now)), time)
-            return (
-                np.as_float(utility_inputs["temp_in"]),  # [K]
-                np.as_float(utility_inputs["mass_flow"]),  # [kg/s]
-            )
+            temp_in = utility_inputs["temp_in"]  # [K]
+            mass_flow = utility_inputs["mass_flow"]  # [kg/s]
+        else:
+            temp_in = self.Utility.temp_in  # [K]
+            mass_flow = self.Utility.mass_flow  # [kg/s]
+
+        if operating_conditions:
+            override = operating_conditions.get(
+                self.UTILITY_TEMPERATURE)  # [K] or None
+
+            if override is not None:
+                temp_in = override  # [K]
+
         return (
-            np.as_float(self.Utility.temp_in),  # [K]
-            np.as_float(self.Utility.mass_flow),  # [kg/s]
+            np.as_float(temp_in),  # [K]
+            np.as_float(mass_flow),  # [kg/s]
         )
 
     @staticmethod
@@ -1585,7 +1609,9 @@ class MultiPhaseVessel():
         resolved_outlets : StreamConditions, optional
             Resolved outlet conditions at ``time``.
         operating_conditions : dict, optional
-            Operating conditions evaluated at ``time``.
+            Operating conditions evaluated at ``time``; a jacket inlet
+            temperature the controller sets there is the utility's
+            (``_get_utility_inputs``).
 
         Returns
         -------
@@ -1595,7 +1621,8 @@ class MultiPhaseVessel():
         if context.adiabatic or context.Utility is None:
             return 0.0  # [W]
         temp = completed_state[StateKey("global_temp")]  # [K]
-        temp_ht, mass_flow_ht = context._get_utility_inputs(time)  # [K], [kg/s]
+        temp_ht, mass_flow_ht = context._get_utility_inputs(
+            time, operating_conditions)  # [K], [kg/s]
 
         qdot = context.get_heat_transfer_rate(
             temp,
@@ -4352,6 +4379,11 @@ class MultiPhaseVessel():
 
         Notes
         -----
+        The utility's inlet temperature is the controller's when it sets one
+        in the operating conditions of this evaluation, which
+        ``material_balances`` records in ``_last_evaluation`` before the
+        energy balance runs (``_get_utility_inputs``).
+
         Also sets the utility's outlet temperature ``temp_out`` [K] when the
         utility flows. Nothing in the balances reads it. A traced flow
         cannot be compared with zero, so a trace leaves ``temp_out`` alone.
@@ -4359,8 +4391,13 @@ class MultiPhaseVessel():
         if not self.has_utility_balance:
             return
 
+        point = self._last_evaluation
+        operating_conditions = (None if point is None
+                                else point["operating_conditions"])
+
         temp = self.get_heat_transfer_temperature()  # [K]
-        temp_ht, mass_flow_ht = self._get_utility_inputs(time)  # [K], [kg/s]
+        temp_ht, mass_flow_ht = self._get_utility_inputs(
+            time, operating_conditions)  # [K], [kg/s]
 
         qdot = self.get_heat_transfer_rate(temp, temp_ht)  # [W]
 
@@ -4477,6 +4514,9 @@ class MultiPhaseVessel():
         -----
         ``outlet_conditions``, behind ``Outlet``, holds the final outlets as
         ``discharged_outlets`` reports them, after the positivity limiter.
+        ``Utility.temp_out`` [K] follows the utility's inlet temperature at
+        the end, the controller's when it sets one in the operating
+        conditions (``_get_utility_inputs``).
         """
         completed_state = self.complete_state(completed_state,time[-1])
         # The final condition is one point in time, as the line above
@@ -4495,7 +4535,8 @@ class MultiPhaseVessel():
                 StateKey("global_temp"),
                 self.get_heat_transfer_temperature(),
             )  # [K]
-            temp_ht, mass_flow_ht = self._get_utility_inputs(time[-1])  # [K], [kg/s]
+            temp_ht, mass_flow_ht = self._get_utility_inputs(
+                time[-1], operating_conditions)  # [K], [kg/s]
             qdot = (
                 0.0
                 if self.adiabatic

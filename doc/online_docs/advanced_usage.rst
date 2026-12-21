@@ -1113,6 +1113,123 @@ arrives. It makes the vessel differential-algebraic, which needs
 combined state vector, under the member's name, also when the controller
 measures another member.
 
+PI(D) controllers
+-----------------
+
+:code:`PIDLoop` is the arithmetic of one PI(D) loop in the ISA form, around
+a bias: :code:`u = bias + Kc (e + I / Ti + Td s dy_f/dt)`, with the error
+:code:`e = s (y - y_set)` and :code:`s` +1 for direct action, -1 for
+reverse. The integral :code:`I` and the measurement through a first-order
+filter, :code:`y_f`, are solver states, so the derivative acts on the
+filtered measurement and a set-point step does not kick the output.
+Anti-windup is back-calculation: while the output applied differs from the
+law's, held at a limit or throttled by the vessel, the integral is pulled
+back with the tracking time :code:`Tt` (:code:`Ti` by default). The
+controllers built on it:
+
+- :code:`PIDContinuousVesselVolume` holds the volume with the outlet. The
+  gain is that of :code:`DefaultContinuousVesselVolume`, a hundredth of the
+  residence time by default, and :code:`Ti = 4 / Kc` damps the level
+  critically. The proportional loop leaves the volume :code:`(F_out - F_in)
+  / Kc` from its target whenever the outflow must differ from the feed, as
+  for a liquid that densifies as it reacts; the integral carries that
+  difference instead. Its states are :code:`level_integral` [m**3 s] and,
+  with a :code:`derivative_time`, :code:`level_filtered` [m**3].
+- :code:`PIDContinuousVesselController` is :code:`ContinuousVesselController`
+  with that loop: the temperature is still imposed on a profile.
+- :code:`PIDTemperatureController` makes the temperature follow a profile
+  through the jacket instead of imposing it, so the vessel keeps its energy
+  balance and needs a :code:`Utility`. By default :code:`Ti` is the time
+  constant of the vessel on its jacket, :code:`heat_transfer_time = m cp /
+  (U A)`, and :code:`Kc = 4`, the internal-model-control tuning of a PI loop
+  for a closed loop four times faster than that. :code:`jacket_limits`
+  [K] bounds the jacket. Its states are :code:`temperature_integral` [K s]
+  and :code:`temperature_filtered` [K].
+- :code:`JacketPIDContinuousVesselController` runs both loops, the volume's
+  first.
+
+The jacket loop sets the jacket's inlet temperature as an operating
+condition, :code:`OperatingKey('temp_in', port='utility')`
+(:code:`MultiPhaseVessel.UTILITY_TEMPERATURE`). Any controller may set it:
+it replaces the utility's inlet temperature, also one from a
+:code:`DynamicInlet`, in the energy balance, in the reported duty
+:code:`q_ht` and in the utility's outlet temperature at the end. The
+utility's flow stays its own.
+
+In this example the reactor of the previous one rejects a reaction heat
+through its jacket while its set point steps down by 10 K:
+
+.. code-block:: python
+
+    import numpy as np
+
+    from PharmaPy.Kinetics import RxnKinetics
+    from PharmaPy.Phases_Refactored import LiquidPhase
+    from PharmaPy.ProcessControl_Refactored import (
+        JacketPIDContinuousVesselController)
+    from PharmaPy.Reactors_Refactored import ContinuousReactor
+    from PharmaPy.Streams_Refactored import LiquidStream
+    from PharmaPy.Utilities import CoolingWater
+
+    def set_point(time):  # [K], time [s]
+        return 313.15 if time < 3600.0 else 303.15
+
+    controller = JacketPIDContinuousVesselController(
+        set_point, temperature={'jacket_limits': (273.15, 373.15)})  # [K]
+
+    path = 'compound_database.json'  # A, B, C, D and a solvent
+    reactor = ContinuousReactor(controller=controller, h_conv=1e4, diam=0.4)
+    reactor.Phases = LiquidPhase(path, temp=313.15, vol=0.06,
+                                 mole_conc=[0.33, 0.33, 0, 0, 0],
+                                 name_solv='solvent')
+    reactor.RxnKinetics = RxnKinetics(path=path,
+                                      rxn_list=['A + B --> C', 'C + A --> D'],
+                                      k_params=np.array([2.654e4, 5.3e2]),
+                                      ea_params=np.array([4e4, 3e4]),
+                                      delta_hrxn=[-8e4, -6e4])  # [J/mol]
+    reactor.Inlet = LiquidStream(path, temp=313.15, vol_flow=1e-5,
+                                 mole_conc=[0.5, 0.5, 0, 0, 0],
+                                 name_solv='solvent')
+    reactor.Utility = CoolingWater(mass_flow=1.0, temp_in=313.15)  # [kg/s], [K]
+
+    reactor.solve_unit(runtime=3 * 3600.0)  # [s]
+    reactor.result.global_temp  # [K], at the new set point after the step
+    reactor.result.q_ht  # [W], through the jacket the loop sets
+    reactor.controller.heat_transfer_time  # [s], m cp / (U A)
+
+The defaults that come from the vessel are taken at its first evaluation:
+:code:`target_volume`, the start of a filtered measurement and
+:code:`heat_transfer_time`. :code:`reset()` keeps them, so a later change of
+the charge or of the jacket does not move them; give them as numbers, or
+build a new controller. The loops' states take the solver's default absolute
+tolerance; a subclass can give them their own through
+:code:`solver_states`.
+
+On a compiled backend the tunings, once they are numbers, can be declared
+(`What can be declared`_). A changed temperature set point is never left
+out. A profile that a trace can follow, a constant or arithmetic on the
+time, is compiled in: a change of it between solves is found by the
+comparison before the solve, which compiles again with a warning. A profile
+in plain Python, such as :code:`set_point` above, is evaluated on the time
+before every call of the compiled model, so it follows what it reads outside
+the unit without compiling. To move the set point from solve to solve
+without compiling, as model predictive control does, read it from an
+attribute and declare that:
+
+.. code-block:: python
+
+    class SteppedJacket(JacketPIDContinuousVesselController):
+
+        def __init__(self, new_set_point, **settings):
+            self.new_set_point = new_set_point  # [K]
+            super().__init__(self.set_point, **settings)
+
+        def set_point(self, time):  # [K], time [s]
+            return float(313.15 if time < 3600.0 else self.new_set_point)
+
+    set_point = Parameters().add('set_point', reactor.controller,
+                                 'new_set_point')  # [K]
+
 Compiled right-hand sides
 =========================
 
@@ -1297,6 +1414,12 @@ inlet temperature:
 
     parameters.add('level', reactor.controller, 'target_volume')  # [m**3]
     parameters.add('feed_conc', feed, 'mass_conc')  # [kg/m**3]
+
+A PI(D) controller's gains and times can be declared once they are numbers
+rather than the defaults derived from the vessel: :code:`K`,
+:code:`integral_time` and :code:`target_volume` of the volume loop,
+:code:`temperature_gain` and :code:`temperature_integral_time` of the jacket
+loop, and their derivative, filter and tracking times.
 
 The compiled model
 ------------------
