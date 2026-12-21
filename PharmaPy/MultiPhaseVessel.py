@@ -18,6 +18,7 @@ from PharmaPy.Errors import InventoryTrialError, PharmaPyValueError
 
 import copy
 from collections.abc import Mapping
+from typing import Optional
 import numpy as np
 import os
 import warnings
@@ -2224,10 +2225,10 @@ class MultiPhaseVessel():
 
     def calculate_scale(
             self,
-            buffer,
-            completed_state,
-            limiter_dt=1.0,
-        ):
+            buffer: MaterialContributionBuffer,
+            completed_state: dict,
+            limiter_dt: float=1.0,
+        ) -> Optional[np.ndarray]:
         """Compute one throttling factor per phase inventory.
 
         Inlet and intraphase terms are treated as fixed; cross-phase and
@@ -2242,7 +2243,7 @@ class MultiPhaseVessel():
         buffer : MaterialContributionBuffer
             Material contributions by source [native state units/s].
         completed_state : dict
-            Native completed state.
+            Phase inventories keyed by state [native inventory units].
         limiter_dt : float, optional
             Depletion horizon [s]. Zero disables throttling; negative or
             nonfinite values are invalid.
@@ -2254,9 +2255,16 @@ class MultiPhaseVessel():
             Scale factors [-] per material entry, or None when nothing needs
             throttling, so the common case costs one vectorized comparison and
             no allocation of scale vectors.
+
+        Raises
+        ------
+        ValueError
+            If the depletion horizon is negative or nonfinite.
         """
 
-        if limiter_dt <= 0.0:
+        if not np.isfinite(limiter_dt) or limiter_dt < 0.0:
+            raise ValueError("limiter_dt must be finite and nonnegative")
+        if limiter_dt == 0.0:
             return None
 
         contributions = buffer.contributions
@@ -2403,9 +2411,6 @@ class MultiPhaseVessel():
         physical admissibility; native input and solver-output contracts
         retain those responsibilities.
         """
-
-        if not np.isfinite(limiter_dt) or limiter_dt < 0.0:
-            raise ValueError("limiter_dt must be finite and nonnegative")
 
         scales = self.calculate_scale(
             buffer,
