@@ -737,6 +737,8 @@ def test_direct_limiter_rejects_invalid_horizons(horizon):
     unit, state, buffer = system([[1.]])
     with pytest.raises(ValueError, match='limiter_dt must be finite and nonnegative'):
         limit(unit, state, buffer, dt=horizon)
+    with pytest.raises(ValueError, match='limiter_dt must be finite and nonnegative'):
+        unit.calculate_scale(buffer, state, limiter_dt=horizon)
 
 
 
