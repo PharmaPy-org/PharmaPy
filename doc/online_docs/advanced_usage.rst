@@ -1102,7 +1102,13 @@ set, so pass the controller to the constructor or assign it before
 did not register. As for any solver state, :code:`abs_tol` gives a state an
 absolute tolerance of its own when the solver's default does not suit its
 scale: the integral above reaches about 1e-3 m**3 s, which the default of
-1e-6 resolves to a thousandth.
+1e-6 resolves to a thousandth. A controller's own :code:`abs_tol`
+(:code:`Controller(abs_tol=...)`, or the attribute) gives its states one
+without changing their templates: one value for all of them, or
+:code:`{state name: value}` for some, such as
+:code:`{'level_integral': 1e-9}`. It replaces a template's tolerance, and
+the vessel reads it before every solve, so it may also be set after the
+phases.
 
 A state declared :code:`state_type='alg'` is defined by a residual instead
 (:code:`get_solver_state_residuals`), for a control law that is implicit,
@@ -1202,8 +1208,10 @@ The defaults that come from the vessel are taken at its first evaluation:
 :code:`heat_transfer_time`. :code:`reset()` keeps them, so a later change of
 the charge or of the jacket does not move them; give them as numbers, or
 build a new controller. The loops' states take the solver's default absolute
-tolerance; a subclass can give them their own through
-:code:`solver_states`.
+tolerance unless the controller's :code:`abs_tol` gives them one, by name
+where the loops' scales differ, as here:
+:code:`abs_tol={'level_integral': 1e-9, 'temperature_integral': 1e-4}`
+([m**3 s], [K s]).
 
 On a compiled backend the tunings, once they are numbers, can be declared
 (`What can be declared`_). A changed temperature set point is never left

@@ -42,6 +42,7 @@ import test_traced_right_hand_side as forms  # noqa: E402
 from PharmaPy.IntegratorBackends import ScipyBackend  # noqa: E402
 from PharmaPy.Parameters import Parameters  # noqa: E402
 from PharmaPy.ProcessControl_Refactored import (  # noqa: E402
+    JacketPIDContinuousVesselController, PIDContinuousVesselController,
     PIDTemperatureController)
 from PharmaPy.Reactors_Refactored import BatchReactor  # noqa: E402
 from PharmaPy.TracedBackends import (  # noqa: E402
@@ -216,10 +217,11 @@ def tuned_reactor():
         the defaults, the jacket's gain of 4 and an integral time near
         ``m cp / (U A)``, and the jacket held at the charge's temperature.
     """
-    controller = forms.ResolvedJacketPID(
+    controller = JacketPIDContinuousVesselController(
         lambda time: pid.TEMP, target_volume=pid.VOLUME, K=pid.LEVEL_GAIN,
         integral_time=pid.LEVEL_INTEGRAL_TIME,
-        temperature={"gain": 4.0, "integral_time": 170.0})  # [-], [s]
+        temperature={"gain": 4.0, "integral_time": 170.0},  # [-], [s]
+        abs_tol=forms.PI_LEVEL_ABS_TOL)
 
     return pid._reactor(controller, utility=True,
                         delta_hrxn=pid.HEAT_OF_REACTION)
@@ -304,8 +306,9 @@ def pi_volume_reactor(integral_time=pid.LEVEL_INTEGRAL_TIME):
         Its target the volume of its charge, so the error and the integral
         are zero at the start.
     """
-    return pid._reactor(forms.ResolvedPIDVolume(
-        lambda time: pid.TEMP, integral_time=integral_time))
+    return pid._reactor(PIDContinuousVesselController(
+        lambda time: pid.TEMP, integral_time=integral_time,
+        abs_tol=forms.PI_LEVEL_ABS_TOL))
 
 
 def test_an_undeclared_integral_time_is_seen_after_a_solve():

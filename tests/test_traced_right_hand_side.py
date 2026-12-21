@@ -22,7 +22,6 @@ Units: volume [m**3], flow [m**3/s], mass concentration [kg/m**3], molar
 concentration [kmol/m**3], temperature [K], time [s].
 """
 
-import dataclasses
 import os
 
 import numpy as np
@@ -339,38 +338,15 @@ PID_FEED_INTEGRAL = 360.0  # [s], of a relative error
 # The jacket's range [K]: it may bind at the points compared, where the
 # derivative of a temperature moved by 1 % acts.
 JACKET_LIMITS = (273.15, 373.15)
-# Absolute tolerances of the level loop's states, which the solvers' default
-# of 1e-6 would resolve to a thousandth of the integral (1e-3 m**3 s) and to
-# 2e-5 of the filtered volume: 1e-10 resolves both about as well as 1e-6 kg
-# resolves the species masses of 1 to 50 kg, as the backends' trajectory
-# comparisons need.
-PID_LEVEL_ABS_TOL = {"level_integral": 1e-10,  # [m**3 s]
+# Absolute tolerances of the level loop's states (the controllers' abs_tol),
+# which the solvers' default of 1e-6 would resolve to a thousandth of the
+# integral (1e-3 m**3 s) and to 2e-5 of the filtered volume: 1e-10 resolves
+# both about as well as 1e-6 kg resolves the species masses of 1 to 50 kg, as
+# the backends' trajectory comparisons need. PI_LEVEL_ABS_TOL for a loop
+# without derivative action, which has no filtered volume.
+PI_LEVEL_ABS_TOL = {"level_integral": 1e-10}  # [m**3 s]
+PID_LEVEL_ABS_TOL = {**PI_LEVEL_ABS_TOL,
                      "level_filtered": 1e-10}  # [m**3]
-
-
-class ResolvedLevelStates:
-    """Give the level loop's solver states ``PID_LEVEL_ABS_TOL``.
-
-    Mixed in ahead of a PI(D) controller, through ``solver_states``, which
-    the vessel reads when it registers the controller's states.
-    """
-
-    @property
-    def solver_states(self):
-        """The controller's states, the level loop's with their tolerance."""
-        return tuple(
-            dataclasses.replace(state,
-                                abs_tol=PID_LEVEL_ABS_TOL.get(state.name))
-            for state in super().solver_states)
-
-
-class ResolvedPIDVolume(ResolvedLevelStates, PIDContinuousVesselController):
-    """``PIDContinuousVesselController`` with ``PID_LEVEL_ABS_TOL``."""
-
-
-class ResolvedJacketPID(ResolvedLevelStates,
-                        JacketPIDContinuousVesselController):
-    """``JacketPIDContinuousVesselController`` with ``PID_LEVEL_ABS_TOL``."""
 
 
 def stepped_set_point(time):
@@ -397,9 +373,10 @@ def pid_volume_reactor():
     -------
     ContinuousReactor
         At ``TEMP_RXN``, with the integral starting at ``PID_LEVEL_INTEGRAL``
-        and resolved to ``PID_LEVEL_ABS_TOL``.
+        and resolved to ``PI_LEVEL_ABS_TOL``.
     """
-    controller = ResolvedPIDVolume(lambda time: TEMP_RXN)
+    controller = PIDContinuousVesselController(
+        lambda time: TEMP_RXN, abs_tol=PI_LEVEL_ABS_TOL)
     controller.level_integral = PID_LEVEL_INTEGRAL  # [m**3 s]
 
     return reactor(controller=controller)
@@ -421,10 +398,11 @@ def jacket_pid_reactor(set_point=stepped_set_point):
         ``PID_TEMPERATURE_INTEGRAL``, and the level loop's states resolved to
         ``PID_LEVEL_ABS_TOL``.
     """
-    controller = ResolvedJacketPID(
+    controller = JacketPIDContinuousVesselController(
         set_point, derivative_time=60.0,  # [s]
         temperature={"jacket_limits": JACKET_LIMITS,
-                     "derivative_time": 30.0})  # [s]
+                     "derivative_time": 30.0},  # [s]
+        abs_tol=PID_LEVEL_ABS_TOL)
     controller.level_integral = PID_LEVEL_INTEGRAL  # [m**3 s]
     controller.temperature_integral = PID_TEMPERATURE_INTEGRAL  # [K s]
 
@@ -445,8 +423,8 @@ def pi_controlled_pair():
         With R01's integral starting at ``PID_FEED_INTEGRAL`` and R02's at
         ``PID_LEVEL_INTEGRAL``.
     """
-    second = pid._reactor(ResolvedPIDVolume(lambda time: TEMP_RXN),
-                          fed=False)
+    second = pid._reactor(PIDContinuousVesselController(
+        lambda time: TEMP_RXN, abs_tol=PI_LEVEL_ABS_TOL), fed=False)
     first = pid._reactor(pid.PIFeedFromDownstream(second))
     first.controller.feed_integral = PID_FEED_INTEGRAL  # [s]
     second.controller.level_integral = PID_LEVEL_INTEGRAL  # [m**3 s]

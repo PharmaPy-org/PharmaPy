@@ -12,6 +12,8 @@ with its other states. What is pinned here:
   ``reset()`` continues it, and ``reset()`` returns it to its start;
 - a controller whose states the vessel did not register is refused when the
   vessel compiles, and a state without a starting value when a solve starts;
+- a controller's ``abs_tol`` reaches the solver's tolerances of its states,
+  also when set after they were registered, and is checked;
 - the outlet-floor event reads the integral from the state it is given;
 - a ConcurrentVessel member keeps its controller's states;
 - an algebraic controller state (an outlet set so that mass out equals mass
@@ -348,6 +350,81 @@ def test_the_controller_solver_state_api():
     controller.update_solver_states({key: 0.5})  # [m**3 s]
     assert controller.level_integral == 0.5
     assert controller.initial_solver_state(key) == 0.5
+
+
+def _integral_tolerance(unit, default=1e-6):
+    """Return what the solver gets for the integral, and for the rest.
+
+    Parameters
+    ----------
+    unit : ContinuousReactor
+        With a PILevel controller.
+    default : float, optional
+        The solver's own absolute tolerance.
+
+    Returns
+    -------
+    integral : float or None
+        The integral's absolute tolerance [m**3 s]; None when no state of
+        the unit declares one, so the solver keeps ``default`` for all.
+    others : set of float or None
+        Those of the other states.
+    """
+    unit.compile_structure()  # as every solve does first
+    atol = unit.solver_absolute_tolerances(default)
+
+    if atol is None:
+        return None, None
+
+    integral = unit.solver_state_collection.slices[StateKey("level_integral")]
+    others = np.delete(atol, np.arange(len(atol))[integral])
+
+    return float(atol[integral][0]), set(others.tolist())
+
+
+@pytest.mark.unit
+def test_a_controllers_abs_tol_reaches_the_solver_from_the_next_solve():
+    """The template's tolerance, then the controller's, set on it late.
+
+    PILevel's template gives the integral 1e-10. The controller's
+    ``abs_tol``, as one value or by name, replaces it, also when set after
+    the vessel registered the state; None returns to the template's.
+    """
+    controller = PILevel()
+    unit = _reactor(controller)
+
+    assert _integral_tolerance(unit) == (INTEGRAL_ABS_TOL, {1e-6})
+
+    controller.abs_tol = 1e-8  # [m**3 s], after the phases
+    assert _integral_tolerance(unit) == (1e-8, {1e-6})
+
+    controller.abs_tol = {"level_integral": 1e-9}  # [m**3 s]
+    assert _integral_tolerance(unit) == (1e-9, {1e-6})
+
+    controller.abs_tol = None
+    assert _integral_tolerance(unit) == (INTEGRAL_ABS_TOL, {1e-6})
+
+    # A controller without states has nothing to give one to.
+    plain = _proportional()
+    plain.abs_tol = 1e-8
+    assert _integral_tolerance(_reactor(plain)) == (None, None)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("abs_tol, message", [
+    ({"level_intergal": 1e-9}, r"names \['level_intergal'\], which are not "
+                               r"its solver states \['level_integral'\]"),
+    (0.0, r"abs_tol of 'level_integral' must be positive, not 0.0"),
+    ({"level_integral": -1e-9}, r"must be positive, not -1e-09"),
+], ids=["unknown_name", "zero", "negative"])
+def test_a_controllers_abs_tol_is_checked_when_the_vessel_compiles(
+        abs_tol, message):
+    controller = PILevel()
+    controller.abs_tol = abs_tol
+    unit = _reactor(controller)
+
+    with pytest.raises(PharmaPyValueError, match=message):
+        unit.solve_unit(time_grid=GRID, verbose=False)
 
 
 @pytest.mark.unit

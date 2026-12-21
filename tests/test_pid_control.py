@@ -22,7 +22,10 @@ jacket through the operating condition
 - a jacket temperature a controller sets reaches the energy balance, the
   reported duty and the utility's outlet temperature, and wins over a
   ``DynamicInlet``;
-- the loop's arithmetic, its states and the controllers' input checks.
+- the loop's arithmetic, its states and the controllers' input checks;
+- a tolerance given to the level integral (``abs_tol``) resolves it and the
+  volume an order of magnitude better than the solver's default, and the
+  jacket controller gives each loop's states their own.
 
 The reactor is that of ``tests/test_concurrent_vessel.py``. Everything runs
 on SciPy (BDF) with a 60 s step cap; the longest test solves the
@@ -844,3 +847,63 @@ def test_without_the_key_the_utility_temperature_is_used():
     assert unit._get_utility_inputs(
         0.0, {OUTLET: 1.0, unit.UTILITY_TEMPERATURE: JACKET}) == (
             JACKET, UTILITY_FLOW)
+
+
+@pytest.mark.unit
+def test_the_pid_controllers_give_each_loops_states_their_own_tolerance():
+    """By name, as their sizes differ; the states not named keep None."""
+    controller = JacketPIDContinuousVesselController(
+        lambda time: TEMP, derivative_time=60.0,  # [s]
+        abs_tol={"level_integral": 1e-9,  # [m**3 s]
+                 "temperature_integral": 1e-4})  # [K s]
+    unit = _reactor(controller, utility=True)
+    unit.compile_structure()  # as every solve does first
+
+    atol = unit.solver_absolute_tolerances(1e-6)
+    slices = unit.solver_state_collection.slices
+
+    assert atol[slices[StateKey("level_integral")]] == [1e-9]
+    assert atol[slices[StateKey("temperature_integral")]] == [1e-4]
+    assert atol[slices[StateKey("level_filtered")]] == [1e-6]
+    assert controller.solver_state_abs_tols() == {
+        StateKey("level_integral"): 1e-9,
+        StateKey("level_filtered"): None,
+        StateKey("temperature_integral"): 1e-4}
+
+    jacket_only = PIDTemperatureController(
+        lambda time: TEMP, abs_tol={"temperature_integral": 1e-4})  # [K s]
+    assert jacket_only.solver_state_abs_tols() == {
+        StateKey("temperature_integral"): 1e-4}
+
+
+@pytest.mark.integration
+def test_a_tolerance_on_the_level_integral_resolves_it():
+    """Against a solve at rtol 1e-10 and atol 1e-14 (about 5 s in all).
+
+    The integral ends near 1.4e-3 m**3 s, which the solver's default
+    absolute tolerance of 1e-6 resolves to about a thousandth. Measured on
+    SciPy (BDF): its largest error is 2.2e-7 m**3 s with the default and
+    1.9e-8 with ``abs_tol`` 1e-10, and the volume's 3.4e-9 and 8.0e-11
+    m**3.
+    """
+    def solve(abs_tol, options):
+        unit = _reactor(PIDContinuousVesselController(
+            lambda time: TEMP, abs_tol=abs_tol),
+            integrator=ScipyBackend(options={"maxh": MAX_STEP, **options}))
+        unit.solve_unit(runtime=RUN, time_grid=GRID, verbose=False)
+        return (np.ravel(unit.result.level_integral),  # [m**3 s]
+                np.ravel(unit.result.vessel_vol))  # [m**3]
+
+    reference = solve(None, {"rtol": 1e-10, "atol": 1e-14})
+    default = solve(None, {})
+    resolved = solve({"level_integral": 1e-10}, {})
+
+    def errors(result):
+        return [np.max(np.abs(got - want))
+                for got, want in zip(result, reference)]
+
+    integral_default, volume_default = errors(default)
+    integral_resolved, volume_resolved = errors(resolved)
+
+    assert integral_resolved < 0.2 * integral_default
+    assert volume_resolved < 0.1 * volume_default

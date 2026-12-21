@@ -33,15 +33,35 @@ class Controller:
     The vessel registers these states when its phases are set, so give the
     vessel its controller before that: in its constructor, or before
     assigning ``Phases``.
+
+    Parameters
+    ----------
+    abs_tol : float or dict, optional
+        Absolute integration tolerance of the controller's solver states, in
+        each state's own units: one value for all of them, or
+        ``{state name: value}`` for some. A state not given one keeps its
+        template's ``StateVariable.abs_tol``, and None there leaves the
+        solver's. Default None. See ``solver_state_abs_tols``.
+
+    Notes
+    -----
+    A state's tolerance should follow its size. A PI level integral of about
+    1e-3 m**3 s, under the solvers' default of 1e-6, is resolved to about a
+    thousandth of itself.
     """
 
     # StateVariable templates of the controller's own solver states. The
     # vessel registers copies with no phase, as it registers global_temp.
     solver_states = ()
 
-    def __init__(self):
+    # Absolute tolerance of those states (see solver_state_abs_tols); a
+    # class attribute too, for a subclass that does not call __init__.
+    abs_tol = None
+
+    def __init__(self, abs_tol=None):
         self.states = {}
         self.operating_conditions = {}
+        self.abs_tol = abs_tol  # [state units], dict of them, or None
 
     def reset(self):
         self.states.clear()
@@ -59,6 +79,61 @@ class Controller:
             phase.
         """
         return tuple(StateKey(state.name) for state in self.solver_states)
+
+    def solver_state_abs_tols(self):
+        """
+        Return the absolute tolerance of each of this controller's states.
+
+        Returns
+        -------
+        dict
+            ``{StateKey: abs_tol}`` for every entry of ``solver_states``, in
+            the state's own units: the controller's ``abs_tol`` where it gives
+            one, otherwise the template's ``StateVariable.abs_tol``. None
+            leaves the solver's tolerance.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If ``abs_tol`` names a state the controller does not declare, or
+            a tolerance is not positive.
+
+        Notes
+        -----
+        The vessel reads this when it compiles, before every solve, so a
+        tolerance set after the controller's states were registered applies
+        from the next solve.
+        """
+        templates = {state.name: state for state in self.solver_states}
+        setting = self.abs_tol
+
+        if setting is None:
+            given = {}
+        elif isinstance(setting, dict):
+            unknown = sorted(set(setting) - set(templates))
+
+            if unknown:
+                raise PharmaPyValueError(
+                    f"abs_tol of {type(self).__name__} names {unknown}, which "
+                    f"are not its solver states {sorted(templates)}.")
+
+            given = setting
+        else:
+            given = dict.fromkeys(templates, setting)
+
+        tolerances = {}
+
+        for name, template in templates.items():
+            abs_tol = given.get(name, template.abs_tol)  # [state units]
+
+            if abs_tol is not None and not all(
+                    value > 0 for value in np.ravel(abs_tol)):
+                raise PharmaPyValueError(
+                    f"abs_tol of {name!r} must be positive, not {abs_tol!r}.")
+
+            tolerances[StateKey(name)] = abs_tol
+
+        return tolerances
 
     def owns_state(self, state_key):
         """
@@ -1084,6 +1159,10 @@ class PIDContinuousVesselVolume(DefaultContinuousVesselVolume):
         Defaults to ``PIDLoop.DERIVATIVE_FILTER_FRACTION * Td``.
     tracking_time : float, optional
         ``Tt`` [s] of the back-calculation anti-windup. Defaults to ``Ti``.
+    abs_tol : float or dict, optional
+        Absolute tolerance of the loop's states, as ``Controller`` takes it:
+        for example ``{'level_integral': 1e-9}`` [m**3 s]. Default None, the
+        solver's.
 
     Notes
     -----
@@ -1103,9 +1182,12 @@ class PIDContinuousVesselVolume(DefaultContinuousVesselVolume):
         derivative_time=None,
         filter_time=None,
         tracking_time=None,
+        abs_tol=None,
     ):
 
         super().__init__(target_volume=target_volume, tau=tau, K=K)
+
+        self.abs_tol = abs_tol  # [state units], dict of them, or None
 
         self.integral_time = integral_time  # [s], or None for 4 / Kc
         self.derivative_time = derivative_time  # [s], or None for none
@@ -1772,13 +1854,18 @@ class PIDTemperatureController(PIDTemperatureMixin, Controller):
         The set point, ``temp_func(time) -> K`` with the time [s].
     gain, integral_time, derivative_time, filter_time, tracking_time, jacket_limits, closed_loop_fraction : optional
         As ``PIDTemperatureMixin.set_temperature_loop``.
+    abs_tol : float or dict, optional
+        Absolute tolerance of the loop's states, as ``Controller`` takes it:
+        for example ``{'temperature_integral': 1e-4}`` [K s]. Default None,
+        the solver's.
     """
 
     def __init__(self, temp_func, gain=None, integral_time=None,
                  derivative_time=None, filter_time=None, tracking_time=None,
-                 jacket_limits=(None, None), closed_loop_fraction=0.25):
+                 jacket_limits=(None, None), closed_loop_fraction=0.25,
+                 abs_tol=None):
 
-        super().__init__()
+        super().__init__(abs_tol=abs_tol)
 
         self.set_temperature_loop(
             temp_func, gain=gain, integral_time=integral_time,
@@ -1803,18 +1890,19 @@ class PIDContinuousVesselController(TemperatureProfileMixin,
         ``temp_func(time) -> K`` with the time [s].
     temp_0 : float, optional
         Seed temperature [K]. Defaults to ``temp_func(0)``.
-    target_volume, tau, K, integral_time, derivative_time, filter_time, tracking_time : optional
+    target_volume, tau, K, integral_time, derivative_time, filter_time, tracking_time, abs_tol : optional
         The volume loop, as in ``PIDContinuousVesselVolume``.
     """
 
     def __init__(self, temp_func, temp_0=None, target_volume=None, tau=None,
                  K=None, integral_time=None, derivative_time=None,
-                 filter_time=None, tracking_time=None):
+                 filter_time=None, tracking_time=None, abs_tol=None):
 
         super().__init__(
             target_volume=target_volume, tau=tau, K=K,
             integral_time=integral_time, derivative_time=derivative_time,
-            filter_time=filter_time, tracking_time=tracking_time)
+            filter_time=filter_time, tracking_time=tracking_time,
+            abs_tol=abs_tol)
 
         self.set_temperature_profile(temp_func, temp_0)
 
@@ -1842,16 +1930,22 @@ class JacketPIDContinuousVesselController(PIDTemperatureMixin,
         ``integral_time``, ``derivative_time``, ``filter_time``,
         ``tracking_time``, ``jacket_limits``, ``closed_loop_fraction``), as
         ``PIDTemperatureMixin.set_temperature_loop`` takes them.
+    abs_tol : float or dict, optional
+        Absolute tolerance of both loops' states, as ``Controller`` takes
+        it. Their sizes differ, so give each its own, for example
+        ``{'level_integral': 1e-9, 'temperature_integral': 1e-4}``
+        ([m**3 s], [K s]). Default None, the solver's.
     """
 
     def __init__(self, temp_func, target_volume=None, tau=None, K=None,
                  integral_time=None, derivative_time=None, filter_time=None,
-                 tracking_time=None, temperature=None):
+                 tracking_time=None, temperature=None, abs_tol=None):
 
         super().__init__(
             target_volume=target_volume, tau=tau, K=K,
             integral_time=integral_time, derivative_time=derivative_time,
-            filter_time=filter_time, tracking_time=tracking_time)
+            filter_time=filter_time, tracking_time=tracking_time,
+            abs_tol=abs_tol)
 
         self.set_temperature_loop(temp_func, **(temperature or {}))
 

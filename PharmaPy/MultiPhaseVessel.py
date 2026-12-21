@@ -1976,13 +1976,16 @@ class MultiPhaseVessel():
             registered, as for a controller assigned after the phases, or the
             vessel holds states registered for a controller it no longer has.
             The first would never be integrated, the second never given a
-            rate.
+            rate. Also a tolerance the controller's ``abs_tol`` cannot give
+            (``Controller.solver_state_abs_tols``).
 
         Notes
         -----
         A one-time check per compile. The keys are cached as
         ``_controller_state_keys``, which the right-hand side reads; while it
-        is empty, no controller-state hook runs.
+        is empty, no controller-state hook runs. The registered states take
+        the controller's absolute tolerances here, which
+        ``solver_absolute_tolerances`` hands to the solver.
         """
 
         declared = self.controller.solver_state_keys
@@ -2012,6 +2015,11 @@ class MultiPhaseVessel():
                 "controller's solver states when its Phases are set, so "
                 "pass the controller to the vessel's constructor "
                 "(controller=...) or assign it before Phases.")
+
+        # Read at every compile, so a tolerance set on the controller after
+        # its states were registered still reaches the solver.
+        for key, abs_tol in self.controller.solver_state_abs_tols().items():
+            registered[key].abs_tol = abs_tol  # [state units] or None
 
         self._controller_state_keys = declared
 
