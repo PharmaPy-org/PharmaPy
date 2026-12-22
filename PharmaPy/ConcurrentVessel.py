@@ -2958,6 +2958,80 @@ class ConcurrentVessel:
 
         return self.result
 
+    def retrieve_sensitivities(self, time, solver_states, sensitivities,
+                               parameters, output_tangents=None):
+        """
+        Add each member's solver-state sensitivities to its result.
+
+        Parameters
+        ----------
+        time : array-like
+            Output times [s], shape ``(num_times,)``.
+        solver_states : array-like
+            Combined solver vectors, shape ``(num_times,
+            num_solver_states)``.
+        sensitivities : array-like
+            d(solver state)/d(free parameter), shape ``(num_times,
+            num_solver_states, num_free)``, each in its state's units per
+            unit of its parameter.
+        parameters : PharmaPy.Parameters.Parameters
+            The declaration the sensitivities were taken for.
+        output_tangents : callable, optional
+            Not used: see Warns.
+
+        Returns
+        -------
+        dict
+            ``{member name: {field: array}}``, also stored as
+            ``result.sensitivities``; each member's dict is its own
+            ``result.sensitivities``, laid out as in
+            ``MultiPhaseVessel.retrieve_sensitivities``.
+
+        Warns
+        -----
+        RuntimeWarning
+            That the members' output states get no sensitivities: one
+            member's output states depend on the others through the
+            couplings, and the joint replay that computes them is not
+            differentiated.
+        """
+        time = np.asarray(time, dtype=float).reshape(-1)  # [s]
+        sensitivities = np.asarray(sensitivities, dtype=float).reshape(
+            time.size, np.shape(solver_states)[-1], -1)
+
+        fields = {}
+
+        for name in self.order:
+            member = self.members[name]
+            collection = member.solver_state_collection
+            block = sensitivities[:, self._member_slices[name], :]
+            member_fields = {}
+
+            for key, state_slice, state in zip(collection.keys,
+                                               collection.slices.values(),
+                                               collection.state_values):
+                values = block[:, state_slice, :]
+
+                if state.dim == 1:
+                    values = values[:, 0, :]
+
+                member_fields[collection.format_key(key)] = values
+
+            member.result.sensitivities = member_fields
+            member.result.param_names = parameters.free_names
+            fields[name] = member_fields
+
+        self.result.sensitivities = fields
+        self.result.param_names = parameters.free_names
+
+        warnings.warn(
+            "A ConcurrentVessel's sensitivities cover its members' solver "
+            "states only: their output states depend on each other through "
+            "the couplings, and the joint replay that computes them is not "
+            "differentiated.", RuntimeWarning, stacklevel=4)
+
+        return fields
+
     def build_solver_history(self, time, solver_states):
         """
         Return each member's solver history.

@@ -747,11 +747,14 @@ def test_guards_change_nothing_without_memory(backends):
 # Refusals
 # ---------------------------------------------------------------------
 
-@pytest.mark.parametrize("request_, message", [
-    ({"eval_sens": True}, "does not compute sensitivities.*588"),
-    ({"jac_v_prod": True}, "no Jacobian-vector products"),
+@pytest.mark.parametrize("backend, request_, message", [
+    # JaxAssimuloBackend computes sensitivities: tests/test_sensitivities.py.
+    (JaxBackend, {"eval_sens": True},
+     "does not compute sensitivities.*588.*JaxAssimuloBackend"),
+    (JaxBackend, {"jac_v_prod": True}, "no Jacobian-vector products"),
+    (JaxAssimuloBackend, {"jac_v_prod": True},
+     "no Jacobian-vector products"),
 ])
-@pytest.mark.parametrize("backend", [JaxBackend, JaxAssimuloBackend])
 def test_unsupported_requests_are_refused(backend, request_, message):
     unit = forms.reactor()
     unit.integrator = backend()

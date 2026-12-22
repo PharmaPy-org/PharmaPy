@@ -1,4 +1,5 @@
 import importlib.util
+import warnings
 import numpy as np
 from abc import ABC, abstractmethod
 from scipy.integrate import solve_ivp
@@ -6,9 +7,12 @@ from PharmaPy._assimulo import (CVode, Explicit_Problem, IDA,
                                 Implicit_Problem)
 from PharmaPy.Commons import TerminateSimulation
 from PharmaPy.DataClasses import *
+from PharmaPy.Errors import (PharmaPyNonImplementedError, PharmaPyTypeError,
+                             PharmaPyValueError)
 
 
-def attach_assimulo_events(problem, unit, implicit=False):
+def attach_assimulo_events(problem, unit, implicit=False,
+                           carry_sensitivities=False, jump=None):
     """
     Give an Assimulo problem the vessel's switching surfaces.
 
@@ -19,6 +23,26 @@ def attach_assimulo_events(problem, unit, implicit=False):
     The explicit and implicit problem classes disagree on the signature:
     Explicit_Problem asks for ``(t, y, sw)`` while Implicit_Problem asks for
     ``(t, y, yd, sw)``.
+
+    Parameters
+    ----------
+    problem : Explicit_Problem or Implicit_Problem
+        Problem to give the events to.
+    unit : MultiPhaseVessel or ConcurrentVessel
+        Unit whose ``evaluate_events`` and ``handle_event`` are used.
+    implicit : bool, optional
+        Whether ``problem`` is an Implicit_Problem.
+    carry_sensitivities : bool, optional
+        Carry the forward sensitivities across every event. CVode restarts
+        them from ``solver.yS0`` at an event, which is zero unless set, so
+        without the carry they silently start again from zero (on a test
+        problem, dy/dp = -0.297 where the exact value is -0.410).
+    jump : callable, optional
+        ``jump(solver, flags, sensitivities)`` returns the sensitivities
+        after the event, shape ``(free parameters, states)`` as
+        ``solver.yS0`` takes them, from those before it, for events where
+        the rates jump. Without it they are carried unchanged, which is
+        right where the rates are continuous.
     """
 
     if implicit:
@@ -36,11 +60,52 @@ def attach_assimulo_events(problem, unit, implicit=False):
             index for index, flag in enumerate(flags) if flag
         ]
 
+        if carry_sensitivities:
+            carried = np.array([
+                solver.interpolate_sensitivity(solver.t, 0, index)
+                for index in range(len(solver.p))
+            ])
+
+            if jump is not None:
+                carried = jump(solver, flags, carried)
+
+            solver.yS0 = carried
+
         if unit.handle_event(solver.t, triggered):
             raise TerminateSimulation
 
     problem.state_events = state_events
     problem.handle_event = handle_event
+
+
+def parameter_scales(values):
+    """
+    Return the typical magnitudes of parameters, for CVODES's ``pbar``.
+
+    Parameters
+    ----------
+    values : array-like
+        Parameter values, each in its own units.
+
+    Returns
+    -------
+    numpy.ndarray
+        ``|values|``, and 1 where a value is zero, in the same units. CVODES
+        scales each sensitivity's error weights and difference-quotient
+        steps by it; a zero scale would divide by zero.
+    """
+    values = np.abs(np.asarray(values, dtype=float))
+
+    return np.where(values > 0, values, 1.0)
+
+
+# The refusal of the backends without sensitivities, after their name.
+SENSITIVITIES_ELSEWHERE = (
+    "does not compute sensitivities (eval_sens=True). Use "
+    "JaxAssimuloBackend (PharmaPy.TracedBackends, needs JAX), which gives "
+    "them exactly, or, without JAX, AssimuloBackend, which takes them by "
+    "difference quotients and is much slower. Neither solves algebraic "
+    "states.")
 
 
 class IntegratorBackend(ABC):
@@ -219,8 +284,10 @@ class IntegratorBackend(ABC):
         time_grid : array-like, optional
             Output times [s], used when ``runtime`` is not given.
         eval_sens, jac_v_prod : bool, optional
-            Compute sensitivities; use Jacobian-vector products. Not every
-            backend can.
+            Compute sensitivities with respect to the free declared
+            parameters (``JaxAssimuloBackend`` exactly, ``AssimuloBackend``
+            by difference quotients; the others refuse); use
+            Jacobian-vector products. Not every backend can.
         verbose : bool, optional
             Print the solver's report.
         options : dict, optional
@@ -228,11 +295,12 @@ class IntegratorBackend(ABC):
         any_event : bool, optional
             Not used.
         parameters : PharmaPy.Parameters.Parameters, optional
-            Numbers that change from solve to solve. Only a backend that
-            compiles the right-hand side needs them. The others accept them
-            and do nothing: they read every number from its owner at each
-            evaluation, so a change already takes effect, and a script can
-            switch backends without other edits.
+            Numbers that change from solve to solve, and those sensitivities
+            are taken for. A backend that compiles the right-hand side needs
+            them as inputs. The others read every number from its owner at
+            each evaluation, so a change already takes effect, and a script
+            can switch backends without other edits; ``AssimuloBackend``
+            keeps them for its sensitivities.
 
         Returns
         -------
@@ -323,7 +391,34 @@ class _AssimuloOptions:
             self._solver.maxh = self.max_step_request  # [s]
 
 
+# How much slower sensitivities by difference quotients were than exact ones
+# [-], and on what: AssimuloBackend against JaxAssimuloBackend, a solve with
+# the four kinetic parameters free after the first (which compiles), CVode
+# with the dense solver, rtol and atol 1e-6, maxh 60 s, 3600 s with 13 output
+# times; 8.8 times, median of six runs (8.4 to 9.3; 21 Dec 2026). Quoted by
+# the warning of a first sensitivity solve. A crystallizer can be far worse:
+# one of seeds on a moments balance, over 600 s, had not finished after ten
+# minutes.
+DIFFERENCE_SLOWDOWN = 9.0  # [-]
+DIFFERENCE_SLOWDOWN_CASE = "a CSTR with its four kinetic parameters"
+
+
 class AssimuloBackend(_AssimuloOptions, IntegratorBackend):
+    """
+    CVode (Assimulo) for ODE units.
+
+    Sensitivities (``eval_sens=True``) are CVODES's forward sensitivities
+    with respect to the free declared parameters (``PharmaPy.Parameters``),
+    every kinetic parameter when nothing is declared. CVODES forms their
+    right-hand side by difference quotients of the unit's model, and the
+    output states' sensitivities are central differences on a copy of the
+    unit (``MultiPhaseVessel.output_tangents_by_differences``). That is
+    much slower than ``JaxAssimuloBackend``, which gives both exactly; the
+    first sensitivity solve of a backend warns. An event where the rates
+    jump (``StateEvent.continuous_rates`` False) is refused: the
+    sensitivities jump there too, by an amount that needs the exact
+    derivatives of the event function.
+    """
 
     # Neutral name -> Assimulo/Sundials linear solver
     LINEAR_SOLVERS = {
@@ -331,6 +426,10 @@ class AssimuloBackend(_AssimuloOptions, IntegratorBackend):
         "dense": "DENSE",
         "sparse": "SPARSE",
     }
+
+    # CVODES forms the sensitivities' right-hand side by difference
+    # quotients; JaxAssimuloBackend gives it the exact one.
+    exact_sensitivities = False
 
     def __init__(self, options=None):
         """CVode (Assimulo) backend for ODE units.
@@ -354,6 +453,20 @@ class AssimuloBackend(_AssimuloOptions, IntegratorBackend):
         self.eval_sens = False
         self.jac_v_prod = False
 
+        # The declared parameters (PharmaPy.Parameters) sensitivities are
+        # taken for; the number of them and the free positions the problem
+        # was built for; the free values a difference quotient last gave
+        # the unit; whether the slowness of difference quotients was told.
+        self.parameters = None
+        self._sensitivity_layout = None
+        self._assigned = None
+        self._nominal_free = None
+        self._warned = False
+
+        # The options of the last compilation, for a solver built again
+        # without compiling (rebuild_solver).
+        self._compile_options = None
+
     def set_linear_solver(self, kind):
 
         super().set_linear_solver(kind)
@@ -372,6 +485,28 @@ class AssimuloBackend(_AssimuloOptions, IntegratorBackend):
             verbose=True,
             any_event=True,
     ):
+        """
+        Reset the unit and build the problem and the solver.
+
+        Parameters
+        ----------
+        unit, eval_sens, jac_v_prod, options, verbose, any_event
+            As ``solve`` takes them.
+
+        Returns
+        -------
+        numpy.ndarray
+            Solver states at the start, each in its own units.
+
+        Raises
+        ------
+        PharmaPyNonImplementedError
+            With ``eval_sens``, for what ``check_sensitivity_support``
+            refuses, before the unit is touched.
+        """
+
+        if eval_sens:
+            self.check_sensitivity_support(unit)
 
         self.eval_sens = eval_sens
         self.jac_v_prod = jac_v_prod
@@ -380,8 +515,62 @@ class AssimuloBackend(_AssimuloOptions, IntegratorBackend):
 
         states_init = unit.create_solver_init_states()
         unit.save_initial_solver_state(states_init,unit.elapsed_time)
-        
+
         self.check_algebraic_support(unit)
+
+        self._compile_options = options
+        self._build_solver(unit, states_init, options, verbose)
+
+        self._compiled = True
+
+        return states_init
+
+    def rebuild_solver(self, unit, eval_sens, verbose=True):
+        """
+        Build the problem and the solver again where the unit stands.
+
+        For a solve that switches sensitivities on or off, or takes them for
+        other parameters, than the last: nothing is compiled and the unit is
+        not reset, so the solve goes on from where the last one ended.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            The unit, after ``compile_structure()``.
+        eval_sens : bool
+            Whether the coming solve computes sensitivities.
+        verbose : bool, optional
+            Print the solver's report.
+
+        Raises
+        ------
+        PharmaPyNonImplementedError
+            With ``eval_sens``, for what ``check_sensitivity_support``
+            refuses.
+        """
+
+        if eval_sens:
+            self.check_sensitivity_support(unit)
+
+        self.eval_sens = eval_sens
+        self._build_solver(unit, unit.create_solver_init_states(),
+                           self._compile_options, verbose)
+
+    def _build_solver(self, unit, states_init, options, verbose):
+        """
+        Build the problem and a CVode solver for it.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            The unit.
+        states_init : numpy.ndarray
+            Solver states at the start, each in its own units.
+        options : dict or None
+            Options of the compilation, as ``compile_integrator`` takes them.
+        verbose : bool
+            Print the solver's report.
+        """
 
         self.set_ode_problem(unit,states_init)
 
@@ -408,11 +597,16 @@ class AssimuloBackend(_AssimuloOptions, IntegratorBackend):
             if atol is not None:
                 solver.atol = atol
 
-        if eval_sens:
+        if self.eval_sens:
 
             solver.sensmethod = "SIMULTANEOUS"
             solver.suppress_sens = False
             solver.report_continuously = True
+
+            # Reporting continuously, a long run otherwise prints its
+            # progress as it goes.
+            if not verbose:
+                solver.display_progress = False
 
         if not verbose:
             solver.verbosity = 50
@@ -421,9 +615,120 @@ class AssimuloBackend(_AssimuloOptions, IntegratorBackend):
         self._solver = solver
         unit.configure_solver()
 
-        self._compiled = True
+    def check_sensitivity_support(self, unit):
+        """
+        Refuse sensitivities this backend cannot take for a unit.
 
-        return states_init
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            The unit, after ``compile_structure()``.
+
+        Raises
+        ------
+        PharmaPyNonImplementedError
+            For a ConcurrentVessel, which keeps the rates of the last point
+            it evaluated and gives them again for the same time and states:
+            difference quotients change the parameters at a fixed point, so
+            every sensitivity came out zero. And if an event of the unit is
+            not declared ``continuous_rates``: the sensitivities jump there,
+            and the jump needs the exact derivatives of the event function,
+            which only ``JaxAssimuloBackend`` has. CVODES's difference
+            quotients would also straddle the switch.
+        """
+
+        if getattr(unit, 'concurrent_members', None) is not None:
+            raise PharmaPyNonImplementedError(
+                f"{type(self).__name__} cannot take the sensitivities of a "
+                "ConcurrentVessel: the system gives the rates of the last "
+                "point it evaluated again for the same time and states, and "
+                "difference quotients change the parameters at a fixed "
+                "point, so every sensitivity would come out zero. Use "
+                "JaxAssimuloBackend (PharmaPy.TracedBackends, needs JAX).")
+
+        jumping = [event.name for event in unit.compiled_events
+                   if not getattr(event, 'continuous_rates', False)]
+
+        if jumping:
+            raise PharmaPyNonImplementedError(
+                f"{type(self).__name__} cannot take sensitivities across "
+                f"the events {jumping} of this {type(unit).__name__}: the "
+                "rates jump there (StateEvent.continuous_rates is False), "
+                "so the sensitivities jump too, by an amount that needs the "
+                "exact derivatives of the event function. Use "
+                "JaxAssimuloBackend (PharmaPy.TracedBackends, needs JAX), "
+                "or declare continuous_rates=True on an event whose rates "
+                "do not jump.")
+
+    def _declare_sensitivities(self, unit):
+        """
+        Settle the parameters the sensitivities are taken for.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            The unit about to be solved.
+
+        Raises
+        ------
+        PharmaPyTypeError
+            If the declaration is not a ``PharmaPy.Parameters.Parameters``.
+        PharmaPyValueError
+            If none of its numbers is free.
+
+        Notes
+        -----
+        With nothing declared, every kinetic parameter of the unit
+        (``Parameters.kinetics``), as legacy ``eval_sens`` did; that
+        declaration is kept for the next solves.
+        """
+        from PharmaPy.Parameters import Parameters
+
+        if self.parameters is None:
+            self.parameters = Parameters.kinetics(unit)
+
+        if not isinstance(self.parameters, Parameters):
+            raise PharmaPyTypeError(
+                "parameters must be a PharmaPy.Parameters.Parameters, not a "
+                f"{type(self.parameters).__name__}.")
+
+        if not self.parameters.free.any():
+            raise PharmaPyValueError(
+                "Sensitivities (eval_sens=True) need at least one free "
+                f"parameter, and none of {self.parameters.names} is free.")
+
+    def _layout(self):
+        """
+        Return what a sensitivity problem is built for.
+
+        Returns
+        -------
+        tuple
+            The number of declared parameters and the free positions.
+        """
+        return self.parameters.size, tuple(self.parameters.free_index)
+
+    def _warn_slow_sensitivities(self):
+        """
+        Tell, once per backend, that its sensitivities are slow.
+
+        Warns
+        -----
+        RuntimeWarning
+            At the first sensitivity solve of this backend.
+        """
+        if self.exact_sensitivities or self._warned:
+            return
+
+        self._warned = True
+
+        warnings.warn(
+            "Sensitivities on AssimuloBackend are taken by difference "
+            "quotients and are much slower than on JaxAssimuloBackend "
+            f"(measured: about {DIFFERENCE_SLOWDOWN:.0f}x on "
+            f"{DIFFERENCE_SLOWDOWN_CASE}). Install JAX and use "
+            "JaxAssimuloBackend for fitting or control loops.",
+            RuntimeWarning, stacklevel=4)
 
     def solve(
             self,
@@ -439,13 +744,31 @@ class AssimuloBackend(_AssimuloOptions, IntegratorBackend):
     ):
         """Integrate a unit; see ``IntegratorBackend.solve``.
 
-        ``parameters`` is accepted and has no effect: this backend reads
-        every number from its owner at each evaluation.
+        ``parameters`` declares what sensitivities are taken for. It is kept
+        for later solves, and has no other effect: this backend reads every
+        number from its owner at each evaluation.
+
+        With ``eval_sens`` the result also holds ``sensitivities`` and
+        ``param_names`` (``MultiPhaseVessel.retrieve_sensitivities``).
+        Switching ``eval_sens``, or the free parameters, from one solve to
+        the next builds the solver again where the unit stands
+        (``rebuild_solver``): the solve goes on from where the last ended.
+
+        Warns
+        -----
+        RuntimeWarning
+            At the first sensitivity solve of this backend, that difference
+            quotients are slow (``JaxAssimuloBackend`` is exact and fast).
         """
+
+        if parameters is not None:
+            self.parameters = parameters
+
+        if eval_sens:
+            self._declare_sensitivities(unit)
 
         if (
             not self._compiled
-            or eval_sens != self.eval_sens
             or jac_v_prod != self.jac_v_prod
         ):
 
@@ -463,6 +786,13 @@ class AssimuloBackend(_AssimuloOptions, IntegratorBackend):
                 states_init,
             )
 
+        elif eval_sens != self.eval_sens or (
+                eval_sens and self._layout() != self._sensitivity_layout):
+            self.rebuild_solver(unit, eval_sens, verbose)
+
+        if eval_sens:
+            self._warn_slow_sensitivities()
+
         time, states = self.fast_solve(
             unit,
             runtime=runtime,
@@ -472,7 +802,57 @@ class AssimuloBackend(_AssimuloOptions, IntegratorBackend):
 
         unit.retrieve_results(time,states)
 
+        if self.eval_sens:
+            unit.retrieve_sensitivities(time, states,
+                                        self.sensitivities(time),
+                                        self.parameters,
+                                        self.output_tangents(unit))
+
         return time, states
+
+    def sensitivities(self, time):
+        """
+        Return CVODES's forward sensitivities of the last solve.
+
+        Parameters
+        ----------
+        time : array-like
+            The solve's output times [s], shape ``(num_times,)``.
+
+        Returns
+        -------
+        numpy.ndarray
+            Shape ``(num_times, num_states, num_free)``: d(state)/d(free
+            parameter), each in its state's units per unit of its
+            parameter. Zero at the start, by definition: the start of a
+            solve is fixed. CVODES reports NaN there, which legacy PharmaPy
+            overwrote with zeros too.
+        """
+        sens = np.moveaxis(np.asarray(self._solver.p_sol, dtype=float), 0,
+                           -1)
+
+        time = np.asarray(time, dtype=float)  # [s]
+        sens[time == time[0]] = 0.0
+
+        return sens
+
+    def output_tangents(self, unit):
+        """
+        Return how the output states move along the sensitivities.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            The unit solved.
+
+        Returns
+        -------
+        None
+            The unit's own central differences
+            (``MultiPhaseVessel.output_tangents_by_differences``).
+        """
+        return None
+
     def fast_solve(
             self,
             unit,
@@ -498,12 +878,42 @@ class AssimuloBackend(_AssimuloOptions, IntegratorBackend):
         self._solver.t = unit.elapsed_time
         self._solver.y = states_init
 
+        if not self.eval_sens:
+            self._solver.initialize()
+
+            return self._solver.simulate(
+                final_time,
+                ncp_list=time_grid,
+            )
+
+        # The values CVODES differentiates at are its own copy, set here
+        # from the owners at every solve, not only when the problem was
+        # built; each sensitivity starts at zero: the derivative of this
+        # solve's trajectory with its start fixed.
+        nominal = self.parameters.values()
+        free = self.parameters.free
+
+        self._solver.p = nominal[free]
+        self._solver.pbar = parameter_scales(self._solver.p)
+        self._solver.yS0 = np.zeros((int(free.sum()), np.size(states_init)))
+        self._assigned = None
+        self._nominal_free = nominal[free]
+
         self._solver.initialize()
 
-        return self._solver.simulate(
-            final_time,
-            ncp_list=time_grid,
-        )
+        try:
+            return self._solver.simulate(
+                final_time,
+                ncp_list=time_grid,
+            )
+        finally:
+            # Difference quotients evaluate the model at perturbed
+            # parameters; the replay that follows has to see the nominal
+            # ones.
+            if self._assigned is not None:
+                self.parameters.assign(nominal)
+                self._assigned = None
+
     def set_ode_problem(
             self,
             unit,
@@ -521,8 +931,16 @@ class AssimuloBackend(_AssimuloOptions, IntegratorBackend):
 
         Notes
         -----
-        Stored as ``self._problem``.
+        Stored as ``self._problem``. With ``eval_sens`` the problem has the
+        free parameters as ``p0``; CVODES forms the sensitivities' right-hand
+        side by difference quotients, calling the model at perturbed
+        parameters, which are written to the unit whenever they change, and
+        the sensitivities are carried across every event.
         """
+
+        if self.eval_sens:
+            self._set_sensitivity_problem(unit, states_init)
+            return
 
         def model(time, states, sw=None):
             rhs = self.evaluate_rhs(unit, time, states)
@@ -556,6 +974,82 @@ class AssimuloBackend(_AssimuloOptions, IntegratorBackend):
 
         self._problem = problem
 
+    def _set_sensitivity_problem(self, unit, states_init):
+        """
+        Build the Assimulo problem with the free parameters as ``p``.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            Unit to integrate, at its start time.
+        states_init : numpy.ndarray
+            Solver states at the start, each in its own units.
+        """
+        backend = self
+        settings = {"p0": self.parameters.free_values()}
+        events = unit.compiled_events
+
+        if events:
+            settings["sw0"] = [True] * len(events)
+
+        # CVode passes the parameters positionally as (t, y, p) without
+        # switches, and by keyword as (t, y, sw=, p=) with them.
+        def model(time, states, p=None, sw=None):
+            """Return the rates [state units/s] at the free values ``p``."""
+            if p is not None and (backend._assigned is None
+                                  or not np.array_equal(p, backend._assigned)):
+                backend.parameters.assign_free(p)
+                backend._assigned = np.array(p, dtype=float)
+
+            rhs = backend.evaluate_rhs(unit, time, states)
+
+            if len(rhs) != len(states):
+                raise RuntimeError(
+                    f"Model returned {len(rhs)} values for {len(states)} "
+                    "states."
+                )
+
+            return rhs
+
+        problem = Explicit_Problem(model, states_init, t0=unit.elapsed_time,
+                                   **settings)
+
+        if events:
+            attach_assimulo_events(problem, unit, carry_sensitivities=True)
+            located = problem.state_events
+
+            def state_events(time, states, sw):
+                """Evaluate the events with the nominal parameters."""
+                # A difference quotient leaves perturbed values on the unit,
+                # and an event that reads one would be evaluated off its
+                # surface. With the level target of the outlet floor free, a
+                # solve at rtol 1e-6 had not finished after nine minutes;
+                # with the nominal values it takes 3 s.
+                backend._assign_nominal()
+
+                return located(time, states, sw)
+
+            problem.state_events = state_events
+
+        self._problem = problem
+        self._sensitivity_layout = self._layout()
+
+    def _assign_nominal(self):
+        """
+        Put the nominal free parameters back on the unit.
+
+        Notes
+        -----
+        Only when a difference quotient left other values there; the
+        nominal values are those of the current solve (``fast_solve``).
+        """
+        nominal = self._nominal_free
+
+        if (self._assigned is not None and nominal is not None
+                and not np.array_equal(nominal, self._assigned)):
+            self.parameters.assign_free(nominal)
+            self._assigned = np.array(nominal, dtype=float)
+
     def evaluate_rhs(self, unit, time, states):
         """
         Evaluate the right-hand side CVode integrates.
@@ -578,53 +1072,6 @@ class AssimuloBackend(_AssimuloOptions, IntegratorBackend):
         """
         return unit.unit_model(time=time, states=states)
 
-    def unit_jacobian(self, t, y):
-        return self.jac_states_fun(t, y)
-
-    def jac_states_numerical(self, time, states, params, return_only=True):
-        #TODO check if necessary
-        if return_only:
-            return self.jac_states_vals
-        else:
-            def wrap_states(st): return self.unit_model(time, st, params)
-
-            abstol = self.sundials_opt['atol']
-            reltol = self.sundials_opt['rtol']
-            jac_states = numerical_jac_central(wrap_states, states,
-                                               dx=dx_jac_x,
-                                               abs_tol=abstol, rel_tol=reltol)
-
-            return jac_states
-
-    def jac_params_numerical(self, time, states, params):
-        #TODO check if necessary
-        def wrap_params(theta): return self.unit_model(time, states, theta)
-
-        abstol = self.sundials_opt['atol']
-        reltol = self.sundials_opt['rtol']
-        p_bar = self.sundials_opt['pbar']
-
-        dp = np.abs(p_bar) * np.sqrt(max(reltol, eps))
-
-        jac_params = numerical_jac_central(wrap_params, params,
-                                           dx=dp,
-                                           abs_tol=abstol, rel_tol=reltol)
-
-        return jac_params
-    
-    def rhs_sensitivity(self, time, states, sens, params):
-
-        jac_params_vals = self.jac_params_fn(time, states, params)
-
-        jac_states_vals = self.jac_states_fn(time, states, params,
-                                             return_only=False)
-
-        rhs_sens = np.dot(jac_states_vals, sens) + jac_params_vals
-
-        self.jac_states_vals = jac_states_vals
-
-        return rhs_sens
-    
 
 class AssimuloDAEBackend(_AssimuloOptions, IntegratorBackend):
     """
@@ -734,8 +1181,8 @@ class AssimuloDAEBackend(_AssimuloOptions, IntegratorBackend):
     ):
 
         if eval_sens:
-            raise NotImplementedError(
-                "AssimuloDAEBackend does not compute sensitivities."
+            raise PharmaPyNonImplementedError(
+                f"AssimuloDAEBackend {SENSITIVITIES_ELSEWHERE}"
             )
 
         self.eval_sens = eval_sens
@@ -1206,9 +1653,8 @@ class DiffeqpyBackend(IntegratorBackend):
     ):
 
         if eval_sens:
-            raise NotImplementedError(
-                "DiffeqpyBackend does not compute sensitivities. Use "
-                "AssimuloBackend for parameter estimation."
+            raise PharmaPyNonImplementedError(
+                f"DiffeqpyBackend {SENSITIVITIES_ELSEWHERE}"
             )
 
         self.eval_sens = eval_sens
@@ -1896,9 +2342,8 @@ class ScipyBackend(IntegratorBackend):
                            options=None, verbose=True, any_event=True):
 
         if eval_sens:
-            raise NotImplementedError(
-                "ScipyBackend does not compute sensitivities. Use "
-                "AssimuloBackend for parameter estimation."
+            raise PharmaPyNonImplementedError(
+                f"ScipyBackend {SENSITIVITIES_ELSEWHERE}"
             )
 
         # Checked before unit.reset(), unlike AssimuloBackend, so a unit this

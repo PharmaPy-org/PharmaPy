@@ -15,6 +15,9 @@ The owners keep the values. ``kinetics.set_params(...)``, ``feed.updatePhase(
 mass_conc=...)`` and ``parameters.assign(...)`` all reach the same place, so
 existing code that changes a unit between solves keeps working as it is.
 
+Sensitivities (``solve_unit(eval_sens=True)``) are taken with respect to the
+declared numbers marked ``free``, all of them unless the mask says otherwise.
+
 Example
 -------
 A continuous crystallizer whose kinetics, feed and level set point change::
@@ -269,6 +272,9 @@ class Parameters:
     blocks : sequence of ParameterBlock, optional
         Blocks to start with. Usually none: ``kinetics``, ``add_kinetics``
         and ``add`` make them.
+    free : array-like of bool, optional
+        Which numbers sensitivities are taken with respect to, one flag per
+        number (see ``free``). All of them by default.
 
     Notes
     -----
@@ -278,13 +284,21 @@ class Parameters:
     temperature. A number that only fixes the starting state, such as the
     initial charge, needs no declaration: a solve always starts from the
     vessel's current state.
+
+    A number that is not free is still an input of a compiled model; the mask
+    only chooses the columns of the sensitivities, and is no part of
+    ``signature``, so changing it compiles nothing.
     """
 
-    def __init__(self, blocks=()):
+    def __init__(self, blocks=(), free=None):
         self.blocks = list(blocks)
+        self._free = None
+
+        if free is not None:
+            self.free = free
 
     @classmethod
-    def kinetics(cls, unit):
+    def kinetics(cls, unit, free=None):
         """
         Declare every kinetics object of a unit.
 
@@ -293,6 +307,8 @@ class Parameters:
         unit : MultiPhaseVessel or ConcurrentVessel
             Unit to search (``find_kinetics``); for a ConcurrentVessel every
             member, each block named after its member.
+        free : array-like of bool, optional
+            The ``free`` mask, one flag per number; all free by default.
 
         Returns
         -------
@@ -304,7 +320,8 @@ class Parameters:
         Raises
         ------
         PharmaPyValueError
-            If the unit has no kinetics objects.
+            If the unit has no kinetics objects, or ``free`` has another
+            length than the parameters.
         """
         parameters = cls()
         members = getattr(unit, 'concurrent_members', None) or {'': unit}
@@ -319,6 +336,9 @@ class Parameters:
             raise PharmaPyValueError(
                 f"{type(unit).__name__} has no kinetics objects to declare "
                 "as parameters.")
+
+        if free is not None:
+            parameters.free = free
 
         return parameters
 
@@ -336,7 +356,8 @@ class Parameters:
         Returns
         -------
         Parameters
-            This object, so that declarations chain.
+            This object, so that declarations chain. Every number is free
+            again (see ``free``).
         """
         names = getattr(kinetics, 'name_params', None)
 
@@ -349,6 +370,7 @@ class Parameters:
         self.blocks.append(ParameterBlock(
             self._unique(name or type(kinetics).__name__), kinetics,
             _read_kinetics, _write_kinetics, names=names))
+        self._free = None
 
         return self
 
@@ -378,7 +400,8 @@ class Parameters:
         Returns
         -------
         Parameters
-            This object, so that declarations chain.
+            This object, so that declarations chain. Every number is free
+            again (see ``free``).
 
         Raises
         ------
@@ -418,6 +441,7 @@ class Parameters:
 
         self.blocks.append(ParameterBlock(self._unique(name), owner, read,
                                           write, names=names, last=last))
+        self._free = None
 
         return self
 
@@ -472,6 +496,138 @@ class Parameters:
 
         return [f"{block.name}:{name}" for block in self.blocks
                 for name in block.names]
+
+    @property
+    def free(self):
+        """
+        Return which numbers sensitivities are taken with respect to.
+
+        Returns
+        -------
+        numpy.ndarray
+            Boolean mask, shape ``(size,)``, in the order of ``values``. All
+            True until a mask is set, and again after a block is added. It is
+            read-only: set a new mask to change it.
+        """
+        mask = (np.ones(self.size, dtype=bool) if self._free is None
+                else self._free.copy())
+        mask.flags.writeable = False
+
+        return mask
+
+    @free.setter
+    def free(self, mask):
+        """
+        Choose which numbers sensitivities are taken with respect to.
+
+        Parameters
+        ----------
+        mask : array-like of bool
+            One flag per number, in the order of ``values``.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If ``mask`` has another length than ``size``.
+        """
+        mask = np.asarray(mask, dtype=bool).reshape(-1)
+
+        if mask.size != self.size:
+            raise PharmaPyValueError(
+                f"free has {mask.size} entries for {self.size} parameters.")
+
+        self._free = mask
+
+    @property
+    def free_index(self):
+        """
+        Return the positions of the free numbers.
+
+        Returns
+        -------
+        numpy.ndarray
+            Integer positions in ``values``, ascending.
+        """
+        return np.flatnonzero(self.free)
+
+    @property
+    def free_names(self):
+        """
+        Return the names of the free numbers.
+
+        Returns
+        -------
+        list of str
+            As ``names`` gives them, in the order of ``free_index``.
+        """
+        names = self.names
+
+        return [names[index] for index in self.free_index]
+
+    def free_values(self):
+        """
+        Read the current values of the free numbers from their owners.
+
+        Returns
+        -------
+        numpy.ndarray
+            Shape ``(number free,)``, each in its owner's units.
+        """
+        return self.values()[self.free]
+
+    def assign_free(self, values):
+        """
+        Write the free numbers to their owners and leave the others.
+
+        Parameters
+        ----------
+        values : array-like
+            Shape ``(number free,)``, in the order of ``free_index`` and the
+            owners' units.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If the length is not the number of free numbers.
+        """
+        self.assign(self.full(values))
+
+    def full(self, free_values, base=None):
+        """
+        Return a full vector with the free numbers replaced.
+
+        Parameters
+        ----------
+        free_values : array-like
+            Shape ``(number free,)``, in the order of ``free_index`` and the
+            owners' units.
+        base : array-like, optional
+            Full vector to start from, shape ``(size,)``; the current values
+            by default.
+
+        Returns
+        -------
+        numpy.ndarray
+            Shape ``(size,)``, each number in its owner's units.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If ``free_values`` or ``base`` has the wrong length.
+        """
+        full = (self.values() if base is None
+                else np.array(base, dtype=float).reshape(-1))
+        free_values = np.asarray(free_values, dtype=float).reshape(-1)
+        mask = self.free
+
+        if full.size != self.size or free_values.size != mask.sum():
+            raise PharmaPyValueError(
+                f"{free_values.size} free values and {full.size} in all for "
+                f"{int(mask.sum())} free of {self.size} parameters.")
+
+        full[mask] = free_values
+
+        return full
 
     def values(self):
         """
@@ -563,7 +719,7 @@ class Parameters:
 
             blocks.append(block.on(owner))
 
-        bound = Parameters(blocks)
+        bound = Parameters(blocks, free=self._free)
         bound._check_round_trip()
 
         return bound
@@ -613,4 +769,5 @@ class Parameters:
         -------
         str
         """
-        return f"Parameters({self.size}: {', '.join(self.names)})"
+        return (f"Parameters({self.size}: {', '.join(self.names)}; "
+                f"{int(self.free.sum())} free)")

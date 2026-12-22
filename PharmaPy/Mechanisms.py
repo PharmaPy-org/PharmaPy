@@ -1113,8 +1113,10 @@ class PopulationBalanceMechanism(CrossPhaseTransferMechanism):
         def supersaturation_sign(time, completed_state, unit):
             liquid = unit.Phases.get_phase_from_ref(liquid_ref)
             supersat = np.atleast_1d(self.compute_supersaturation(liquid)[1])
-            return float(supersat[0])
+            return np.as_float(supersat[0])
 
+        # Growth, dissolution and nucleation all vanish at zero
+        # supersaturation, so the rates are continuous across it.
         return [
             StateEvent(
                 name=f"supersaturation_sign[{type(self).__name__}]",
@@ -1122,6 +1124,7 @@ class PopulationBalanceMechanism(CrossPhaseTransferMechanism):
                 direction=0,
                 terminal=False,
                 source=self,
+                continuous_rates=True,
             )
         ]
 

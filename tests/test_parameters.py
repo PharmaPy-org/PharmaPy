@@ -1,8 +1,10 @@
 """Declared parameters on numbers: reading, writing and refusing.
 
 ``PharmaPy.Parameters`` names numbers that live on objects inside a unit and
-reads and writes them there. These tests need no JAX; that a compiled model
-takes the numbers as inputs is tested in ``tests/test_traced_parameters.py``.
+reads and writes them there, and its ``free`` mask chooses those that
+sensitivities are taken for. These tests need no JAX; that a compiled model
+takes the numbers as inputs is tested in ``tests/test_traced_parameters.py``,
+and the sensitivities in ``tests/test_sensitivities.py``.
 
 Fixtures are a feed stream, a utility, a level controller, kinetics objects
 and small vessels built from them; nothing is integrated.
@@ -254,6 +256,86 @@ def test_a_taken_name_gets_a_number():
                   .add("feed", feed, "vol_flow"))
 
     assert parameters.names == ["feed:feed", "feed_2:feed"]
+
+
+# ---------------------------------------------------------------------
+# The free mask: which numbers sensitivities are taken for
+# ---------------------------------------------------------------------
+
+def test_every_number_is_free_until_a_mask_is_set():
+    parameters = Parameters.kinetics(_reactor())
+
+    np.testing.assert_array_equal(parameters.free, [True] * 4)
+    assert parameters.free_names == parameters.names
+
+    parameters.free = [True, False, False, True]
+
+    np.testing.assert_array_equal(parameters.free_index, [0, 3])
+    assert parameters.free_names == ["k_1", "E_{a, 2}"]
+    np.testing.assert_allclose(parameters.free_values(),
+                               [K_VALS[0], EA_VALS[1]],
+                               rtol=CONVERSION_RTOL)
+    assert repr(parameters).endswith("; 2 free)")
+
+    # Read-only, so that an edit in place cannot be lost.
+    with pytest.raises(ValueError, match="read-only"):
+        parameters.free[1] = True
+
+
+def test_kinetics_takes_a_mask():
+    parameters = Parameters.kinetics(_reactor(),
+                                     free=[False, True, False, False])
+
+    assert parameters.free_names == ["k_2"]
+
+
+def test_the_free_numbers_are_written_and_the_others_kept():
+    unit = _reactor()
+    parameters = Parameters.kinetics(unit, free=[False, True, True, False])
+    kinetics = find_kinetics(unit)[0]
+
+    full = parameters.full([7.0, 8.0])  # [L/(mol s)], [J/mol]
+    np.testing.assert_allclose(full, [K_VALS[0], 7.0, 8.0, EA_VALS[1]],
+                               rtol=CONVERSION_RTOL)
+    np.testing.assert_array_equal(
+        parameters.full([7.0, 8.0], base=[1.0, 2.0, 3.0, 4.0]),
+        [1.0, 7.0, 8.0, 4.0])
+
+    parameters.assign_free([7.0, 8.0])
+
+    np.testing.assert_allclose(kinetics.phi_1, [K_VALS[0], 7.0],
+                               rtol=CONVERSION_RTOL)
+    np.testing.assert_allclose(kinetics.phi_2, [8.0, EA_VALS[1]],
+                               rtol=CONVERSION_RTOL)
+
+
+def test_a_new_block_frees_every_number_again():
+    """The mask belongs to the numbers declared when it was set."""
+    unit = _reactor()
+    parameters = Parameters.kinetics(unit, free=[True, False, False, False])
+    parameters.add("feed_temp", unit.inlet_connections[0].stream.Phases[0],
+                   "temp")
+
+    np.testing.assert_array_equal(parameters.free, [True] * 5)
+
+
+def test_the_mask_is_no_part_of_the_signature():
+    """A2: changing the mask compiles nothing."""
+    parameters = Parameters.kinetics(_reactor())
+    before = parameters.signature()
+    parameters.free = [False, True, False, True]
+
+    assert parameters.signature() == before
+
+
+def test_a_mask_or_free_values_of_the_wrong_length_are_refused():
+    parameters = Parameters.kinetics(_reactor())
+
+    with pytest.raises(PharmaPyValueError, match="free has 2 entries"):
+        parameters.free = [True, False]
+
+    with pytest.raises(PharmaPyValueError, match="2 free values"):
+        parameters.assign_free([1.0, 2.0])  # four are free
 
 
 # ---------------------------------------------------------------------

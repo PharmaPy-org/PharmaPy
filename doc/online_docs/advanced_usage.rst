@@ -1367,13 +1367,129 @@ quotients because a derivative was not finite (:code:`patched_columns`), as
 for a square root of a concentration at zero in a custom rate law. More than
 5 % of the columns gives a warning.
 
+Sensitivities
+-------------
+
+:code:`solve_unit(eval_sens=True)` also returns how the solve moves with
+each free declared parameter. :code:`JaxAssimuloBackend` gives these
+sensitivities exactly: CVODES integrates them with their right-hand side
+taken from the compiled model, and the output states' sensitivities come
+from a compiled copy of the replay of the results. The example runs in the
+folder of :code:`compound_database.json`:
+
+.. code-block:: python
+
+    import numpy as np
+
+    from PharmaPy.Kinetics import RxnKinetics
+    from PharmaPy.Parameters import Parameters
+    from PharmaPy.Phases_Refactored import LiquidPhase
+    from PharmaPy.ProcessControl_Refactored import ContinuousVesselController
+    from PharmaPy.Reactors_Refactored import ContinuousReactor
+    from PharmaPy.Streams_Refactored import LiquidStream
+    from PharmaPy.TracedBackends import JaxAssimuloBackend
+
+    path = 'compound_database.json'
+    temp = 313.15  # [K]
+
+    reactor = ContinuousReactor(
+        isothermal=True,
+        controller=ContinuousVesselController(lambda time: temp,
+                                              target_volume=0.06))  # [m**3]
+    reactor.Phases = LiquidPhase(path, temp=temp, vol=0.06,  # [m**3]
+                                 mole_conc=[0.33, 0.33, 0, 0, 0],  # [kmol/m**3]
+                                 name_solv='solvent')
+    reactor.RxnKinetics = RxnKinetics(
+        path=path, rxn_list=['A + B --> C', 'C + A --> D'],
+        k_params=[2.654e4, 5.3e2],  # [L/(mol s)]
+        ea_params=[4.0e4, 3.0e4])  # [J/mol]
+    reactor.Inlet = LiquidStream(path, temp=temp, vol_flow=1e-5,  # [m**3/s]
+                                 mole_conc=[0.5, 0.5, 0, 0, 0],  # [kmol/m**3]
+                                 name_solv='solvent')
+    reactor.integrator = JaxAssimuloBackend(options={'maxh': 60.0})  # [s]
+
+    parameters = Parameters.kinetics(reactor)  # k_1, k_2, E_1, E_2
+    parameters.free = [True, True, False, False]
+    grid = np.linspace(0.0, 1800.0, 7)  # [s]
+    reactor.solve_unit(time_grid=grid, parameters=parameters, eval_sens=True)
+
+    reactor.result.param_names  # ['k_1', 'k_2']
+    reactor.result.sensitivities['mole_conc_liquid0'].shape  # (7, 5, 2)
+
+:code:`parameters.free` marks the declared numbers the sensitivities are
+taken for, all of them by default. A number that is not free is still an
+input of the compiled model. With nothing declared, :code:`eval_sens=True`
+takes every kinetic parameter (:code:`Parameters.kinetics`), as legacy
+units do, and keeps that declaration for later solves.
+
+:code:`result.sensitivities[field]` is d(field)/d(parameter) along the solve,
+in the field's units per unit of the parameter, for every solver state and
+output state. It has the shape of the field with one more axis for the free
+parameters: :code:`(time, free)` for a number such as :code:`vessel_vol`,
+:code:`(time, dim, free)` for a vector such as :code:`mole_conc_liquid0`.
+:code:`result.param_names` names the free parameters in that order. Each
+solve's sensitivities start at zero: they are those of its own trajectory,
+from where it starts.
+
+Switching :code:`eval_sens` on or off between solves, or setting another
+:code:`free` mask, compiles nothing and resets nothing: only the solver is
+built again, and the solve continues from where the last one ended, as
+every later solve does. Between fits, assign new values and :code:`reset()`
+the unit, as above.
+
+**Events.** CVODES restarts the sensitivities at every event the solver
+locates. Where the rates are continuous across the event, they carry over
+unchanged; the built-in events :code:`supersaturation_sign` of the
+crystallizers and :code:`outlet_flow_sign` of the level loops declare this
+with :code:`StateEvent(continuous_rates=True)`. Where the rates jump, such as
+at :code:`TankLevelController`'s :code:`tank_level`, where the outlet opens,
+the sensitivities jump by (f- - f+) dtau/dp: f- and f+ are the rates on the
+two sides, and dtau/dp = -(g_y s + g_p)/(g_t + g_y f-) is how the event
+time tau moves with the parameters, from the exact derivatives of the event
+function g. That function is compiled at the first such event, once per
+model. An event declared in :code:`state_event_list` is taken to make the
+rates jump unless it says otherwise:
+
+.. code-block:: python
+
+    from PharmaPy import xp
+    from PharmaPy.DataClasses import StateEvent
+
+    def half_full(time, completed_state, vessel):
+        return xp.as_float(vessel.Phases.vol) - 0.03  # [m**3]
+
+    reactor.state_event_list = [StateEvent('half_full', half_full,
+                                           continuous_rates=True)]
+
+**Without JAX.** :code:`AssimuloBackend` computes sensitivities too, by
+CVODES's difference quotients of the unit's model, with the output states'
+sensitivities from central differences on a copy of the unit. That is much
+slower; its first sensitivity solve says by how much on a measured case.
+It refuses a unit with an event whose rates jump, whose jump needs the
+event function's exact derivatives, and a :code:`ConcurrentVessel`.
+
+**Refused.** :code:`JaxBackend`, :code:`CasadiBackend`, :code:`ScipyBackend`,
+:code:`AssimuloDAEBackend` and :code:`DiffeqpyBackend` refuse
+:code:`eval_sens=True`, and every backend refuses sensitivities with
+algebraic states. :code:`JaxAssimuloBackend` refuses them with an event
+handler of the unit's own (:code:`allow_hidden_state`), which could change a
+free parameter in the middle of a solve; for two events where the rates
+jump located at the same time; for such an event crossed without a slope,
+or whose function reads a function of time a trace cannot follow; and for
+such an event in a member of a :code:`ConcurrentVessel`. A
+:code:`ConcurrentVessel` gets its members' solver-state sensitivities, in
+:code:`result.sensitivities[member]` and on each member's result, and a
+unit with QMOM its solver states' only (`issue 603
+<https://github.com/PharmaPy-org/PharmaPy/issues/603>`_); both with a
+warning.
+
 Not supported
 -------------
 
-Refused with an error: sensitivities
-(:code:`eval_sens=True`), algebraic states and recycles (use
-:code:`AssimuloDAEBackend`, or :code:`CasadiBackend` below), and the units
-below that cannot be compiled.
+Refused with an error: sensitivities on :code:`JaxBackend` and
+:code:`CasadiBackend` (use :code:`JaxAssimuloBackend`, above), algebraic
+states and recycles (use :code:`AssimuloDAEBackend`, or
+:code:`CasadiBackend` below), and the units below that cannot be compiled.
 
 CasADi
 ------

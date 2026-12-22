@@ -4605,6 +4605,155 @@ class MultiPhaseVessel():
 
         return self.result
 
+    def retrieve_sensitivities(self, time, solver_states, sensitivities,
+                               parameters, output_tangents=None):
+        """
+        Add a solve's sensitivities to its result.
+
+        Parameters
+        ----------
+        time : array-like
+            Output times [s], shape ``(num_times,)``.
+        solver_states : array-like
+            Solver states at those times, shape ``(num_times,
+            num_solver_states)``, each in its own units.
+        sensitivities : array-like
+            d(solver state)/d(free parameter) from the integrator, shape
+            ``(num_times, num_solver_states, num_free)``, each in its
+            state's units per unit of its parameter.
+        parameters : PharmaPy.Parameters.Parameters
+            The declaration the sensitivities were taken for.
+        output_tangents : callable, optional
+            ``output_tangents(time, solver_states, sensitivities, values)``,
+            with ``values`` the declared parameters' full vector, returns
+            ``{StateKey: array of shape (num_times, *shape, num_free)}``:
+            how each output state h moves, dh/dy S + dh/dp. By default
+            central differences on a copy of the unit
+            (``output_tangents_by_differences``).
+
+        Returns
+        -------
+        dict
+            ``{field: array}``, also stored as ``result.sensitivities``.
+
+        Notes
+        -----
+        ``result.sensitivities[field]`` is d(result.field)/d(free parameter)
+        along the solve, shaped like the field with one more axis for the
+        parameters: ``(num_times, num_free)`` for a scalar field,
+        ``(num_times, dim, num_free)`` for a vector one, in the field's
+        units per unit of each parameter. Fields are every solver state and
+        every output state the tangents give, named as in the result.
+        ``result.param_names`` names the parameters, in the order of
+        ``parameters.free_names``.
+        """
+        time = np.asarray(time, dtype=float).reshape(-1)  # [s]
+        solver_states = np.asarray(solver_states, dtype=float).reshape(
+            time.size, -1)
+        sensitivities = np.asarray(sensitivities, dtype=float).reshape(
+            time.size, solver_states.shape[1], -1)
+
+        collection = self.solver_state_collection
+        fields = {}
+
+        for key, state_slice, state in zip(collection.keys,
+                                           collection.slices.values(),
+                                           collection.state_values):
+            values = sensitivities[:, state_slice, :]
+
+            if state.dim == 1:
+                values = values[:, 0, :]
+
+            fields[collection.format_key(key)] = values
+
+        if output_tangents is None:
+            output_tangents = self.output_tangents_by_differences(parameters)
+
+        outputs = output_tangents(time, solver_states, sensitivities,
+                                  parameters.values())
+
+        for key, values in outputs.items():
+            fields[self.output_state_collection.format_key(key)] = values
+
+        self.result.sensitivities = fields
+        self.result.param_names = parameters.free_names
+
+        return fields
+
+    def output_tangents_by_differences(self, parameters):
+        """
+        Return how the output states move along sensitivity directions.
+
+        Parameters
+        ----------
+        parameters : PharmaPy.Parameters.Parameters
+            The declaration the sensitivities were taken for.
+
+        Returns
+        -------
+        callable
+            ``tangents(time, solver_states, sensitivities, values)`` as
+            ``retrieve_sensitivities`` takes it, by central differences on a
+            copy of the unit.
+
+        Notes
+        -----
+        Along column k of the sensitivities the solver states move by
+        ``S[:, k]`` for a unit change of free parameter k, so one central
+        difference with the states and that parameter stepped together
+        gives dh/dy S_k + dh/dp_k. The step is 1e-6 of the parameter, or of
+        1e-3 in its units where it is smaller: about the cube root of
+        machine epsilon, which balances the truncation and the rounding
+        error of a central difference. For ``AssimuloBackend``, whose
+        sensitivities are themselves difference quotients;
+        ``JaxAssimuloBackend`` gives these exactly.
+        """
+        memo = {}
+        pseudo = self.create_pseudo(memo)
+        bound = parameters.bind(memo)
+        unpack = pseudo.solver_state_collection.unpack
+        free = parameters.free_index
+
+        def evaluate(time, states, values):
+            """Return the copy's output states at one point."""
+            bound.assign(values)
+            pseudo.invalidate_inlet_cache()
+            return pseudo.output_states_at(time, unpack(states))
+
+        def tangents_at(time, states, sens, values):
+            """Return the output states' tangents at one point."""
+            columns = {}
+
+            for column, index in enumerate(free):
+                step = 1e-6 * max(abs(values[index]), 1e-3)
+
+                up = np.array(values, dtype=float)
+                down = np.array(values, dtype=float)
+                up[index] += step
+                down[index] -= step
+
+                high = evaluate(time, states + step * sens[:, column], up)
+                low = evaluate(time, states - step * sens[:, column], down)
+
+                for key in high:
+                    columns.setdefault(key, []).append(
+                        (np.asarray(high[key], dtype=float)
+                         - np.asarray(low[key], dtype=float)) / (2 * step))
+
+            return {key: np.stack(parts, axis=-1)
+                    for key, parts in columns.items()}
+
+        def tangents(time, solver_states, sensitivities, values):
+            """Return the output states' tangents along a solve."""
+            rows = [tangents_at(when, states, sens, values)
+                    for when, states, sens in zip(time, solver_states,
+                                                  sensitivities)]
+
+            return {key: np.stack([row[key] for row in rows])
+                    for key in rows[0]}
+
+        return tangents
+
     def review_results(self, result):
         """
         Review a finished result; a plain vessel has nothing to check.
