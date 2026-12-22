@@ -2069,6 +2069,38 @@ class LiquidPhase(BasePhase):
             verbose=True,
             **kwargs,
         ):
+        """Initialize a liquid phase with optional thermal correlations.
+
+        Parameters
+        ----------
+        path_thermo : str or pathlib.Path, optional
+            Thermodynamic property database.
+        temp, pressure : float or ndarray, optional
+            Temperature [K] and absolute pressure [Pa].
+        mass, moles, vol : float or ndarray, optional
+            Total inventory on one basis, [kg], [mol] or [m**3], respectively.
+        mass_j : ndarray, optional
+            Species masses [kg] in database order, shape (num_species,).
+        mass_frac, mole_frac : ndarray, optional
+            Mass or mole fractions [-] in database order, species axis last.
+        mass_conc, mole_conc : ndarray, optional
+            Concentrations [kg/m**3] or [mol/L], respectively, species axis last.
+        name_solv : str, optional
+            Solvent for concentration closure.
+        check_input, verbose : bool, optional
+            Validate composition and emit diagnostic messages, respectively.
+        **kwargs
+            Base parameters including reference temperature temp_ref [K].
+
+        Raises
+        ------
+        ValueError
+            Incompatible quantity or composition specifications.
+
+        Notes
+        -----
+        Heat capacity and vapor pressure data are required only when used.
+        """
         self.phase_family = "liquid"
         from PharmaPy.Streams_Refactored import LiquidStream
         self.stream_class = LiquidStream
