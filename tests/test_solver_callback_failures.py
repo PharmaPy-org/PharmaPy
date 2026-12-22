@@ -2,16 +2,20 @@
 
 Each failure probe runs in a child process: unchanged CVode can stall at a
 delayed input failure, including KeyboardInterrupt. The child inherits the
-selected interpreter, limits address space/CPU on POSIX, and exits explicitly
-if the input budget is exhausted. No solver or unit collaborator is replaced.
+selected interpreter, limits CPU on POSIX and address space on non-macOS
+POSIX. macOS uses a parent-monitored resident-memory budget because its
+RLIMIT_AS cannot enforce this limit. It also exits explicitly if the input
+budget is exhausted. No solver or unit collaborator is replaced.
 """
 
+import ctypes
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 # Standalone child probes must import this complete tree, including when
@@ -52,10 +56,46 @@ INPUT_BUDGET_EXIT = 23  # [-]
 PROBE_TIMEOUT = 60  # [s], includes interpreter/import startup
 PROBE_CPU_SECONDS = 30  # [s], secondary guard against a native retry loop
 PROBE_MEMORY_BYTES = 6 * 1024**3  # [byte], ample for small NumPy/Assimulo cases
+# Parent sampling sets a nominal check interval, not a hard allocation cap.
+MEMORY_POLL_SECONDS = 0.1  # [s], ten checks per second during these short probes
 EXCEPTIONS = (ValueError, AttributeError, KeyError, KeyboardInterrupt, SystemExit)
 BACKEND_MODEL_EXCEPTIONS = (TerminateSimulation, CVodeError, IDAError)
 ONE_SHOT_EXCEPTIONS = (ValueError, np.linalg.LinAlgError, ZeroDivisionError)
 CALLBACK_EXCEPTIONS = EXCEPTIONS + BACKEND_MODEL_EXCEPTIONS + ONE_SHOT_EXCEPTIONS
+
+
+# Apple <sys/resource.h>: rusage_info_v0; <libproc.h>: proc_pid_rusage.
+# Preserve the public C layout exactly. Only ri_resident_size is consumed.
+class _MacProcessUsage(ctypes.Structure):
+    """Store the native macOS version-zero process usage record.
+
+    Notes
+    -----
+    The UUID is the ABI's 16-byte identifier. The following ten unsigned
+    64-bit members retain their native order; resident size is in bytes.
+    Other fields are required buffer layout, not model quantities.
+    """
+
+    _fields_ = [
+        ("ri_uuid", ctypes.c_uint8 * 16),
+        ("ri_user_time", ctypes.c_uint64),
+        ("ri_system_time", ctypes.c_uint64),
+        ("ri_pkg_idle_wkups", ctypes.c_uint64),
+        ("ri_interrupt_wkups", ctypes.c_uint64),
+        ("ri_pageins", ctypes.c_uint64),
+        ("ri_wired_size", ctypes.c_uint64),
+        ("ri_resident_size", ctypes.c_uint64),
+        ("ri_phys_footprint", ctypes.c_uint64),
+        ("ri_proc_start_abstime", ctypes.c_uint64),
+        ("ri_proc_exit_abstime", ctypes.c_uint64),
+    ]
+
+
+RUSAGE_INFO_V0 = 0  # [-], version selector defined in Apple's <sys/resource.h>
+if sys.platform == "darwin":
+    _PROCESS_USAGE = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_pid_rusage
+    _PROCESS_USAGE.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(_MacProcessUsage)]
+    _PROCESS_USAGE.restype = ctypes.c_int
 
 
 def _callback_error(error_type):
@@ -273,6 +313,140 @@ def _probe(family, error_name, onset, one_shot):
         print(f"PROPAGATED {family} {error_name}; input calls={feed.calls}", flush=True)
 
 
+
+# Isolated child launch and resource protection.
+def _resident_memory(process):
+    """Read a live macOS child's resident memory through the native process API.
+
+    Parameters
+    ----------
+    process : subprocess.Popen
+        Child process monitored by its parent.
+
+    Returns
+    -------
+    int
+        Resident memory [byte], or zero after the child has exited.
+
+    Raises
+    ------
+    RuntimeError
+        If a live child's resident memory cannot be obtained. Monitoring
+        failure must not silently run the probe without its memory guard.
+
+    Notes
+    -----
+    Apple's ``proc_pid_rusage`` returns ``ri_resident_size`` in bytes. The
+    direct query avoids spawning a separate ``ps`` process at every sample.
+    Sampling detects a breach after allocation; it cannot prevent a transient
+    overshoot between polls. CPU, wall-time and callback-call guards remain.
+    """
+    usage = _MacProcessUsage()
+    status = _PROCESS_USAGE(process.pid, RUSAGE_INFO_V0, ctypes.byref(usage))
+    if process.poll() is not None:
+        return 0
+    if status != 0:
+        raise RuntimeError("cannot monitor callback probe resident memory") from OSError(
+            ctypes.get_errno(), "proc_pid_rusage failed")
+    return usage.ri_resident_size  # [byte], native resident-memory quantity
+
+
+def _run_memory_guarded(command, timeout, memory_limit):
+    """Run a macOS probe with explicit wall-time and sampled memory bounds.
+
+    Parameters
+    ----------
+    command : list of str
+        Child interpreter and arguments; no shell is involved.
+    timeout : float
+        Maximum elapsed wall time [s].
+    memory_limit : int
+        Maximum sampled resident memory [byte].
+
+    Returns
+    -------
+    subprocess.CompletedProcess
+        Child status and captured text streams.
+
+    Raises
+    ------
+    MemoryError
+        If observed resident memory exceeds the declared budget.
+    subprocess.TimeoutExpired
+        If elapsed wall time exceeds its budget.
+    RuntimeError
+        If memory monitoring fails while the child is still running.
+
+    Notes
+    -----
+    Always kill and reap an unfinished child before propagating any failure.
+    This parent-side policy supplements, rather than replaces, the child's
+    POSIX CPU and callback-call limits. It does not claim address-space parity.
+    """
+    deadline = time.monotonic() + timeout  # [s], monotonic wall-clock deadline
+    with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True) as process:
+        try:
+            while True:
+                remaining = deadline - time.monotonic()  # [s]
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                resident = _resident_memory(process)  # [byte]
+                if resident > memory_limit:
+                    raise MemoryError(
+                        f"callback probe resident memory {resident} bytes "
+                        f"exceeded {memory_limit} bytes")
+                try:
+                    stdout, stderr = process.communicate(
+                        timeout=min(remaining, MEMORY_POLL_SECONDS))
+                except subprocess.TimeoutExpired:
+                    continue
+                return subprocess.CompletedProcess(
+                    command, process.returncode, stdout, stderr)
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.communicate()
+
+
+def _run_probe(family, error_name, onset, one_shot):
+    """Run the potentially hanging public solve in an isolated process.
+
+    Parameters
+    ----------
+    family, error_name : str
+        Integrator and exception names for the child probe.
+    onset : float
+        Failure threshold [s].
+    one_shot : bool
+        Whether the failing input could recover on retry.
+
+    Raises
+    ------
+    AssertionError
+        If the child fails or omits the successful contract sentinel.
+    subprocess.TimeoutExpired
+        If the public solve exceeds the wall-clock safety bound.
+    MemoryError
+        If a macOS probe exceeds the sampled resident-memory budget [byte].
+    RuntimeError
+        If a live macOS child's memory usage cannot be monitored.
+    OSError
+        If the operating system prevents launching or monitoring the child.
+    """
+    command = [sys.executable, str(Path(__file__).resolve()), family,
+               error_name, str(onset), str(int(one_shot))]
+    if sys.platform == "darwin":
+        result = _run_memory_guarded(command, PROBE_TIMEOUT, PROBE_MEMORY_BYTES)
+    else:
+        result = subprocess.run(
+            command, cwd=ROOT, capture_output=True, text=True,
+            timeout=PROBE_TIMEOUT, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"PROPAGATED {family} {error_name}" in result.stdout
+
+
+# Public solver callback contracts.
 @pytest.mark.parametrize("family", ["CVode", "IDA"])
 @pytest.mark.parametrize("onset", [0.0, DELAY], ids=["persistent", "delayed"])
 @pytest.mark.parametrize("error_type", EXCEPTIONS, ids=lambda cls: cls.__name__)
@@ -318,38 +492,12 @@ def test_public_solve_cannot_step_around_one_shot_failure(family, error_type):
     _run_probe(family, error_type.__name__, DELAY, True)
 
 
-def _run_probe(family, error_name, onset, one_shot):
-    """Run the potentially hanging public solve in an isolated process.
-
-    Parameters
-    ----------
-    family, error_name : str
-        Integrator and exception names for the child probe.
-    onset : float
-        Failure threshold [s].
-    one_shot : bool
-        Whether the failing input could recover on retry.
-
-    Raises
-    ------
-    AssertionError
-        If the child fails or omits the successful contract sentinel.
-    subprocess.TimeoutExpired
-        If the public solve exceeds the wall-clock safety bound.
-    """
-    result = subprocess.run(
-        [sys.executable, str(Path(__file__).resolve()), family, error_name,
-         str(onset), str(int(one_shot))], cwd=ROOT, capture_output=True,
-        text=True, timeout=PROBE_TIMEOUT, check=False)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert f"PROPAGATED {family} {error_name}" in result.stdout
-
-
 if __name__ == "__main__":
     if os.name == "posix":
         import resource
-        resource.setrlimit(resource.RLIMIT_AS,
-                           (PROBE_MEMORY_BYTES, PROBE_MEMORY_BYTES))
+        if sys.platform != "darwin":
+            resource.setrlimit(resource.RLIMIT_AS,
+                               (PROBE_MEMORY_BYTES, PROBE_MEMORY_BYTES))
         resource.setrlimit(resource.RLIMIT_CPU,
                            (PROBE_CPU_SECONDS, PROBE_CPU_SECONDS))
     _probe(sys.argv[1], sys.argv[2], float(sys.argv[3]), bool(int(sys.argv[4])))

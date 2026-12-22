@@ -22,6 +22,11 @@ without Assimulo. Attempting to construct an Assimulo-backed problem or solver
 without that optional dependency raises an installation error at the solver
 boundary.
 
+The focused macOS callback CI lane uses a separate manual conda environment
+with Python 3.11, NumPy 1.26.4 and Assimulo 3.4.3; it does not extend the pixi
+platform matrix or install an optional solver in the core lane. See
+`TESTING.md` for its test command.
+
 cyipopt is an optional optimizer binding used only by
 `ParameterEstimation.optimize_fn(method="IPOPT")`. It is deliberately absent
 from the core environment so the installation-error fallback remains covered.
