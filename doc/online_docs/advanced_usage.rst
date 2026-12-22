@@ -1483,6 +1483,118 @@ unit with QMOM its solver states' only (`issue 603
 <https://github.com/PharmaPy-org/PharmaPy/issues/603>`_); both with a
 warning.
 
+Parameter estimation
+--------------------
+
+:code:`PharmaPy.ParamEstim_Refactored` fits declared parameters of refactored
+units to data. Each :code:`UnitExperiment` pairs one dataset with a unit built
+for that experiment alone (its temperature, its charge, its feed), and
+:code:`ParameterEstimation` fits the parameters the experiments share, with
+legacy PharmaPy's optimizer and statistics. The example fits the four
+reactions of the Ziegler case (:doc:`examples/param_estimation_solved`) to the concentrations of B and C
+at five temperatures. It runs in the folder :code:`workshop_data/Case_study_1`
+of the repository:
+
+.. code-block:: python
+
+    import json
+
+    import numpy as np
+
+    from PharmaPy.Kinetics import RxnKinetics
+    from PharmaPy.ParamEstim_Refactored import (ParameterEstimation,
+                                                UnitExperiment)
+    from PharmaPy.Phases_Refactored import LiquidPhase
+    from PharmaPy.Reactors_Refactored import BatchReactor
+    from PharmaPy.TracedBackends import JaxAssimuloBackend
+
+    path = 'pure_components_ziegler.json'
+    temps = [673, 698, 723, 748, 773]  # [K]
+
+    with open('ziegler_conc_init.json') as file:
+        initial = json.load(file)  # [mol/L]
+
+    experiments = []
+
+    for temp in temps:
+        name = f'{temp}K'
+        data = np.genfromtxt(f'ziegler_data_{name}.csv', delimiter=',')
+
+        reactor = BatchReactor(integrator=JaxAssimuloBackend(),
+                               isothermal=True)
+        reactor.Phases = LiquidPhase(path, temp=temp, vol=1e-3,  # [m**3]
+                                     mole_conc=initial[name],
+                                     name_solv='solvent')
+        reactor.RxnKinetics = RxnKinetics(
+            path, rxn_list=['A --> B', 'A --> C', 'B --> C', 'B --> D'],
+            k_params=np.exp([24.18, 12.67, 25.66, 20.53]),  # [1/s]
+            ea_params=8.314 * np.array([18918, 11704, 20180, 16500]),  # [J/mol]
+            reformulate_kin=True, temp_ref=723.0)  # [K]
+
+        # Columns of the file: time [s], B and C [mol/L].
+        experiments.append(UnitExperiment(
+            reactor, data[:, 0], data[:, 1:],
+            measured=('mole_conc_liquid0', ['B', 'C']), name=name))
+
+    estimation = ParameterEstimation(experiments)
+    params, covariance, info = estimation.estimate()
+    intervals = estimation.statistics(alpha=0.95).get_intervals()
+
+:code:`measured` says where each column of the data is in the unit's result:
+a result field, such as :code:`mole_conc_liquid0` [mol/L] or
+:code:`vessel_vol` [m**3], and for a vector field its entries, by species
+name or index; :code:`None` takes the whole field, and a list of such pairs
+measures several fields. The data are in the field's units, one row per
+sample time, and the sample times are the solve's output times.
+
+:code:`ParameterEstimation` declares the parameters on every unit, by default
+every kinetic parameter (:code:`Parameters.kinetics`); :code:`parameters=`
+takes a function :code:`parameters(unit)` that returns another declaration.
+Every experiment must declare the same parameters. :code:`optimize_flags`, one
+flag per declared number, chooses those that are fitted and becomes each
+declaration's :code:`free` mask, so that sensitivities are taken for those
+only; without it, the declarations' own masks decide. Here the parameters
+are the reformulated pair of each reaction, phi_1 = ln k(T_ref) and
+phi_2 = ln(E/R).
+
+:code:`estimate(optim_options=None, method='LM', verbose=True)` runs legacy
+Levenberg-Marquardt by default and returns the fitted parameters, their
+covariance and the optimizer's report. At every iterate each unit is given
+the new values, reset and solved with :code:`eval_sens=True`: the residuals
+come from its result and their Jacobian from :code:`result.sensitivities`,
+so no finite differences of whole solves are taken. At the end every unit is
+left solved at the fit. The legacy estimation is
+:code:`estimation.estimation`, and its attributes and methods, such as
+:code:`paramest_df`, :code:`plot_data_model()` and :code:`plot_parity()`, are
+reachable on :code:`estimation` itself.
+
+:code:`statistics(alpha=0.95)` returns legacy
+:code:`StatsModule.StatisticsClass` for the fit: :code:`get_intervals()`
+prints and returns Student-t confidence intervals of the fitted parameters
+at confidence level :code:`alpha`, and the class also gives confidence
+regions and bootstrap methods.
+
+**Backends.** Each experiment is solved on its unit's own backend.
+:code:`JaxAssimuloBackend` compiles each unit's model at its first solve and
+then only takes the new values, as declared parameters:
+:code:`reactor.integrator.compilations` is still 1 after the whole
+estimation, and the sensitivities are exact. An estimation changes
+declared numbers only, so :code:`JaxAssimuloBackend(check_undeclared=False)`
+may leave out the comparison with the unit before each solve, about a
+sixth of the time of the example. Without JAX,
+:code:`AssimuloBackend` takes them by CVODES's difference quotients. That
+works but is much slower, and each backend says so with one
+:code:`RuntimeWarning` at its first sensitivity solve. A backend without
+sensitivities, such as :code:`ScipyBackend`, refuses at the first solve,
+and the refusals of the sensitivities above apply.
+
+**Limits.** All columns of an experiment share its sample times, and an
+observation cannot be missing. Legacy :code:`PharmaPy.ParamEstim.Experiment`
+and :code:`Measurement`, which allow both, hold a model function rather than
+a unit, and are not taken here. A :code:`ConcurrentVessel` keeps its results
+on its members, so their fields cannot be measured yet, and
+:code:`SimulationExec.SetParamEstimation` does not take refactored units.
+
 Not supported
 -------------
 
