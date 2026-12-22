@@ -585,7 +585,7 @@ class BioreactorUnitConverter:
             amount_t, volume_t, time_t = target_rate.groups()
             if time_s not in cls.TIME or time_t not in cls.TIME:
                 raise ValueError('unsupported rate time units')
-            result = cls.convert(value, amount_s + '/' + volume_s,  # [source amount/source volume]
+            result = cls.convert(value, amount_s + '/' + volume_s,  # [target concentration/source time]
                                  amount_t + '/' + volume_t, **properties)
             result *= cls.TIME[time_t] / cls.TIME[time_s]  # [target rate unit]
         elif source in temperatures and target in temperatures:
