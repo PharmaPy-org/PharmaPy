@@ -401,7 +401,7 @@ class BioreactorUnitConverter:
         if not isinstance(overrides, Mapping) or set(overrides) - set(reactions):
             raise ValueError("target_floors must reference declared kinetic reactions")
         basis = self.definition.flux_basis
-        default = {'value': 1e-6 if target_floor is None else target_floor, 'basis': None}
+        default = {'value': 1e-6 if target_floor is None else target_floor, 'basis': None}  # [network flux units]
         internal_floor = self.rate_quantity(policy.get('target_floor', default),
                                             basis.get('exchange'))
         floors = {}
@@ -585,15 +585,15 @@ class BioreactorUnitConverter:
             amount_t, volume_t, time_t = target_rate.groups()
             if time_s not in cls.TIME or time_t not in cls.TIME:
                 raise ValueError('unsupported rate time units')
-            result = cls.convert(value, amount_s + '/' + volume_s,
+            result = cls.convert(value, amount_s + '/' + volume_s,  # [source amount/source volume]
                                  amount_t + '/' + volume_t, **properties)
-            result *= cls.TIME[time_t] / cls.TIME[time_s]
+            result *= cls.TIME[time_t] / cls.TIME[time_s]  # [target rate unit]
         elif source in temperatures and target in temperatures:
-            kelvin = value if source == "K" else (
+            kelvin = value if source == "K" else (  # [K]
                 value + 273.15 if source == "degC" else (value - 32.) * 5. / 9. + 273.15)
             if np.any(kelvin < 0.):
                 raise ValueError("temperature cannot be below absolute zero")
-            result = kelvin if target == "K" else (
+            result = kelvin if target == "K" else (  # [target temperature unit]
                 kelvin - 273.15 if target == "degC" else (kelvin - 273.15) * 9. / 5. + 32.)
         elif "/" in source and "/" in target:
             left, right = source.split("/"), target.split("/")
@@ -614,10 +614,10 @@ class BioreactorUnitConverter:
                 result = value * (common[source] / common[target])  # [target unit]
             elif ((source in cls.MOLAR and target in carbon)
                   or (source in carbon and target in cls.MOLAR)):
-                count = (cls._property(carbon_atoms, 'carbon_atoms') if carbon_atoms is not None else
+                count = (cls._property(carbon_atoms, 'carbon_atoms') if carbon_atoms is not None else  # [mol C/mol]
                          cls._property(molecular_weight_g_mol, 'molecular_weight_g_mol') /
                          cls._property(mass_per_cmol_g, 'mass_per_cmol_g'))
-                result = (value * cls.MOLAR[source] * count / carbon[target] if source in cls.MOLAR else
+                result = (value * cls.MOLAR[source] * count / carbon[target] if source in cls.MOLAR else  # [target unit]
                           value * carbon[source] / count / cls.MOLAR[target])
             elif source in cls.MASS or target in cls.MASS:
                 amount, to_mass = (source, True) if target in cls.MASS else (target, False)
@@ -629,7 +629,7 @@ class BioreactorUnitConverter:
                     grams = cls.CELLS[amount] / 1e6 * cls._property(biomass_g_per_million_cells, 'biomass_g_per_million_cells')  # [gDW per declared population unit]
                 else:
                     raise ValueError(f"unsupported conversion from {source} to {target}")
-                result = value * grams / cls.MASS[target] if to_mass else value * cls.MASS[source] / grams
+                result = value * grams / cls.MASS[target] if to_mass else value * cls.MASS[source] / grams  # [target unit]
             else:
                 raise ValueError(f"unsupported conversion from {source} to {target}")
         if not np.isfinite(result).all():
