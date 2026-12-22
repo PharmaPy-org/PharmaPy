@@ -1434,21 +1434,21 @@ class FixedStepBackend(IntegratorBackend):
         """
         if time_grid is None:
             raise ValueError("FixedStepBackend requires an explicit time_grid")
-        times = np.asarray(time_grid, dtype=float)
+        times = np.asarray(time_grid, dtype=float)  # [s]
         if times.ndim != 1 or len(times) < 2 or np.any(np.diff(times) <= 0):
             raise ValueError("time_grid must be a strictly increasing vector")
-        states = np.empty((len(times), unit.solver_state_collection.dim))
+        states = np.empty((len(times), unit.solver_state_collection.dim))  # [state units by column]
         states[0] = unit.create_solver_init_states()
         constrained = []
         for key, state_slice in unit.solver_state_collection.slices.items():
             if unit.solver_state_collection.states[key].limit_negative_inventory:
                 constrained.extend(range(state_slice.start, state_slice.stop))
-        for index, step in enumerate(np.diff(times)):
+        for index, step in enumerate(np.diff(times)):  # [s]
             for process in unit.intraphase_processes:
                 prepare = getattr(process.mechanism, "prepare_step", None)
                 if prepare is not None:
                     prepare(step)
-            rates = unit.unit_model(times[index], states[index], limiter_dt=step)
+            rates = unit.unit_model(times[index], states[index], limiter_dt=step)  # [state units/s]
             states[index + 1] = states[index] + step * rates
             if constrained and np.any(states[index + 1, constrained] < -1e-12):
                 raise RuntimeError(
