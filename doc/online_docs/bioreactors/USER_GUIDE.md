@@ -18,7 +18,8 @@ format. No runtime translation of an old public schema remains.
 Recipe times must be explicit quantities such as `{"unit":"h","value":3}`,
 or scalar values with `operation.recipe.time_unit` declared. Output-step units
 never supply physical recipe units. Events beyond the runtime are errors;
-distinct floating-point times remain distinct. Volumes, flows, densities and
+equal-time events run in recipe order. Nearby times are never merged.
+Volumes, flows, densities and
 target concentrations use `{unit,value}` quantities; composition uses
 `concentrations: {unit,values}`. Unknown fields are errors, including misspelled
 built-in provider validity settings. Registered providers retain their own
@@ -31,6 +32,11 @@ Use `stock_to_target` with declared stock composition/density, or a volume-defin
 feed, when the addition must also change native liquid volume.
 
 ## Material, volume and withdrawal
+
+Between events, each liquid species obeys a mass balance. Its rate of change
+[kg/s] equals inflow minus outflow plus net transfer and biological production
+(or consumption with a negative sign). Mass concentration [kg/L] is species
+mass [kg] divided by current liquid volume [L].
 
 Pathway and reconciled mechanisms store population and product separately from
 the native liquid species. They therefore require `volume_policy: "working-volume"`.
@@ -55,6 +61,12 @@ availability boundary; it is not a general redesign of native smoothing.
 
 ## Metabolic and population scope
 
+Pathway activities are nonnegative. Represent reversible pathways with separate
+forward and reverse activities. Exchange matrix rows follow `state_ids` and
+columns follow `pathway_ids`. Positive entries denote secretion, negative
+entries uptake. Several activity mixes can achieve the same objective. At zero
+biomass, metabolic production stops while physical transport can continue.
+
 Pathway optimization is scaled before solving and audited in original physical
 coordinates afterward. A primary growth optimum can permit different exchange
 rates. Reported source intervals expose that ambiguity; a deterministic numerical
@@ -78,8 +90,7 @@ The supported population descriptions are the explicit dry-biomass and
 viable/dead-cell contracts defined by the selected mechanism and quantity basis.
 Integrated viable-cell exposure has its declared cell/time/volume basis. This is
 not a general physiology language or a claim that every organism's populations,
-lysis, gas transfer or intracellular metabolism are represented. Domain acceptance
-of those modeling choices remains separate from numerical verification.
+lysis, gas transfer or intracellular metabolism are represented.
 
 Auxiliary populations/product are not silently added to native thermal holdup.
 A working-volume correction alone therefore does not qualify a thermal model
@@ -111,9 +122,6 @@ chain has independently derived flux targets and a formal conserved inventory.
 It replaces unverified organism-specific coefficients in generic tests. Numerical
 regression counterexamples are labeled as optimizer problems with pinned source
 identity; they are not biological measurements or validation datasets.
-
-These contracts do not establish experimental predictive accuracy, unique
-parameter recovery, reviewer approval or completion of hosted compatibility gates.
 
 ## Introducing examples
 
