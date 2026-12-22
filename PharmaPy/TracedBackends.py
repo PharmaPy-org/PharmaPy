@@ -2946,8 +2946,6 @@ class JaxAssimuloBackend(_CompiledModelBackend, AssimuloBackend):
 
         before = model._rates(*self._side(unit, solver, index, rising,
                                           rounding, after=False))  # [units/s]
-        after = model._rates(*self._side(unit, solver, index, rising,
-                                         rounding, after=True))  # [units/s]
 
         # g along the trajectory before the event, and the size of its
         # terms, against which rounding is judged [g units/s].
@@ -2963,12 +2961,20 @@ class JaxAssimuloBackend(_CompiledModelBackend, AssimuloBackend):
                 "continuous_rates=True on the event if the rates do not jump "
                 "at it.")
 
+        # The point after is reached along the rates before, which cross the
+        # surface (just checked). The rates after may run along it, as in a
+        # tank whose outlet, once open, passes exactly its feed.
+        after = model._rates(*self._side(unit, solver, index, rising,
+                                         rounding, after=True,
+                                         rates=before))  # [units/s]
+
         free = self.parameters.free_index
         moves = -(carried @ by_states + by_params[free]) / speed  # [s/unit]
 
         return carried + np.outer(moves, before - after)
 
-    def _side(self, unit, solver, index, rising, rounding, after):
+    def _side(self, unit, solver, index, rising, rounding, after,
+              rates=None):
         """
         Return a point of the trajectory on one side of an event's surface.
 
@@ -2987,6 +2993,10 @@ class JaxAssimuloBackend(_CompiledModelBackend, AssimuloBackend):
             the point is farther from the surface than that.
         after : bool
             The side after the event, else the one before.
+        rates : numpy.ndarray, optional
+            Rates just before the event, in the states' units per second,
+            along which the point after is moved across the surface. Needed
+            when ``after`` is True.
 
         Returns
         -------
@@ -3007,10 +3017,12 @@ class JaxAssimuloBackend(_CompiledModelBackend, AssimuloBackend):
         the larger of the time and the last step, its root tolerance, and
         usually on the far side. The point before is interpolated back by
         that tolerance; the point after is the event itself, or, while it
-        is still on the near side, the state moved on along its rates by the
-        tolerance. The step doubles until the event function, evaluated on
-        the unit, has the sign of that side and is larger than its
-        rounding.
+        is still on the near side, the state moved on by the tolerance
+        along the rates before the event. Those cross the surface. The
+        rates at the event itself would not do: the compiled model may put
+        it on either side, and the rates after may run along the surface.
+        The step doubles until the event function, evaluated on the unit,
+        has the sign of that side and is larger than its rounding.
         """
         time = float(solver.t)  # [s]
         states = np.array(solver.y, dtype=float)
@@ -3022,13 +3034,8 @@ class JaxAssimuloBackend(_CompiledModelBackend, AssimuloBackend):
                 > rounding):
             return time, states
 
-        rates = None
-
         for _ in range(SIDE_TRIES):
             if after:
-                if rates is None:
-                    rates = self.model._rates(time, states)  # [units/s]
-
                 point = (time + step, states + step * rates)
             else:
                 point = (time - step,
