@@ -1,22 +1,11 @@
 # Native E. coli batch dFBA
 
-[Scientific sources, packaged evidence, and validation limitations](documentation/README.md).
-
-Reproduces the qualitative diauxic-growth behavior reported by Mahadevan et al.
-(2002) using a native `LiquidPhase`, arbitrary-pathway `PathwayMetabolism`, and
-native `BatchReactor`. All pathway identities, coefficients, constraints, state,
-and transport are declared in `inputs/mechanism.json`; source attribution is
-given in the linked scientific documentation.
-
-Run Steps 1–6 of [workflow.ipynb](workflow.ipynb) for forward simulation.
+This [diauxic growth example](#scientific-source) uses a native `LiquidPhase`,
+`PathwayMetabolism` and `BatchReactor`. The [process input](inputs/mechanism.json)
+defines the pathways, constraints, initial state and transport. The
+[property file](inputs/thermo.json) supplies the liquid properties.
 
 ## Input field guide: reduced-pathway template
-
-Use this runnable example as a starting configuration, not as a universal
-E. coli parameter set. See the [source notes](documentation/README.md) for
-literature provenance, reconstruction assumptions, and validation limitations.
-
-Read `inputs/mechanism.json` from top to bottom in setup order:
 
 | Section | Category | What to configure |
 | --- | --- | --- |
@@ -47,6 +36,15 @@ plot, and export. Only `mechanism.json` and `thermo.json` are loaded.
 and `trajectories.svg`. Change `EXPORT_DIR` to preserve earlier files.
 Concentrations use the recorded volume, and feed boundaries retain pre/post rows.
 
-Numerical checks belong to the test suite. Published panels and historical
-comparison figures are excluded. Consult the linked original paper for qualitative
-comparison; generated trajectories do not establish experimental validation.
+## Scientific source
+
+Radhakrishnan Mahadevan, Jeremy S. Edwards, and Francis J. Doyle III (2002),
+*Dynamic Flux Balance Analysis of Diauxic Growth in Escherichia coli*,
+Biophysical Journal **83**, 1331–1340.
+[Original paper](https://doi.org/10.1016/S0006-3495(02)73903-9).
+
+This reduced-pathway example targets Figure 4's relaxed-flux-rate
+static-optimization formulation. Figure 5's rate-constrained case and
+full-horizon dynamic optimization are different formulations. The packaged
+mechanism and thermo inputs define the reconstruction; experimental trajectories
+and published panels are not included.

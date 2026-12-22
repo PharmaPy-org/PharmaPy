@@ -23,8 +23,8 @@ units and parameters for your process; the simulator does not infer missing biol
 
 Copy an example's two inputs. `mechanism.json` includes `operation` for physical
 setup, conditions and recipe selection, and `numerical` for solver settings.
-It also declares initial
-species/populations, equations or network, parameters and feed/sample recipe.
+It also declares initial species and populations, equations or network,
+parameters and the feed and sampling recipe.
 `thermo.json` supplies the native phase properties needed by that run. Blank
 properties are not zero; populate them before using additional thermal/phase physics.
 
@@ -40,8 +40,7 @@ histories = assembly.solve(verbose=False)
 ```
 
 The example notebooks show CSV/PNG/SVG exports from native DynamicResult histories.
-Use the shared [input templates](templates/README.md) for complete schemas. The
-following fragments show the active choices, not complete runnable input documents.
+The fragments below show individual options within the process input.
 
 Direct kinetics select `mechanism: "configured-kinetics"` with
 `model.kinetics.rule_graph`, `species_mass_rates` (species → output rule), and
@@ -52,6 +51,11 @@ selects `mechanism: "rate-reconciled-culture"` with `network`, kinetic output ma
 explicit flux bases and a reconciliation policy. Keep inactive sections empty.
 
 ### Input and recipe contracts
+
+Between events, each liquid species obeys a mass balance. Its rate of change
+[kg/s] equals inflow minus outflow plus net transfer and biological production
+(or consumption with a negative sign). Mass concentration [kg/L] is species
+mass [kg] divided by current liquid volume [L].
 
 Use one combined schema-3 process declaration. Older separate case/mechanism
 schemas are not accepted: move operation, conditions and recipe selection into
@@ -568,6 +572,12 @@ dilution. Species concentration leaves use mmol/L; output mappings and yields
 must use compatible physical bases. See [typed inputs](#optional-units-for-named-kinetic-forms).
 
 ## Population and optimization contracts
+
+Pathway activities are nonnegative. Represent reversible pathways with separate
+forward and reverse activities. Exchange matrix rows follow `state_ids` and
+columns follow `pathway_ids`. Positive entries denote secretion, negative
+entries uptake. Several activity mixes can achieve the same objective. At zero
+biomass, metabolic production stops while physical transport can continue.
 
 Pathway optimization is scaled before solving and audited in original physical
 coordinates. A full-rank certificate from nonzero optimal dual constraints can
