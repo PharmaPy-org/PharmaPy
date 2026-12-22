@@ -27,6 +27,13 @@ compiling takes about a second and a call takes well under a millisecond.
   unit before each solve, and compiles again with a warning if one has
   changed. ``check_undeclared=False`` on a backend leaves the comparison out.
 
+Sensitivities
+-------------
+``JaxAssimuloBackend`` computes the sensitivities to the declared parameters
+exactly (``eval_sens=True``): ``TracedModel.sens_rhs`` for the solver states,
+``TracedOutputs`` for the output states, and ``TracedEvents`` for the jump
+at an event whose rates jump.
+
 JAX and CasADi are optional. They are imported when a backend is built or a
 model is compiled, not when this module is imported.
 """
@@ -37,9 +44,11 @@ from time import perf_counter
 import numpy as np
 
 from PharmaPy import xp
+from PharmaPy._assimulo import Explicit_Problem
 from PharmaPy.Errors import PharmaPyNonImplementedError, PharmaPyTypeError
 from PharmaPy.IntegratorBackends import (AssimuloBackend, IntegratorBackend,
-                                         ScipyBackend, _AssimuloOptions)
+                                         ScipyBackend, _AssimuloOptions,
+                                         attach_assimulo_events)
 from PharmaPy.Parameters import Parameters
 
 # ---------------------------------------------------------------------
@@ -95,6 +104,18 @@ KEPT_POINTS = 8
 # is past it: then the Jacobian is often not the exact one, which costs
 # evaluations and may mean that an equation needs care at its boundary.
 PATCHED_SHARE = 0.05
+
+# CVODE's root tolerance in time, in roundings of the larger of the time and
+# the last step [-]: SUNDIALS cvode.c sets ttol = (|t_n| + |h|) * uround *
+# 100. The jump of the sensitivities at an event (JaxAssimuloBackend._side)
+# looks for the two sides of the surface that far from the located event.
+ROOT_TIME_ROUNDINGS = 100.0
+
+# How often that distance is doubled before giving up [-]: 2**10, some 1000
+# root tolerances, 2e-8 s at t = 1000 s, a design choice far below any step
+# the solver takes. On the tank of tests/test_sensitivities.py four and five
+# doublings took the volume past the rounding of the level.
+SIDE_TRIES = 10
 
 
 def import_jax():
@@ -256,7 +277,8 @@ class TracedModel:
     unit : MultiPhaseVessel or ConcurrentVessel
         The unit it was compiled from.
     counts : dict
-        How often ``rhs`` and ``jac`` were called.
+        How often ``rhs``, ``jac`` and, for sensitivities, ``tangents``
+        (``'sens'``) were called.
     patched_columns : int
         How many Jacobian columns were replaced by difference quotients
         because the exact derivative was not finite (see ``jac``).
@@ -327,7 +349,7 @@ class TracedModel:
         self._bound = None
         self.refresh_parameters()
 
-        self.counts = {'rhs': 0, 'jac': 0}
+        self.counts = {'rhs': 0, 'jac': 0, 'sens': 0}
         self.patched_columns = 0
         self.traces = 0
 
@@ -344,6 +366,11 @@ class TracedModel:
         self._jac = None
         self.jacobian_seconds = None  # [s]
         self._jac_time = None
+
+        # Compiled on first use, by jac_params and tangents.
+        self._jac_params = None
+        self._tangents = None
+        self._directions = {}
 
         problem, start_rates = self._compare(unit, time, states, end_time)
 
@@ -384,9 +411,10 @@ class TracedModel:
 
         return copied, self._all_inputs.bind(memo)
 
-    def _record(self, copied, bound, time, states, params, **inputs):
+    def _record(self, copied, bound, function, time, states, params,
+                **inputs):
         """
-        Run a copy's right-hand side on traced values.
+        Run a function of a copy of the unit on traced values.
 
         Parameters
         ----------
@@ -394,6 +422,10 @@ class TracedModel:
             The copy to run.
         bound : Parameters
             The parameters on the copy.
+        function : callable
+            ``function(copied, time, states)``: the copy's right-hand side
+            (``_unit_rates``), its output states (``TracedOutputs``) or its
+            event functions (``TracedEvents``), as one array.
         time : traced array
             Time [s].
         states : traced array
@@ -405,8 +437,8 @@ class TracedModel:
 
         Returns
         -------
-        rates : traced array
-            Right-hand side, in the states' units per second.
+        values : traced array
+            What ``function`` returns, in its units.
         context : xp.time_inputs
             The context it ran in.
         """
@@ -431,9 +463,31 @@ class TracedModel:
             bound.assign(params)
 
         with xp.time_inputs(evaluate=on_numbers, **inputs) as context:
-            rates = self._jax.numpy.asarray(copied.unit_model(time, states))
+            values = self._jax.numpy.asarray(function(copied, time, states))
 
-        return rates, context
+        return values, context
+
+    @staticmethod
+    def _unit_rates(copied, time, states):
+        """
+        Return a copy's right-hand side.
+
+        Parameters
+        ----------
+        copied : MultiPhaseVessel or ConcurrentVessel
+            The copy to run.
+        time : traced array
+            Time [s].
+        states : traced array
+            Solver states, each in its own units.
+
+        Returns
+        -------
+        array-like
+            ``copied.unit_model(time, states)``, in the states' units per
+            second.
+        """
+        return copied.unit_model(time, states)
 
     def _compile(self, unit, states):
         """
@@ -458,8 +512,8 @@ class TracedModel:
 
         with xp.tracing_at(self.start_time):
             self._jax.eval_shape(
-                lambda *args: self._record(copied, bound, *args,
-                                           record=recorded)[0],
+                lambda *args: self._record(copied, bound, self._unit_rates,
+                                           *args, record=recorded)[0],
                 start, states, self.parameter_values)
 
         self._input_shapes = [shape for shapes in recorded
@@ -478,8 +532,9 @@ class TracedModel:
                     "compiled functions through TracedModel's methods, which "
                     "keep the type and shape of the arguments fixed.")
 
-            rates, context = self._record(copied, bound, time, states,
-                                          params, supply=inputs)
+            rates, context = self._record(copied, bound, self._unit_rates,
+                                          time, states, params,
+                                          supply=inputs)
 
             if context.used != len(inputs):
                 raise RuntimeError(
@@ -550,7 +605,7 @@ class TracedModel:
 
         return values
 
-    def _arguments(self, time, states):
+    def _arguments(self, time, states, params=None):
         """
         Return the arguments of the compiled functions.
 
@@ -560,6 +615,9 @@ class TracedModel:
             Time [s].
         states : array-like
             Solver states, each in its own units.
+        params : array-like, optional
+            Every input in ``parameter_values``' order and units, to use
+            instead of the values ``refresh_parameters`` last read.
 
         Returns
         -------
@@ -567,9 +625,11 @@ class TracedModel:
             Time, states, values of the functions of time, and parameters.
         """
         return (_time_argument(time), _vector_argument(states),
-                self._inputs(time), self.parameter_values)
+                self._inputs(time),
+                self.parameter_values if params is None
+                else _vector_argument(params))
 
-    def _rates(self, time, states):
+    def _rates(self, time, states, params=None):
         """
         Evaluate the compiled right-hand side, without counting the call.
 
@@ -579,16 +639,18 @@ class TracedModel:
             Time [s].
         states : array-like
             Solver states, each in its own units.
+        params : array-like, optional
+            As ``_arguments`` takes it.
 
         Returns
         -------
         numpy.ndarray
             Shape ``(n_states,)``, in the states' units per second.
         """
-        return np.array(self._rhs(*self._arguments(time, states)),
+        return np.array(self._rhs(*self._arguments(time, states, params)),
                         dtype=float)
 
-    def rhs(self, time, states):
+    def rhs(self, time, states, params=None):
         """
         Return the compiled right-hand side.
 
@@ -598,6 +660,10 @@ class TracedModel:
             Time [s].
         states : array-like
             Solver states, shape ``(n_states,)``, each in its own units.
+        params : array-like, optional
+            Every input, shape ``(parameter_values.size,)``, in the order
+            and units of ``parameter_values``, instead of the values
+            ``refresh_parameters`` last read.
 
         Returns
         -------
@@ -619,9 +685,9 @@ class TracedModel:
 
         self.counts['rhs'] += 1
 
-        return self._rates(time, states)
+        return self._rates(time, states, params)
 
-    def _jacobian(self, time, states):
+    def _jacobian(self, time, states, params=None):
         """
         Evaluate the Jacobian of ``jac``, without counting the call.
 
@@ -631,6 +697,8 @@ class TracedModel:
             Time [s].
         states : array-like
             Solver states, each in its own units.
+        params : array-like, optional
+            As ``_arguments`` takes it.
 
         Returns
         -------
@@ -639,7 +707,7 @@ class TracedModel:
         patched : int
             How many columns are difference quotients.
         """
-        arguments = self._arguments(time, states)
+        arguments = self._arguments(time, states, params)
 
         if self._jac is None:
             started = perf_counter()
@@ -652,18 +720,18 @@ class TracedModel:
 
         if bad.size:
             states = arguments[1]
-            base = self._rates(time, states)
+            base = self._rates(time, states, params)
 
             for column in bad:
                 step = self._difference_step(states[column])
                 shifted = states.copy()
                 shifted[column] += step
-                jacobian[:, column] = (self._rates(time, shifted)
+                jacobian[:, column] = (self._rates(time, shifted, params)
                                        - base) / step
 
         return jacobian, bad.size
 
-    def jac(self, time, states):
+    def jac(self, time, states, params=None):
         """
         Return the exact derivative of the right-hand side by the states.
 
@@ -673,6 +741,8 @@ class TracedModel:
             Time [s].
         states : array-like
             Solver states, shape ``(n_states,)``, each in its own units.
+        params : array-like, optional
+            Every input, as ``rhs`` takes it.
 
         Returns
         -------
@@ -689,7 +759,7 @@ class TracedModel:
         any other backend would use there, and counted in
         ``patched_columns``.
         """
-        jacobian, patched = self._jacobian(time, states)
+        jacobian, patched = self._jacobian(time, states, params)
 
         self.counts['jac'] += 1
         self.patched_columns += patched
@@ -750,6 +820,169 @@ class TracedModel:
 
         return np.array(self._jac_time(*self._arguments(time, states)),
                         dtype=float)
+
+    # ------------------------------------------------------------------
+    # Sensitivities
+    # ------------------------------------------------------------------
+
+    def jac_params(self, time, states, params=None):
+        """
+        Return the exact derivative of the right-hand side by the inputs.
+
+        Parameters
+        ----------
+        time : float
+            Time [s].
+        states : array-like
+            Solver states, shape ``(n_states,)``, each in its own units.
+        params : array-like, optional
+            Every input, as ``rhs`` takes it.
+
+        Returns
+        -------
+        numpy.ndarray
+            Shape ``(n_states, parameter_values.size)``, row i and column j
+            in the units of state i per second and per unit of input j:
+            every declared parameter, then the tear scales.
+
+        Notes
+        -----
+        A column whose exact derivative is not finite is replaced by a
+        forward difference, as ``jac`` does: a reaction order declared as a
+        parameter, with the species at zero, gives 0 times infinity.
+        """
+        arguments = self._arguments(time, states, params)
+
+        if self._jac_params is None:
+            self._jac_params = self._jax.jit(
+                self._jax.jacfwd(self._rhs, argnums=3))
+
+        jacobian = np.array(self._jac_params(*arguments), dtype=float)
+        bad = np.flatnonzero(~np.isfinite(jacobian).all(axis=0))
+
+        if bad.size:
+            values = arguments[3].copy()
+            base = self._rates(time, states, values)
+
+            for column in bad:
+                step = self._difference_step(values[column])
+                shifted = values.copy()
+                shifted[column] += step
+                jacobian[:, column] = (self._rates(time, states, shifted)
+                                       - base) / step
+
+        return jacobian
+
+    def _parameter_directions(self, free_index):
+        """
+        Return unit directions along the free inputs.
+
+        Parameters
+        ----------
+        free_index : array-like of int
+            Positions of the free parameters in ``parameter_values``.
+
+        Returns
+        -------
+        numpy.ndarray
+            Shape ``(len(free_index), parameter_values.size)``, one row of
+            the identity per free parameter [-]; kept for the next call.
+        """
+        key = tuple(int(index) for index in free_index)
+
+        if key not in self._directions:
+            self._directions[key] = np.ascontiguousarray(
+                np.eye(self.parameter_values.size)[list(key)])
+
+        return self._directions[key]
+
+    def tangents(self, time, states, state_directions, parameter_directions,
+                 params=None):
+        """
+        Return the rates' derivatives along pairs of directions, exactly.
+
+        Parameters
+        ----------
+        time : float
+            Time [s].
+        states : array-like
+            Solver states, shape ``(n_states,)``, each in its own units.
+        state_directions : array-like
+            Shape ``(n_states, k)``: column j moves every state, in its own
+            units per unit of the direction.
+        parameter_directions : array-like
+            Shape ``(k, parameter_values.size)``: row j moves every input,
+            in its own units per unit of the direction.
+        params : array-like, optional
+            Every input, as ``rhs`` takes it.
+
+        Returns
+        -------
+        numpy.ndarray
+            Shape ``(n_states, k)``: column j is d(rhs)/d(states) times
+            column j of ``state_directions`` plus d(rhs)/d(inputs) times row
+            j of ``parameter_directions``, in the states' units per second
+            per unit of the direction.
+
+        Notes
+        -----
+        One forward-mode derivative per column, mapped over the columns in
+        one compiled call; neither Jacobian is formed. Where a result is not
+        finite (see ``jac``), the Jacobians with their non-finite columns
+        replaced are used instead.
+        """
+        if self._tangents is None:
+            self._tangents = _tangent_function(self._jax, self._rhs)
+
+        state_directions = np.ascontiguousarray(
+            np.reshape(state_directions, (self.n_states, -1)),
+            dtype=np.float64)
+        parameter_directions = np.ascontiguousarray(
+            np.reshape(parameter_directions, (state_directions.shape[1], -1)),
+            dtype=np.float64)
+        arguments = self._arguments(time, states, params)
+
+        self.counts['sens'] += 1
+
+        out = np.array(self._tangents(*arguments, state_directions,
+                                      parameter_directions), dtype=float)
+
+        if not np.isfinite(out).all():
+            values = arguments[3]
+            out = (self._jacobian(time, states, values)[0] @ state_directions
+                   + self.jac_params(time, states, values)
+                   @ parameter_directions.T)
+
+        return out
+
+    def sens_rhs(self, time, states, sens, free_index, params=None):
+        """
+        Return the right-hand side of the forward sensitivity equations.
+
+        Parameters
+        ----------
+        time : float
+            Time [s].
+        states : array-like
+            Solver states, shape ``(n_states,)``, each in its own units.
+        sens : array-like
+            Shape ``(n_states, len(free_index))``: d(states)/d(free
+            parameters), each in its state's units per unit of its
+            parameter.
+        free_index : array-like of int
+            Positions of the free parameters in ``parameter_values``.
+        params : array-like, optional
+            Every input, as ``rhs`` takes it.
+
+        Returns
+        -------
+        numpy.ndarray
+            Shape ``(n_states, len(free_index))``: d(rhs)/d(states) @ sens +
+            d(rhs)/d(params)[:, free_index], exact, in the states' units per
+            second per unit of each parameter.
+        """
+        return self.tangents(time, states, sens,
+                             self._parameter_directions(free_index), params)
 
     def casadi_function(self, name="pharmapy_rhs"):
         """
@@ -1275,6 +1508,426 @@ class TracedModel:
                            self.allow_hidden_state)
 
 
+# ---------------------------------------------------------------------
+# Sensitivities: derivatives of compiled functions
+# ---------------------------------------------------------------------
+
+def _tangent_function(jax, compiled, primal=False):
+    """
+    Compile the derivatives of a function along pairs of directions.
+
+    Parameters
+    ----------
+    jax : module
+        JAX.
+    compiled : callable
+        Compiled ``f(time, states, inputs, params)``, as
+        ``TracedModel._rhs``.
+    primal : bool, optional
+        Also return ``f`` itself.
+
+    Returns
+    -------
+    callable
+        Compiled ``tangents(time, states, inputs, params, dy, dp)``. Column
+        j of its result is df/dy @ dy[:, j] + df/dp @ dp[j], one
+        forward-mode derivative per column, mapped over the columns, in the
+        units of f per unit of the direction. With ``primal``, the pair
+        ``(f, tangents)``.
+    """
+
+    def tangents(time, states, inputs, params, dy, dp):
+        """Return the derivatives of f along each pair (dy[:, j], dp[j])."""
+
+        def column(state_direction, parameter_direction):
+            """Return the derivative of f along one pair of directions."""
+            return jax.jvp(
+                lambda moved_states, moved_params: compiled(
+                    time, moved_states, inputs, moved_params),
+                (states, params),
+                (state_direction, parameter_direction))[1]
+
+        mapped = jax.vmap(column, in_axes=(1, 0), out_axes=-1)(dy, dp)
+
+        if primal:
+            return compiled(time, states, inputs, params), mapped
+
+        return mapped
+
+    return jax.jit(tangents)
+
+
+class _Recording:
+    """
+    A function of a copy of a unit, recorded and compiled.
+
+    The steps 2 to 4 of ``TracedModel``, for another function of the unit
+    than its right-hand side: its output states (``TracedOutputs``) or an
+    event function (``TracedEvents``). Each recording runs through copies of
+    its own and takes the model's inputs.
+
+    Parameters
+    ----------
+    model : TracedModel
+        The compiled model; its copies and inputs are used.
+    unit : MultiPhaseVessel
+        Unit to copy.
+    function : callable
+        ``function(copied, time, states)``, returning an array.
+    time : float
+        Time [s] to record at.
+    states : array-like
+        Solver states at ``time``, each in its own units.
+
+    Attributes
+    ----------
+    compiled : callable
+        Compiled ``f(time, states, inputs, params)``.
+    input_shapes : list of tuple
+        Shapes of the values of the functions of time the trace could not
+        follow, which are inputs of ``compiled``.
+    traces : int
+        How often ``function`` was recorded; always 1.
+    """
+
+    def __init__(self, model, unit, function, time, states):
+        jax = model._jax
+        self.model = model
+        self.traces = 0
+        self.time_functions = []
+        self._assigned = None
+
+        start = _time_argument(time)
+        states = _vector_argument(states)
+        recorded = []
+        copied, bound = model._copy(unit)
+
+        with xp.tracing_at(float(time)):
+            jax.eval_shape(
+                lambda *args: model._record(copied, bound, function, *args,
+                                            record=recorded)[0],
+                start, states, model.parameter_values)
+
+        self.input_shapes = [shape for shapes in recorded
+                             for shape in shapes]
+        copied, bound = model._copy(unit)
+
+        def recorded_function(time, states, inputs, params):
+            """Run ``function`` on the copy while JAX records it."""
+            self.traces += 1
+
+            if self.traces > 1:
+                raise RuntimeError(
+                    "A compiled function of the unit was traced a second "
+                    "time; call it with the arguments TracedModel builds.")
+
+            values, context = model._record(copied, bound, function, time,
+                                            states, params, supply=inputs)
+
+            if context.used != len(inputs):
+                raise RuntimeError(
+                    "The trace met different functions of time the second "
+                    "time through, so they cannot be passed in as inputs.")
+
+            self.time_functions = context.functions
+
+            return values
+
+        self.compiled = jax.jit(recorded_function)
+        placeholder = [np.zeros(shape) for shape in self.input_shapes]
+
+        with xp.tracing_at(float(time)):
+            self.compiled(start, states, placeholder,
+                          model.parameter_values).block_until_ready()
+
+        self._bound = bound
+
+    def inputs(self, time):
+        """
+        Evaluate the functions of time the trace could not follow.
+
+        Parameters
+        ----------
+        time : float
+            Time [s].
+
+        Returns
+        -------
+        list of numpy.ndarray
+            Their values, in the order ``compiled`` takes them.
+
+        Notes
+        -----
+        They belong to this recording's copy and may read declared
+        parameters, so the copy is given the model's current values first
+        when they changed.
+        """
+        values = self.model.parameter_values
+
+        if self.time_functions and (self._assigned is None or
+                                    not np.array_equal(values,
+                                                       self._assigned)):
+            self._bound.assign(values)
+            self._assigned = values.copy()
+
+        inputs = []
+
+        for function in self.time_functions:
+            leaves, _ = xp._flatten(function(float(time)))
+            inputs += [np.asarray(leaf, dtype=np.float64) for leaf in leaves]
+
+        return inputs
+
+
+class TracedOutputs:
+    """
+    The output states of a unit compiled, with their sensitivities.
+
+    What is measured is mostly an output state, such as a concentration, the
+    volume or the supersaturation, computed from the solver states by the
+    replay (``MultiPhaseVessel.output_states_at``). Its sensitivity to a
+    parameter is dh/dy S + dh/dp, which this gives exactly.
+
+    Parameters
+    ----------
+    model : TracedModel
+        The compiled model of the unit; its inputs are those of the outputs.
+    unit : MultiPhaseVessel
+        The unit, as it is after a solve.
+    time : float
+        A time of the solve [s].
+    states : array-like
+        Solver states at ``time``, each in its own units.
+
+    Attributes
+    ----------
+    model : TracedModel
+        The model it was compiled with.
+    layout : list of tuple
+        ``(StateKey, shape, slice)`` of every output state in the flat
+        vector the compiled function returns.
+
+    Raises
+    ------
+    ImportError
+        If JAX is not installed.
+    """
+
+    def __init__(self, model, unit, time, states):
+        jnp = model._jax.numpy
+        self.model = model
+        states = _vector_argument(states)
+        sample = unit.create_pseudo().output_states_at(
+            float(time), unit.solver_state_collection.unpack(states))
+
+        self.layout = []
+        start = 0
+
+        for key, value in sample.items():
+            shape = np.shape(value)
+            size = int(np.prod(shape, dtype=int))
+            self.layout.append((key, shape, slice(start, start + size)))
+            start += size
+
+        keys = [key for key, _, _ in self.layout]
+
+        def outputs(copied, time, states):
+            """Return the copy's output states as one flat array."""
+            values = copied.output_states_at(
+                time, copied.solver_state_collection.unpack(states))
+
+            return jnp.concatenate([jnp.ravel(jnp.asarray(values[key],
+                                                          dtype=float))
+                                    for key in keys])
+
+        self._recording = _Recording(model, unit, outputs, time, states)
+        self._tangents = _tangent_function(model._jax,
+                                           self._recording.compiled,
+                                           primal=True)
+
+    def evaluate(self, time, states, sens, free_index):
+        """
+        Return the output states and their sensitivities at one point.
+
+        Parameters
+        ----------
+        time : float
+            Time [s].
+        states : array-like
+            Solver states, shape ``(n_states,)``, each in its own units.
+        sens : array-like
+            Shape ``(n_states, len(free_index))``: d(states)/d(free
+            parameters).
+        free_index : array-like of int
+            Positions of the free parameters in the model's inputs.
+
+        Returns
+        -------
+        values : dict
+            ``{StateKey: value}``, each in the units its ``StateVariable``
+            declares.
+        tangents : dict
+            ``{StateKey: array of shape (*shape, len(free_index))}``:
+            dh/dy @ sens + dh/dp[:, free_index], in the output's units per
+            unit of each parameter.
+        """
+        model = self.model
+        sens = np.ascontiguousarray(
+            np.reshape(sens, (model.n_states, -1)), dtype=np.float64)
+        directions = model._parameter_directions(free_index)
+        primal, out = self._tangents(
+            _time_argument(time), _vector_argument(states),
+            self._recording.inputs(time), model.parameter_values, sens,
+            directions)
+        primal = np.array(primal, dtype=float)
+        out = np.array(out, dtype=float)
+        columns = out.shape[-1]
+
+        values = {key: primal[part].reshape(shape)
+                  for key, shape, part in self.layout}
+        tangents = {key: out[part].reshape(shape + (columns,))
+                    for key, shape, part in self.layout}
+
+        return values, tangents
+
+    def along(self, time, solver_states, sensitivities, free_index):
+        """
+        Return the output states and their sensitivities along a solve.
+
+        Parameters
+        ----------
+        time : array-like
+            Output times [s], shape ``(num_times,)``.
+        solver_states : array-like
+            Shape ``(num_times, n_states)``, each in its own units.
+        sensitivities : array-like
+            Shape ``(num_times, n_states, len(free_index))``.
+        free_index : array-like of int
+            Positions of the free parameters in the model's inputs.
+
+        Returns
+        -------
+        values : dict
+            ``{StateKey: array of shape (num_times, *shape)}``.
+        tangents : dict
+            ``{StateKey: array of shape (num_times, *shape,
+            len(free_index))}``; see ``evaluate``.
+        """
+        rows = [self.evaluate(when, states, sens, free_index)
+                for when, states, sens in zip(time, solver_states,
+                                              sensitivities)]
+        keys = [key for key, _, _ in self.layout]
+
+        return ({key: np.stack([row[0][key] for row in rows])
+                 for key in keys},
+                {key: np.stack([row[1][key] for row in rows])
+                 for key in keys})
+
+
+class TracedEvents:
+    """
+    One event function of a unit compiled, with its exact gradient.
+
+    For the jump of the sensitivities at an event whose rates jump
+    (``StateEvent.continuous_rates`` False): the event time tau moves with a
+    parameter by dtau/dp = -(g_y s + g_p) / (g_t + g_y f), which needs the
+    exact derivatives of the event function g.
+
+    Parameters
+    ----------
+    model : TracedModel
+        The compiled model of the unit; its inputs are those of g.
+    unit : MultiPhaseVessel
+        The unit being solved.
+    index : int
+        Position of the event in ``unit.compiled_events``.
+    time : float
+        Time of the event [s].
+    states : array-like
+        Solver states there, each in its own units.
+
+    Attributes
+    ----------
+    model : TracedModel
+        The model it was compiled with.
+
+    Raises
+    ------
+    PharmaPyNonImplementedError
+        If the event function cannot be traced, or reads a function of time
+        the trace cannot follow, whose derivative by the time is not known.
+    """
+
+    def __init__(self, model, unit, index, time, states):
+        jax = model._jax
+        self.model = model
+        name = unit.compiled_events[index].name
+
+        def event(copied, time, states):
+            """Return the copy's event function, its own closure's."""
+            # The unit's events are closures over the unit's objects; the
+            # copy's own read the copy's, which hold the traced inputs.
+            function = copied.get_events()[index].function
+            completed = copied.complete_state(
+                copied.solver_state_collection.unpack(states), time)
+            copied.update_phases_from_state(completed)
+
+            return jax.numpy.reshape(
+                jax.numpy.asarray(function(time, completed, copied),
+                                  dtype=float), ())
+
+        try:
+            self._recording = _Recording(model, unit, event, time, states)
+        except jax.errors.JAXTypeError as error:
+            raise PharmaPyNonImplementedError(
+                f"The function of event {name!r} cannot be traced, and the "
+                "rates jump there (continuous_rates=False), so the jump of "
+                "the sensitivities needs its exact derivatives. Write it "
+                "with np.as_float and np.where (AGENTS.md, 'Traceable "
+                "right-hand-side code'), or declare continuous_rates=True "
+                "if the rates do not jump there.") from error
+
+        if self._recording.input_shapes:
+            raise PharmaPyNonImplementedError(
+                f"The function of event {name!r} reads a function of time "
+                "that a trace cannot follow, so its derivative by the time, "
+                "which the jump of the sensitivities at this event needs, is "
+                "not known. Write that function of time as arithmetic a "
+                "trace can follow, or declare continuous_rates=True if the "
+                "rates do not jump there.")
+
+        self._gradient = jax.jit(jax.grad(self._recording.compiled,
+                                          argnums=(0, 1, 3)))
+
+    def gradient(self, time, states):
+        """
+        Return the exact derivatives of the event function.
+
+        Parameters
+        ----------
+        time : float
+            Time [s].
+        states : array-like
+            Solver states, shape ``(n_states,)``, each in its own units.
+
+        Returns
+        -------
+        by_time : float
+            dg/dt, in g's units per second.
+        by_states : numpy.ndarray
+            dg/dy, shape ``(n_states,)``, per unit of each state.
+        by_params : numpy.ndarray
+            dg/dp, shape ``(parameter_values.size,)``, per unit of each
+            input.
+        """
+        by_time, by_states, by_params = self._gradient(
+            _time_argument(time), _vector_argument(states), [],
+            self.model.parameter_values)
+
+        return (float(by_time), np.array(by_states, dtype=float),
+                np.array(by_params, dtype=float))
+
+
 def _casadi_rhs(model, name):
     """
     Wrap a compiled model as a CasADi function with its exact Jacobian.
@@ -1463,7 +2116,9 @@ class _CompiledModelBackend:
         The declaration in force.
     compilations : int
         How often a model was compiled. Stays at 1 in a loop that declares
-        what it changes.
+        what it changes, also when it switches sensitivities on and off.
+    outputs : TracedOutputs or None
+        The compiled output states of the last sensitivity solve.
 
     Raises
     ------
@@ -1488,10 +2143,14 @@ class _CompiledModelBackend:
     the model as compiled and only the next one compiles again. Without it,
     nothing is compared during a solve.
 
-    Refused: sensitivities and Jacobian-vector products; algebraic states and
-    recycles, except algebraic ones on a backend that ``supports_algebraic``;
-    and what ``TracedModel`` cannot compile.
+    Refused: sensitivities, except on a backend that
+    ``supports_sensitivities``, and Jacobian-vector products; algebraic
+    states and recycles, except algebraic ones on a backend that
+    ``supports_algebraic``; and what ``TracedModel`` cannot compile.
     """
+
+    # Whether the backend computes sensitivities (eval_sens=True).
+    supports_sensitivities = False
 
     def __init__(self, options=None, check_undeclared=True,
                  allow_hidden_state=False, **kwargs):
@@ -1503,6 +2162,12 @@ class _CompiledModelBackend:
         self.parameters = None
         self.model = None
         self.compilations = 0
+
+        # The compiled replay of the output states and the compiled event
+        # functions, each for one model (``TracedOutputs``,
+        # ``TracedEvents``), built when sensitivities first need them.
+        self.outputs = None
+        self._events = {}
 
         # (runtime, time_grid) while ``solve`` runs, else None.
         self._duration = None
@@ -1535,10 +2200,16 @@ class _CompiledModelBackend:
         """
         name = type(self).__name__
 
-        if eval_sens:
+        if eval_sens and not self.supports_sensitivities:
             raise PharmaPyNonImplementedError(
                 f"{name} does not compute sensitivities yet (eval_sens=True; "
-                "https://github.com/PharmaPy-org/PharmaPy/issues/588).")
+                "https://github.com/PharmaPy-org/PharmaPy/issues/588). Use "
+                "JaxAssimuloBackend, which gives them exactly, or, without "
+                "JAX, AssimuloBackend, which takes them by difference "
+                "quotients and is much slower.")
+
+        if eval_sens:
+            self.check_sensitivity_support(unit)
 
         if jac_v_prod:
             raise PharmaPyNonImplementedError(
@@ -1666,12 +2337,19 @@ class _CompiledModelBackend:
         ----------
         unit, runtime, time_grid, verbose, options, any_event
             As ``IntegratorBackend.solve`` takes them.
-        eval_sens, jac_v_prod : bool, optional
+        eval_sens : bool, optional
+            Compute sensitivities with respect to the free declared
+            parameters, every kinetic parameter when nothing is declared, on
+            a backend that ``supports_sensitivities``; refused elsewhere.
+            Switching it from one solve to the next compiles nothing and
+            resets nothing.
+        jac_v_prod : bool, optional
             Refused when True.
         parameters : PharmaPy.Parameters.Parameters, optional
             Numbers that may change from solve to solve without compiling.
             None keeps the last declaration; ``Parameters()`` drops it.
-            Another declaration compiles a new model.
+            Another declaration compiles a new model; another ``free`` mask
+            does not.
 
         Returns
         -------
@@ -1703,8 +2381,9 @@ class _CompiledModelBackend:
 
         try:
             return super().solve(
-                unit, runtime=runtime, time_grid=time_grid, verbose=verbose,
-                options=options, any_event=any_event)
+                unit, runtime=runtime, time_grid=time_grid,
+                eval_sens=eval_sens, verbose=verbose, options=options,
+                any_event=any_event)
         finally:
             self._duration = None
 
@@ -1996,6 +2675,14 @@ class JaxAssimuloBackend(_CompiledModelBackend, AssimuloBackend):
     linear solver and absolute tolerances are handled by
     ``AssimuloBackend``.
 
+    Sensitivities (``eval_sens=True``) are CVODES's forward sensitivities
+    with an exact right-hand side (``TracedModel.sens_rhs``), with respect
+    to the free declared parameters, every kinetic parameter when nothing
+    is declared. The output states' sensitivities come from their compiled
+    replay (``TracedOutputs``). Across an event whose rates are continuous
+    (``StateEvent.continuous_rates``) they are carried unchanged; across
+    another they jump by (f- - f+) dtau/dp (``_jump``).
+
     Parameters
     ----------
     options : dict, optional
@@ -2009,6 +2696,60 @@ class JaxAssimuloBackend(_CompiledModelBackend, AssimuloBackend):
         ``_CompiledModelBackend``.
     """
 
+    supports_sensitivities = True
+    exact_sensitivities = True
+
+    def check_sensitivity_support(self, unit):
+        """
+        Refuse sensitivities this backend cannot take for a unit.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            The unit, after ``compile_structure()``.
+
+        Raises
+        ------
+        PharmaPyNonImplementedError
+            For event handling of the unit's own (a ``handle_event`` of its
+            own or an event callback), which may change a free parameter in
+            the middle of a solve, where CVODES keeps its own copy; and for
+            an event of a ConcurrentVessel's member whose rates jump, whose
+            event function is not compiled.
+        """
+        from PharmaPy.ConcurrentVessel import ConcurrentVessel
+
+        found = _own_event_handlers(unit)
+
+        for event in unit.compiled_events:
+            if (getattr(event, 'callbakc', None) is not None
+                    or getattr(event, 'callback', None) is not None):
+                found.append(f"the callback of event {event.name!r}")
+
+        if found:
+            raise PharmaPyNonImplementedError(
+                f"This {type(unit).__name__} handles events in its own way "
+                f"({', '.join(found)}), and sensitivities (eval_sens=True) "
+                "are refused with that: a handler may change a free "
+                "parameter in the middle of a solve, where CVODES keeps its "
+                "own copy of the parameters.")
+
+        if not isinstance(unit, ConcurrentVessel):
+            return
+
+        jumping = [event.name for event in unit.compiled_events
+                   if not getattr(event, 'continuous_rates', False)]
+
+        if jumping:
+            raise PharmaPyNonImplementedError(
+                f"The rates jump at the events {jumping} of members of this "
+                "ConcurrentVessel (StateEvent.continuous_rates is False), "
+                "and the jump of the sensitivities there needs the event "
+                "functions of the coupled system compiled, which they are "
+                "not yet. Solve the member on its own for its sensitivities, "
+                "or declare continuous_rates=True on an event whose rates "
+                "do not jump.")
+
     def set_ode_problem(self, unit, states_init):
         """
         Build the Assimulo problem, with the exact Jacobian.
@@ -2020,6 +2761,10 @@ class JaxAssimuloBackend(_CompiledModelBackend, AssimuloBackend):
         states_init : numpy.ndarray
             Solver states at the start, each in its own units.
         """
+        if self.eval_sens:
+            self._set_sensitivity_problem(unit, states_init)
+            return
+
         super().set_ode_problem(unit, states_init)
 
         def jac(time, states, sw=None):
@@ -2038,6 +2783,461 @@ class JaxAssimuloBackend(_CompiledModelBackend, AssimuloBackend):
                 self._after_event(unit, solver.t, solver.y)
 
             self._problem.handle_event = handled
+
+    def _set_sensitivity_problem(self, unit, states_init):
+        """
+        Build the Assimulo problem with the exact sensitivity equations.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            Unit to integrate, at its start time.
+        states_init : numpy.ndarray
+            Solver states at the start, each in its own units.
+
+        Notes
+        -----
+        The problem has the free parameters as ``p0``, and CVode passes
+        them to every callback: positionally as ``(t, y, p)`` without
+        switches, by keyword as ``(t, y, sw=, p=)`` with them. They are the
+        free entries of the compiled model's inputs, whose other entries
+        keep the values ``refresh_parameters`` last read. The callbacks
+        look the model up at each call, so a model compiled again takes
+        over in place.
+        """
+        backend = self
+        free = self.parameters.free_index
+        settings = {"p0": self.parameters.free_values()}
+        events = unit.compiled_events
+
+        if events:
+            settings["sw0"] = [True] * len(events)
+
+        def full(p):
+            """Return every input, with the free ones from CVODES's p."""
+            values = backend.model.parameter_values.copy()
+
+            if p is not None:
+                values[free] = p
+
+            return values
+
+        def rhs(time, states, p=None, sw=None):
+            """Return the rates [state units/s]; ``sw`` is unused."""
+            return backend.model.rhs(time, states, full(p))
+
+        def jac(time, states, p=None, sw=None):
+            """Return d rates / d states; ``sw`` is unused."""
+            return backend.model.jac(time, states, full(p))
+
+        def rhs_sens(time, states, sens, p=None, sw=None):
+            """Return the sensitivities' rates; ``sw`` is unused."""
+            return backend.model.sens_rhs(time, states, sens, free, full(p))
+
+        problem = Explicit_Problem(rhs, states_init, t0=unit.elapsed_time,
+                                   **settings)
+        problem.jac = jac
+        problem.rhs_sens = rhs_sens
+
+        if events:
+            attach_assimulo_events(
+                problem, unit, carry_sensitivities=True,
+                jump=lambda solver, flags, carried: backend._jump(
+                    unit, solver, flags, carried))
+            handle = problem.handle_event
+
+            def handled(solver, event_info):
+                """Handle a located event, then update the compiled model."""
+                handle(solver, event_info)
+                backend._after_event(unit, solver.t, solver.y)
+
+            problem.handle_event = handled
+
+        self._problem = problem
+        self._sensitivity_layout = self._layout()
+
+    def _jump(self, unit, solver, flags, carried):
+        """
+        Return the sensitivities after an event, from those before it.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel
+            The unit being solved.
+        solver : CVode
+            The solver, stopped at the event.
+        flags : sequence of int
+            Assimulo's event flags: +1 where an event function rose through
+            zero, -1 where it fell, 0 elsewhere.
+        carried : numpy.ndarray
+            Sensitivities just before the event, shape ``(free parameters,
+            states)``, each in its state's units per unit of its parameter.
+
+        Returns
+        -------
+        numpy.ndarray
+            The same, just after the event.
+
+        Raises
+        ------
+        PharmaPyNonImplementedError
+            If the rates jump at more than one of the events located, or the
+            event function crosses zero without a slope along the
+            trajectory, or cannot be compiled (``TracedEvents``).
+
+        Notes
+        -----
+        Where every event located is declared ``continuous_rates``, the
+        sensitivities are carried unchanged. Otherwise the event time tau
+        moves with the parameters by dtau/dp = -(g_y s- + g_p) / (g_t + g_y
+        f-), with g the event function, s- the sensitivities and f- the
+        rates before the event, and the states then carry the difference of
+        the rates on the two sides: s+ = s- + (f- - f+) dtau/dp. The
+        derivatives of g are exact (``TracedEvents``). f- and f+ are the
+        compiled rates at points of the trajectory just before and just
+        after the surface (``_side``), within 100 roundings of the time,
+        where CVode locates the event.
+
+        Costs two evaluations of the compiled rates, a few of the event
+        functions and one of g's gradient; the first event of each kind
+        compiles g, once per model.
+        """
+        events = unit.compiled_events
+        jumping = [index for index, flag in enumerate(flags)
+                   if flag and not getattr(events[index], 'continuous_rates',
+                                           False)]
+
+        if not jumping:
+            return carried
+
+        time = float(solver.t)  # [s]
+
+        if len(jumping) > 1:
+            names = [events[index].name for index in jumping]
+            raise PharmaPyNonImplementedError(
+                f"The events {names} were located at once at t={time:g} s, "
+                "and the rates jump at each (StateEvent.continuous_rates is "
+                "False). The jump of the sensitivities is known for one such "
+                "event at a time.")
+
+        index = jumping[0]
+        name = events[index].name
+        rising = flags[index] > 0
+        model = self.model
+        states = np.array(solver.y, dtype=float)
+
+        traced = self._events.get(index)
+
+        if traced is None or traced.model is not model:
+            traced = TracedEvents(model, unit, index, time, states)
+            self._events[index] = traced
+
+        by_time, by_states, by_params = traced.gradient(time, states)
+
+        # The rounding of g at the event, from the size of its terms to
+        # first order, n roundings of their sum for n terms [g units]: on a
+        # point nearer the surface the compiled rates may take the other
+        # side than g evaluated on the unit, as an outlet that opens at a
+        # target volume did.
+        values = model.parameter_values
+        rounding = ((states.size + values.size + 1) * np.finfo(float).eps
+                    * (abs(by_time * time) + np.sum(np.abs(by_states * states))
+                       + np.sum(np.abs(by_params * values))))
+
+        before = model._rates(*self._side(unit, solver, index, rising,
+                                          rounding, after=False))  # [units/s]
+
+        # g along the trajectory before the event, and the size of its
+        # terms, against which rounding is judged [g units/s].
+        speed = by_time + by_states @ before
+        terms = abs(by_time) + np.sum(np.abs(by_states * before))
+
+        if not abs(speed) > states.size * np.finfo(float).eps * terms:
+            raise PharmaPyNonImplementedError(
+                f"Event {name!r} crosses zero at t={time:g} s without a "
+                f"slope along the trajectory (dg/dt = {speed:.3g}): its time "
+                "does not move smoothly with the parameters, so the jump of "
+                "the sensitivities is not defined there. Declare "
+                "continuous_rates=True on the event if the rates do not jump "
+                "at it.")
+
+        # The point after is reached along the rates before, which cross the
+        # surface (just checked). The rates after may run along it, as in a
+        # tank whose outlet, once open, passes exactly its feed.
+        after = model._rates(*self._side(unit, solver, index, rising,
+                                         rounding, after=True,
+                                         rates=before))  # [units/s]
+
+        free = self.parameters.free_index
+        moves = -(carried @ by_states + by_params[free]) / speed  # [s/unit]
+
+        return carried + np.outer(moves, before - after)
+
+    def _side(self, unit, solver, index, rising, rounding, after,
+              rates=None):
+        """
+        Return a point of the trajectory on one side of an event's surface.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel
+            The unit being solved.
+        solver : CVode
+            The solver, stopped at the event.
+        index : int
+            Position of the event in ``unit.compiled_events``.
+        rising : bool
+            Whether the event function rose through zero.
+        rounding : float
+            The rounding of the event function at the event, in its units:
+            the point is farther from the surface than that.
+        after : bool
+            The side after the event, else the one before.
+        rates : numpy.ndarray, optional
+            Rates just before the event, in the states' units per second,
+            along which the point after is moved across the surface. Needed
+            when ``after`` is True.
+
+        Returns
+        -------
+        time : float
+            Time of the point [s].
+        states : numpy.ndarray
+            Solver states there, each in its own units.
+
+        Raises
+        ------
+        PharmaPyNonImplementedError
+            If no point within ``2**SIDE_TRIES`` root tolerances of the
+            event is on that side.
+
+        Notes
+        -----
+        CVode places the event within ``ROOT_TIME_ROUNDINGS`` roundings of
+        the larger of the time and the last step, its root tolerance, and
+        usually on the far side. The point before is interpolated back by
+        that tolerance; the point after is the event itself, or, while it
+        is still on the near side, the state moved on by the tolerance
+        along the rates before the event. Those cross the surface. The
+        rates at the event itself would not do: the compiled model may put
+        it on either side, and the rates after may run along the surface.
+        The step doubles until the event function, evaluated on the unit,
+        has the sign of that side and is larger than its rounding.
+        """
+        time = float(solver.t)  # [s]
+        states = np.array(solver.y, dtype=float)
+        sign = 1.0 if rising == after else -1.0
+        step = (ROOT_TIME_ROUNDINGS * np.finfo(float).eps
+                * max(abs(time), abs(solver.get_last_step())))  # [s]
+
+        if (after and sign * unit.evaluate_events(time, states)[index]
+                > rounding):
+            return time, states
+
+        for _ in range(SIDE_TRIES):
+            if after:
+                point = (time + step, states + step * rates)
+            else:
+                point = (time - step,
+                         np.array(solver.interpolate(time - step, 0),
+                                  dtype=float))
+
+            if sign * unit.evaluate_events(*point)[index] > rounding:
+                return point
+
+            step *= 2.0
+
+        raise PharmaPyNonImplementedError(
+            f"No point of the trajectory within {step:.3g} s of the event "
+            f"{unit.compiled_events[index].name!r} at t={time:g} s lies "
+            f"{'after' if after else 'before'} it, so the rates on that "
+            "side, which the jump of the sensitivities needs, are not "
+            "known.")
+
+    def output_tangents(self, unit):
+        """
+        Return how the output states move along the sensitivities.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            The unit solved.
+
+        Returns
+        -------
+        callable or None
+            As ``MultiPhaseVessel.retrieve_sensitivities`` takes it, from
+            the compiled replay (``TracedOutputs``). None for a
+            ConcurrentVessel, whose members' output states get none.
+
+        Warns
+        -----
+        RuntimeWarning
+            For a unit whose output states cannot be compiled yet, such as
+            QMOM's (issue 603): they then get no sensitivities.
+        """
+        from PharmaPy.ConcurrentVessel import ConcurrentVessel
+        from PharmaPy.Mechanisms import QMOMPopulationBalance
+
+        if isinstance(unit, ConcurrentVessel):
+            return None
+
+        qmom = [type(mechanism).__name__ for mechanism
+                in unit.iter_mechanisms()
+                if isinstance(mechanism, QMOMPopulationBalance)]
+
+        if qmom:
+            return self._no_output_tangents(
+                unit, f"the moment inversion of {qmom} cannot be compiled "
+                "yet (https://github.com/PharmaPy-org/PharmaPy/issues/603)")
+
+        backend = self
+
+        def tangents(time, solver_states, sensitivities, values):
+            """Return the output states' tangents along the solve."""
+            free = backend.parameters.free_index
+
+            try:
+                outputs = backend._outputs_for(unit, time[0],
+                                               solver_states[0])
+            except backend.model._jax.errors.JAXTypeError as error:
+                return backend._no_output_tangents(unit, str(error))(
+                    time, solver_states, sensitivities, values)
+
+            primal, fields = outputs.along(time, solver_states,
+                                           sensitivities, free)
+            problem = _replay_gap(unit, time, primal)
+
+            if problem is not None:
+                warnings.warn(
+                    f"The compiled output states of this "
+                    f"{type(unit).__name__} differ from its replay: "
+                    f"{problem}. A number they read that is not declared "
+                    "has changed; they are compiled again. Declare it "
+                    "(PharmaPy.Parameters) to change it without compiling.",
+                    RuntimeWarning, stacklevel=5)
+                backend.outputs = TracedOutputs(
+                    backend.model, unit, time[0], solver_states[0])
+                _, fields = backend.outputs.along(time, solver_states,
+                                                  sensitivities, free)
+
+            return fields
+
+        return tangents
+
+    def _outputs_for(self, unit, time, states):
+        """
+        Return the compiled output states for the current model.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel
+            The unit solved.
+        time : float
+            A time of the solve [s].
+        states : numpy.ndarray
+            Solver states at ``time``, each in its own units.
+
+        Returns
+        -------
+        TracedOutputs
+            Kept, and compiled again when the model is.
+        """
+        if self.outputs is None or self.outputs.model is not self.model:
+            self.outputs = TracedOutputs(self.model, unit, time, states)
+
+        return self.outputs
+
+    @staticmethod
+    def _no_output_tangents(unit, reason):
+        """
+        Warn that the output states get no sensitivities.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel
+            The unit solved.
+        reason : str
+            Why.
+
+        Returns
+        -------
+        callable
+            Tangents that give no output state.
+
+        Warns
+        -----
+        RuntimeWarning
+            Naming the output states that get none, and why.
+        """
+        names = [unit.output_state_collection.format_key(key)
+                 for key in unit.output_state_collection.states]
+
+        warnings.warn(
+            f"The output states {names} of this {type(unit).__name__} get "
+            f"no sensitivities, only its solver states: {reason}.",
+            RuntimeWarning, stacklevel=5)
+
+        return lambda time, solver_states, sensitivities, values: {}
+
+
+def _replay_gap(unit, time, compiled):
+    """
+    Compare the compiled output states with the unit's replay.
+
+    Parameters
+    ----------
+    unit : MultiPhaseVessel
+        The unit, with its result of the solve.
+    time : numpy.ndarray
+        Output times of the solve [s], shape ``(num_times,)``.
+    compiled : dict
+        ``{StateKey: array of shape (num_times, *shape)}``, from
+        ``TracedOutputs.along``.
+
+    Returns
+    -------
+    str or None
+        None when every value agrees with the replay's to ``MATCH_RTOL`` of
+        itself plus of the largest value of its output over the solve;
+        otherwise where they differ most.
+
+    Notes
+    -----
+    The points of located events, which a solve reports more than once,
+    are left out: they lie on a switching surface, where the two can take
+    different branches by rounding alone, such as an outlet that opens at a
+    target volume.
+    """
+    worst, problem = 1.0, None
+    times, counts = np.unique(time, return_counts=True)
+    kept = ~np.isin(time, times[counts > 1])
+
+    if not kept.any():
+        return None
+
+    for key, values in compiled.items():
+        name = unit.output_state_collection.format_key(key)
+        replay = np.asarray(getattr(unit.result, name), dtype=float)
+        values = np.reshape(values, replay.shape)[kept]
+        replay = replay[kept]
+        scale = np.max(np.abs(replay[np.isfinite(replay)]), initial=0.0)
+        allowed = MATCH_RTOL * (np.abs(replay) + scale)
+        gap = np.abs(values - replay)
+        same = (values == replay) | (np.isnan(values) & np.isnan(replay))
+
+        with np.errstate(divide='ignore', invalid='ignore'):
+            excess = np.where(same, 0.0, gap / allowed)  # [-]
+
+        excess = np.where(np.isnan(excess), np.inf, excess)
+        place = np.unravel_index(int(np.argmax(excess)), excess.shape)
+
+        if excess[place] > worst:
+            worst = float(excess[place])
+            problem = (f"{name}{list(place)} is {replay[place]:.6g} in the "
+                       f"replay and {values[place]:.6g} compiled")
+
+    return problem
 
 
 # ---------------------------------------------------------------------

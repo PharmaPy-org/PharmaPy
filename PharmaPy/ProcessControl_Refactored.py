@@ -814,9 +814,11 @@ class DefaultContinuousVesselVolume(Controller):
             resolved_inlets = unit.resolve_current_inlets(
                 time, completed_state)
 
-            return float(self.requested_outlet_flow(unit, resolved_inlets,
-                                                    completed_state))
+            return np.as_float(self.requested_outlet_flow(
+                unit, resolved_inlets, completed_state))
 
+        # The floor passes the requested flow through zero continuously, so
+        # the rates are continuous across the surface.
         return [
             StateEvent(
                 name="outlet_flow_sign",
@@ -824,6 +826,7 @@ class DefaultContinuousVesselVolume(Controller):
                 direction=0,
                 terminal=False,
                 source=self,
+                continuous_rates=True,
             )
         ]
 
@@ -2023,9 +2026,24 @@ class TankLevelController(Controller):
         ] = outlet_flow
 
     def get_events(self, unit):
+        """
+        Switching surface of the outlet: the volume at its target.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel
+            Vessel this controller drives.
+
+        Returns
+        -------
+        list of StateEvent
+            ``tank_level``, whose function returns the volume minus
+            ``target_volume`` [m**3]. The outlet switches from no flow to the
+            feed's there, so the rates jump: ``continuous_rates`` is False.
+        """
 
         def level_crossing(time, completed_state, unit):
-            return float(unit.Phases.vol) - self.target_volume
+            return np.as_float(unit.Phases.vol) - self.target_volume
 
         return [
             StateEvent(

@@ -566,6 +566,33 @@ class PhaseStateCollection:
 
 @dataclass
 class StateEvent:
+    """
+    A switching surface of a vessel: where an event function crosses zero.
+
+    Attributes
+    ----------
+    name : str
+        Name of the event.
+    function : callable
+        ``function(time, completed_state, unit)`` returns a number whose
+        sign changes at the surface, in any units; ``evaluate_events`` has
+        updated the vessel's phases to the point before calling it.
+    direction : int
+        0 for both directions of crossing; kept for the event contract.
+    terminal : bool
+        Whether the run ends at the event.
+    source : object
+        What declared the event, such as a controller or a mechanism.
+    callbakc : object
+        Spelled so; nothing calls it yet.
+    continuous_rates : bool
+        Whether the right-hand side is continuous across the surface, as
+        where every rate that switches there passes through zero. Default
+        False. Sensitivities are then carried across the event unchanged;
+        otherwise they jump by (f- - f+) dtau/dp, which needs the event
+        function's exact derivatives (``JaxAssimuloBackend``), and the other
+        backends refuse sensitivities across it.
+    """
 
     name: str
     function: Callable
@@ -573,3 +600,4 @@ class StateEvent:
     terminal: bool = False
     source: Any = None
     callbakc: Any = None
+    continuous_rates: bool = False
