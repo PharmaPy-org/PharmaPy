@@ -1659,17 +1659,17 @@ def _inventory_rates(
     # Otherwise roundoff supply/uptake imbalance repeatedly releases an
     # empty pool and exposes the discontinuous unconstrained kinetics.
     boundary = constrained[states[constrained] <= .5 * boundary_tolerance[constrained]]
-    evaluation_state = states.copy()
+    evaluation_state = states.copy()  # [state units]
     evaluation_state[boundary] = 0.0
     # SciPy retains derivatives across calls; the native vessel reuses its buffer.
-    values = unit.unit_model(time, evaluation_state, limiter_dt=0.0).copy()
+    values = unit.unit_model(time, evaluation_state, limiter_dt=0.0).copy()  # [state units/s]
     replenishing = boundary[(states[boundary] > 0.0)
                              & (values[boundary] > rate_tolerance[boundary])]
     if replenishing.size:
         # A real source may balance uptake below the boundary tolerance.
         # Snapping that positive pool to zero creates an artificial switch.
         evaluation_state[replenishing] = states[replenishing]
-        values = unit.unit_model(time, evaluation_state, limiter_dt=0.0).copy()
+        values = unit.unit_model(time, evaluation_state, limiter_dt=0.0).copy()  # [state units/s]
     stationary = boundary[abs(values[boundary]) <= rate_tolerance[boundary]]
     values[stationary] = 0.0
     invalid = boundary[(evaluation_state[boundary] == 0.0)
@@ -1806,21 +1806,21 @@ class FixedStepBackend(IntegratorBackend):
         """
         if time_grid is None:
             raise ValueError("FixedStepBackend requires an explicit time_grid")
-        times = np.asarray(time_grid, dtype=float)
+        times = np.asarray(time_grid, dtype=float)  # [s]
         if times.ndim != 1 or len(times) < 2 or np.any(np.diff(times) <= 0):
             raise ValueError("time_grid must be a strictly increasing vector")
-        states = np.empty((len(times), unit.solver_state_collection.dim))
+        states = np.empty((len(times), unit.solver_state_collection.dim))  # [state units by column]
         states[0] = unit.create_solver_init_states()
         constrained = []
         for key, state_slice in unit.solver_state_collection.slices.items():
             if unit.solver_state_collection.states[key].limit_negative_inventory:
                 constrained.extend(range(state_slice.start, state_slice.stop))
-        for index, step in enumerate(np.diff(times)):
+        for index, step in enumerate(np.diff(times)):  # [s]
             for process in unit.intraphase_processes:
                 prepare = getattr(process.mechanism, "prepare_step", None)
                 if prepare is not None:
                     prepare(step)
-            rates = unit.unit_model(times[index], states[index], limiter_dt=step)
+            rates = unit.unit_model(times[index], states[index], limiter_dt=step)  # [state units/s]
             states[index + 1] = states[index] + step * rates
             if constrained and np.any(states[index + 1, constrained] < -1e-12):
                 raise RuntimeError(
@@ -2576,7 +2576,7 @@ class ScipyBackend(IntegratorBackend):
             event = partial(_inventory_boundary, position=position,
                             boundary_tolerance=boundaries["boundary_tolerance"])
             event.terminal = True
-            event.direction = -1.0
+            event.direction = -1.0  # [-]
             events.append(event)
         return positions, events
 
@@ -2667,7 +2667,7 @@ class ScipyBackend(IntegratorBackend):
                 any_event,
             )
 
-            limiter = {"limiter_dt": 0.0} if self.inventory_boundaries else {}
+            limiter = {"limiter_dt": 0.0} if self.inventory_boundaries else {}  # [s]
             unit.derivatives = np.array(
                 unit.unit_model(time=unit.elapsed_time, states=states_init,
                                 **limiter),
@@ -2870,7 +2870,7 @@ class ScipyBackend(IntegratorBackend):
                         "the segment started from."
                     )
                 position = depletion_positions[index - len(self._events)]
-                event_states = np.array(event_states, dtype=float)
+                event_states = np.array(event_states, dtype=float)  # [state units]
                 event_states[position] = 0.0
                 boundaries["active"].add(position)
                 self._event_log.append((event_time, position, "depletion", ()))
