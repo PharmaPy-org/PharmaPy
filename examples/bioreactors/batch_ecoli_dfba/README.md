@@ -1,20 +1,11 @@
 # Native E. coli batch dFBA
 
-Reproduces the qualitative diauxic-growth behavior reported by Mahadevan et al.
-(2002) using a native `LiquidPhase`, arbitrary-pathway `PathwayMetabolism`, and
-native `BatchReactor`. All pathway identities, coefficients, constraints, state,
-and transport are declared in `inputs/mechanism.json`; source attribution is
-given in the linked scientific documentation.
-
-Run Steps 1–6 of [workflow.ipynb](workflow.ipynb) for forward simulation.
+This [diauxic growth example](#scientific-source) uses a native `LiquidPhase`,
+`PathwayMetabolism` and `BatchReactor`. The [process input](inputs/mechanism.json)
+defines the pathways, constraints, initial state and transport. The
+[property file](inputs/thermo.json) supplies the liquid properties.
 
 ## Input field guide: reduced-pathway template
-
-Use this runnable example as a starting configuration, not as a universal
-E. coli parameter set. See the [source notes](#scientific-source) for
-literature provenance, reconstruction assumptions, and validation limitations.
-
-Read `inputs/mechanism.json` from top to bottom in setup order:
 
 | Section | Category | What to configure |
 | --- | --- | --- |
@@ -45,13 +36,9 @@ plot, and export. Only `mechanism.json` and `thermo.json` are loaded.
 and `trajectories.svg`. Change `EXPORT_DIR` to preserve earlier files.
 Concentrations use the recorded volume, and feed boundaries retain pre/post rows.
 
-Numerical checks belong to the test suite. Published panels and historical
-comparison figures are excluded. Consult the linked original paper for qualitative
-comparison.
-
 ## Kinetics selection
 
-The shipped empirical uptake capacity is defined in `model.pathways.rule_graph` and connected by a `type: "provider"` constraint. Select its `relationship` and fill the required inputs; constant capacities use a parameter expression. Set `parameters.corrections.theta` to change the optional correction. Native `constant`, `monod`, and `transfer-cap` constraints remain supported; switching back to them also requires removing unused provider bindings. The oxygen transfer cap remains a native constraint.
+The shipped empirical uptake capacity is defined in `model.pathways.rule_graph` and connected by a `type: "provider"` constraint. Select its `relationship` and fill the required inputs; constant capacities use a parameter expression. Native `constant`, `monod`, and `transfer-cap` constraints remain supported; switching back to them also requires removing unused provider bindings. The oxygen transfer cap remains a native constraint.
 
 Step 2 lists available forms through `relationship_catalog()`. See
 [named relationship inputs](../../../doc/online_docs/bioreactors/USER_GUIDE.md#select-a-named-relationship).
