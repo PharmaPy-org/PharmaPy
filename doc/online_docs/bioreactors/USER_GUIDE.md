@@ -59,10 +59,15 @@ objective with real SciPy/HiGHS. Direct kinetics remains available unchanged.
 `PathwayMetabolism` maps the resulting species rates and dry-biomass growth to
 native vessel balances. It converts declared molecular, dry-mass and time bases
 explicitly, counts actual inlet and signed outlet supply, and enforces fixed-step
-inventory constraints or adaptive empty-pool boundary constraints. Zero biomass
-produces no metabolic growth; configured physical gas transfer still operates.
+inventory constraints or adaptive empty-pool boundary constraints.
 Auxiliary biomass is outside native liquid inventory, so this route requires
 explicit `working-volume`. Neither biomass density nor heat capacity is invented.
+
+Pathway activities are nonnegative. Represent reversible pathways with separate
+forward and reverse activities. Exchange matrix rows follow `state_ids` and
+columns follow `pathway_ids`. Positive entries denote secretion, negative
+entries uptake. Several activity mixes can achieve the same objective. At zero
+biomass, metabolic production stops while physical transport can continue.
 
 The LP scales coordinates and constraint rows for the optimizer, then audits the
 original physical bounds and rows. Relative solver feasibility settings are
