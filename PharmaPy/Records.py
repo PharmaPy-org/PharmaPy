@@ -4492,10 +4492,11 @@ covariance_include_mse
             One ``(lower, upper)`` pair per optimized parameter, in
             parameter units. Required for IPOPT fits: pass the ``bounds``
             given to ``optimize_fn`` (``(None, None)`` pairs for unbounded
-            parameters), because ``optimize_fn`` does not store them and
-            they cannot be verified against the fit. For LM fits they are
-            optional and recorded as declared parameter ranges; LM ignores
-            bounds. SciPy bounds are captured automatically. For custom
+            parameters). This explicit record-construction contract is
+            retained even when the fitted estimator stores bounds metadata.
+            For LM fits they are optional and recorded as declared parameter
+            ranges; LM ignores bounds. SciPy bounds are captured automatically.
+            For custom
             fits with stored bounds of shape ``(2, 2)``, explicit canonical
             pairs are required because the callable defines the layout.
             These are caller declarations, not verified solver constraints.
@@ -4687,7 +4688,8 @@ covariance_include_mse
                 raise ValueError(
                     "bounds is required for IPOPT fits: pass the bounds "
                     "given to optimize_fn ((None, None) pairs for unbounded "
-                    "parameters); optimize_fn does not store them")
+                    "parameters); record construction requires this "
+                    "explicit declaration")
             if (method in ('scipy', 'least_squares', 'custom')
                     and stored_bounds is not None):
                 bounds = _stored_bounds_to_pairs(
