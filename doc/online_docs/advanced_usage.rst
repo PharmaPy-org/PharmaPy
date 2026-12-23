@@ -956,6 +956,20 @@ member still has one controller. The results are replayed with all members
 together, so a member's result reports what its controller did during the
 run.
 
+A link's split is a manipulated variable too. The source member's
+controller sets the share [-] of its outlet that a link takes by writing it,
+in :code:`actuate`, to :code:`operating_conditions[link.split_key]`
+(:code:`StreamLink.split_key_for(label)` gives the key from the link's
+label), as a jacket controller writes the utility temperature. The share is
+clipped to [0, 1]; a controller that splits one outlet over several links
+keeps their sum at or below 1. Without it the link takes its fixed
+:code:`fraction`, which may be 0 for a split that stays shut until the
+controller opens it. The share each link took is recorded in
+:code:`cv.result.couplings[label]['fraction']`, and :code:`outputs`,
+:code:`Outlet` and :code:`product_share_history()` follow it, so the
+product is what the links did not take at each point. The split may depend
+on the state, and it compiles on the JAX and CasADi backends.
+
 The members' own integrators are not used: :code:`integrator` integrates the
 whole system and defaults to :code:`default_integrator()`, as for a single
 vessel. Each member's declared absolute tolerances apply to its own states,
