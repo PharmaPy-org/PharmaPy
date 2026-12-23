@@ -117,6 +117,13 @@ ROOT_TIME_ROUNDINGS = 100.0
 # doublings took the volume past the rounding of the level.
 SIDE_TRIES = 10
 
+# Largest relative move of a coordinate in a central difference of the
+# compiled Jacobians along a direction (TracedModel.jac_tangents) [-]: the
+# cube root of machine epsilon, which balances the truncation error of a
+# central difference, of order step**2, with its rounding error, of order
+# eps / step.
+CENTRAL_STEP = np.cbrt(np.finfo(float).eps)
+
 
 def import_jax():
     """
@@ -278,10 +285,13 @@ class TracedModel:
         The unit it was compiled from.
     counts : dict
         How often ``rhs``, ``jac`` and, for sensitivities, ``tangents``
-        (``'sens'``) were called.
+        (``'sens'``) and ``jac_tangents`` (``'second'``) were called.
     patched_columns : int
         How many Jacobian columns were replaced by difference quotients
         because the exact derivative was not finite (see ``jac``).
+    patched_directions : int
+        How many directions of ``jac_tangents`` had entries replaced by
+        central differences because the exact ones were not finite.
     traces : int
         How often the right-hand side was recorded; always 1.
     trace_seconds, jacobian_seconds : float
@@ -349,8 +359,9 @@ class TracedModel:
         self._bound = None
         self.refresh_parameters()
 
-        self.counts = {'rhs': 0, 'jac': 0, 'sens': 0}
+        self.counts = {'rhs': 0, 'jac': 0, 'sens': 0, 'second': 0}
         self.patched_columns = 0
+        self.patched_directions = 0
         self.traces = 0
 
         # Points (time [s], states) of the calls of ``rhs``, one in every
@@ -367,9 +378,10 @@ class TracedModel:
         self.jacobian_seconds = None  # [s]
         self._jac_time = None
 
-        # Compiled on first use, by jac_params and tangents.
+        # Compiled on first use, by jac_params, tangents and jac_tangents.
         self._jac_params = None
         self._tangents = None
+        self._jac_tangents = {}
         self._directions = {}
 
         problem, start_rates = self._compare(unit, time, states, end_time)
@@ -785,7 +797,7 @@ class TracedModel:
         """
         return np.sqrt(np.finfo(float).eps) * max(1.0, abs(float(value)))
 
-    def jac_time(self, time, states):
+    def jac_time(self, time, states, params=None, rates=None):
         """
         Return the derivative of the right-hand side by the time.
 
@@ -795,6 +807,11 @@ class TracedModel:
             Time [s].
         states : array-like
             Solver states, shape ``(n_states,)``, each in its own units.
+        params : array-like, optional
+            Every input, as ``rhs`` takes it.
+        rates : array-like, optional
+            The rates at this point [state units/s], when known: the
+            forward difference below then evaluates the rates once.
 
         Returns
         -------
@@ -810,15 +827,17 @@ class TracedModel:
         """
         if self._time_functions:
             step = self._difference_step(time)  # [s]
+            base = (self._rates(time, states, params) if rates is None
+                    else np.asarray(rates, dtype=float))  # [units/s]
 
-            return (self._rates(time + step, states)
-                    - self._rates(time, states)) / step
+            return (self._rates(time + step, states, params) - base) / step
 
         if self._jac_time is None:
             self._jac_time = self._jax.jit(
                 self._jax.jacfwd(self._rhs, argnums=0))
 
-        return np.array(self._jac_time(*self._arguments(time, states)),
+        return np.array(self._jac_time(*self._arguments(time, states,
+                                                        params)),
                         dtype=float)
 
     # ------------------------------------------------------------------
@@ -984,7 +1003,173 @@ class TracedModel:
         return self.tangents(time, states, sens,
                              self._parameter_directions(free_index), params)
 
-    def casadi_function(self, name="pharmapy_rhs"):
+    def jac_tangents(self, time, states, time_directions, state_directions,
+                     parameter_directions, params=None,
+                     blocks=("time", "states", "params")):
+        """
+        Return the Jacobians' derivatives along directions, exactly.
+
+        Parameters
+        ----------
+        time : float
+            Time [s].
+        states : array-like
+            Solver states, shape ``(n_states,)``, each in its own units.
+        time_directions : array-like
+            Shape ``(k,)``: entry j moves the time, in seconds per unit of
+            direction j.
+        state_directions : array-like
+            Shape ``(n_states, k)``: column j moves every state, in its own
+            units per unit of the direction.
+        parameter_directions : array-like
+            Shape ``(k, parameter_values.size)``: row j moves every input,
+            in its own units per unit of the direction.
+        params : array-like, optional
+            Every input, as ``rhs`` takes it.
+        blocks : sequence of str, optional
+            The Jacobians to differentiate: ``'time'`` (``jac_time``),
+            ``'states'`` (``jac``) and ``'params'`` (``jac_params``).
+
+        Returns
+        -------
+        dict
+            ``{block: array}``, ``'time'`` of shape ``(n_states, k)``,
+            ``'states'`` of ``(n_states, n_states, k)`` and ``'params'`` of
+            ``(n_states, parameter_values.size, k)``. Slice ``[..., j]`` is
+            the derivative of that Jacobian along direction j, in its units
+            per unit of the direction: the second derivatives of the rates.
+
+        Raises
+        ------
+        PharmaPyNonImplementedError
+            If a direction moves the time and the model reads a function of
+            time the trace could not follow (``xp.time_inputs``), which JAX
+            cannot differentiate.
+
+        Notes
+        -----
+        One forward-mode derivative of each compiled Jacobian per
+        direction, mapped over the directions in one compiled call per
+        block, compiled at its first use once per model (and, as JAX
+        compiles, once per number of directions).
+
+        An entry that is not finite, as next to a Jacobian entry that is
+        itself infinite (see ``jac``), is replaced by the central
+        difference of the Jacobians, those of ``jac`` and ``jac_params``
+        with their patched columns, at the point moved by plus and minus
+        h along its direction. The step h moves no coordinate z_i by more
+        than ``CENTRAL_STEP`` times the larger of 1 and |z_i|. Each such
+        direction is counted in ``patched_directions``.
+        """
+        jax = self._jax
+        time_directions = np.ascontiguousarray(
+            np.reshape(time_directions, -1), dtype=np.float64)
+        directions = time_directions.size
+        state_directions = np.ascontiguousarray(
+            np.reshape(state_directions, (self.n_states, directions)),
+            dtype=np.float64)
+        parameter_directions = np.ascontiguousarray(
+            np.reshape(parameter_directions, (directions, -1)),
+            dtype=np.float64)
+
+        if self._time_functions and np.any(time_directions):
+            raise PharmaPyNonImplementedError(
+                "The second derivatives along the time are not available "
+                "for a model that reads functions of time the trace could "
+                "not follow, which JAX cannot differentiate.")
+
+        arguments = self._arguments(time, states, params)
+        self.counts['second'] += 1
+        derivatives = {}
+
+        for block in blocks:
+            if block not in self._jac_tangents:
+                self._jac_tangents[block] = _jacobian_tangent_function(
+                    jax, self._rhs, JACOBIAN_ARGUMENTS[block])
+
+            derivatives[block] = np.array(self._jac_tangents[block](
+                *arguments, time_directions, state_directions,
+                parameter_directions), dtype=float)
+
+        patched = sorted({
+            int(column) for values in derivatives.values()
+            for column in np.flatnonzero(~np.isfinite(
+                values.reshape(-1, directions)).all(axis=0))})
+
+        for column in patched:
+            differences = self._jacobian_differences(
+                time, arguments[1], arguments[3], time_directions[column],
+                state_directions[:, column], parameter_directions[column],
+                blocks)
+
+            for block, values in derivatives.items():
+                entries = values[..., column]  # a view into values
+                bad = ~np.isfinite(entries)
+                entries[bad] = differences[block][bad]
+
+        self.patched_directions += len(patched)
+
+        return derivatives
+
+    def _jacobian_differences(self, time, states, params, time_direction,
+                              state_direction, parameter_direction, blocks):
+        """
+        Return central differences of the Jacobians along one direction.
+
+        Parameters
+        ----------
+        time : float
+            Time [s].
+        states : numpy.ndarray
+            Solver states, each in its own units.
+        params : numpy.ndarray
+            Every input, in the order and units of ``parameter_values``.
+        time_direction : float
+            How far the direction moves the time [s per unit of it].
+        state_direction : numpy.ndarray
+            How far it moves each state, in its units per unit of it.
+        parameter_direction : numpy.ndarray
+            How far it moves each input, in its units per unit of it.
+        blocks : sequence of str
+            As ``jac_tangents`` takes them.
+
+        Returns
+        -------
+        dict
+            ``{block: array}``, shaped as ``jac_tangents`` gives one
+            direction of each: zero for a direction that moves nothing.
+        """
+        point = np.concatenate(([float(time)], states, params))
+        direction = np.concatenate(([time_direction], state_direction,
+                                    parameter_direction))
+        reach = np.max(np.abs(direction) / np.maximum(1.0, np.abs(point)),
+                       initial=0.0)  # [-] per unit of the direction
+
+        jacobians = {
+            "time": lambda *point: self.jac_time(*point),
+            "states": lambda *point: self._jacobian(*point)[0],
+            "params": lambda *point: self.jac_params(*point),
+        }
+
+        if not reach > 0:
+            return {block: np.zeros_like(jacobians[block](time, states,
+                                                          params))
+                    for block in blocks}
+
+        step = CENTRAL_STEP / reach  # [units of the direction]
+        ends = []
+
+        for sign in (1.0, -1.0):
+            moved = (time + sign * step * time_direction,
+                     states + sign * step * state_direction,
+                     params + sign * step * parameter_direction)
+            ends.append({block: jacobians[block](*moved)
+                         for block in blocks})
+
+        return {block: (ends[0][block] - ends[1][block]) / (2.0 * step)
+                for block in blocks}
+
+    def casadi_function(self, name="pharmapy_rhs", free_index=None):
         """
         Return the compiled right-hand side as a CasADi function.
 
@@ -992,6 +1177,10 @@ class TracedModel:
         ----------
         name : str, optional
             Name of the function in CasADi.
+        free_index : array-like of int, optional
+            Positions of the free parameters in ``parameter_values``, for
+            CasADi's forward sensitivities. None gives the function of time
+            and states only.
 
         Returns
         -------
@@ -1000,7 +1189,10 @@ class TracedModel:
             ``(n_states, 1)``, each in its own units, to ``rhs`` [state
             units/s]. Its Jacobian is ``jac_time`` and ``jac``. Keep the
             object as long as anything built on it is used: CasADi does not
-            keep the Python objects behind it alive.
+            keep the Python objects behind it alive. With ``free_index``,
+            ``f(t, x, p)``, with the free parameters ``p``, shape ``(k,
+            1)``, each in its owner's units, and their Jacobian block from
+            ``jac_params`` (``_casadi_sensitivity_rhs``).
 
         Raises
         ------
@@ -1010,11 +1202,15 @@ class TracedModel:
         Notes
         -----
         CasADi evaluates it numerically, through Python, and cannot see
-        inside it: no sparsity, no generated code, no second derivatives.
-        Declared parameters enter with the values ``refresh_parameters`` last
-        read.
+        inside it: no sparsity, no generated code. Without ``free_index``
+        it has no second derivatives. Declared parameters enter with the
+        values ``refresh_parameters`` last read, except the free ones of
+        ``p``.
         """
-        return _casadi_rhs(self, name)
+        if free_index is None:
+            return _casadi_rhs(self, name)
+
+        return _casadi_sensitivity_rhs(self, name, free_index)
 
     # ------------------------------------------------------------------
     # Still the unit's model?
@@ -1557,6 +1753,55 @@ def _tangent_function(jax, compiled, primal=False):
     return jax.jit(tangents)
 
 
+# The argument of ``TracedModel._rhs(time, states, inputs, params)`` each
+# Jacobian of ``TracedModel.jac_tangents`` is taken by.
+JACOBIAN_ARGUMENTS = {"time": 0, "states": 1, "params": 3}
+
+
+def _jacobian_tangent_function(jax, compiled, argnums):
+    """
+    Compile the derivatives of one Jacobian of a function along directions.
+
+    Parameters
+    ----------
+    jax : module
+        JAX.
+    compiled : callable
+        Compiled ``f(time, states, inputs, params)``, as
+        ``TracedModel._rhs``.
+    argnums : int
+        The argument the Jacobian is taken by: 0 (time), 1 (states) or 3
+        (parameters).
+
+    Returns
+    -------
+    callable
+        Compiled ``tangents(time, states, inputs, params, dt, dy, dp)``.
+        Slice ``[..., j]`` of its result is the derivative of df/d(argument)
+        along the direction ``(dt[j], dy[:, j], dp[j])`` of the time, the
+        states and the parameters: one forward-mode derivative of the
+        forward-mode Jacobian per direction, mapped over the directions, in
+        the units of the Jacobian per unit of the direction. The values of
+        the functions of time (``inputs``) are held.
+    """
+    jacobian = jax.jacfwd(compiled, argnums=argnums)
+
+    def tangents(time, states, inputs, params, dt, dy, dp):
+        """Return the Jacobian's derivatives along each (dt, dy, dp)."""
+
+        def column(time_direction, state_direction, parameter_direction):
+            """Return the Jacobian's derivative along one direction."""
+            return jax.jvp(
+                lambda moved_time, moved_states, moved_params: jacobian(
+                    moved_time, moved_states, inputs, moved_params),
+                (time, states, params),
+                (time_direction, state_direction, parameter_direction))[1]
+
+        return jax.vmap(column, in_axes=(0, 1, 0), out_axes=-1)(dt, dy, dp)
+
+    return jax.jit(tangents)
+
+
 class _Recording:
     """
     A function of a copy of a unit, recorded and compiled.
@@ -2078,6 +2323,279 @@ def _casadi_rhs(model, name):
     return RightHandSide()
 
 
+def _casadi_sensitivity_rhs(model, name, free_index):
+    """
+    Wrap a compiled model as a CasADi function of its free parameters.
+
+    Parameters
+    ----------
+    model : TracedModel
+        The compiled model.
+    name : str
+        Name of the function in CasADi.
+    free_index : array-like of int
+        Positions of the free parameters in ``model.parameter_values``.
+
+    Returns
+    -------
+    casadi.Callback
+        ``f(t, x, p)``: time [s], solver states, each in its own units, and
+        the free parameters, each in its owner's units, to ``rhs`` [state
+        units/s], with the other inputs at the values ``refresh_parameters``
+        last read.
+
+    Notes
+    -----
+    For CasADi's forward sensitivities. They integrate J_x s + J_p, the
+    first derivatives of a Jacobian callback as in ``_casadi_rhs``, with
+    the free columns of ``jac_params`` as J_p. With Sundials'
+    ``second_order_correction`` (on by default in CasADi 3.7.2, off by
+    default in ``CasadiBackend``), CasADi also differentiates those
+    Jacobians once more along the sensitivities, for the Newton matrix of
+    the system they add, and asks that of the Jacobian callback in forward
+    mode: ``TracedModel.jac_tangents``, JAX's forward derivative of the
+    compiled Jacobians, exact. Nothing is differenced but the entries JAX
+    gives as not finite, as there. Without the correction the callback's
+    forward derivatives are never asked for.
+
+    The callbacks work on CasADi's buffers (``eval_buffer``), which store a
+    matrix column by column, and the forward derivatives of a matrix output
+    for m directions side by side. The last Jacobians are kept and given
+    again for the same time, states and parameters, at which CasADi asks
+    for each several times.
+    """
+    ca = import_casadi()
+    n = model.n_states
+    free = np.asarray(free_index, dtype=int).reshape(-1)
+    k = free.size
+    sizes = (1, n, k)  # inputs: time [s], states, free parameters
+    # Rows of the identity that put the free parameters among every input.
+    directions = np.eye(model.parameter_values.size)[free]  # [-]
+    # Per block, (time [s], states and parameters as bytes) and the block.
+    last = {"time": (None, None), "states": (None, None),
+            "params": (None, None)}
+
+    def point_of(arg):
+        """Return the time [s], states and every input of CasADi's inputs."""
+        time, states, values = (
+            np.zeros(size) if buffer is None
+            else np.frombuffer(buffer, dtype=float, count=size)
+            for buffer, size in zip(arg, sizes))
+        params = model.parameter_values.copy()
+        params[free] = values
+
+        return float(time[0]), states, params
+
+    def kept(block, time, states, params, rates=None):
+        """Return a Jacobian block at a point, the last one if the same."""
+        key = (time, states.tobytes(), params.tobytes())
+
+        if last[block][0] != key:
+            if block == "time":
+                value = model.jac_time(time, states, params, rates)
+            elif block == "states":
+                value = model.jac(time, states, params)
+            else:
+                value = model.jac_params(time, states, params)[:, free]
+
+            last[block] = (key, value)
+
+        return last[block][1]
+
+    class JacobianForward(ca.Callback):
+        """Forward derivatives of the Jacobian blocks, ``m`` directions."""
+
+        def __init__(self, directions_count, name, opts):
+            """Build it for a number of directions, as CasADi asks."""
+            ca.Callback.__init__(self)
+            self.m = directions_count
+            self.construct(name, opts)
+
+        def get_n_in(self):
+            """Return 11: t, x, p and f; the three blocks; four seeds."""
+            return 11
+
+        def get_n_out(self):
+            """Return 3: the derivatives of the three blocks."""
+            return 3
+
+        def get_sparsity_in(self, index):
+            """Return the dense shape of input ``index``."""
+            rows, columns = (
+                [(1, 1), (n, 1), (k, 1), (n, 1),
+                 (n, 1), (n, n), (n, k),
+                 (1, self.m), (n, self.m), (k, self.m), (n, self.m)][index])
+
+            return ca.Sparsity.dense(rows, columns)
+
+        def get_sparsity_out(self, index):
+            """Return the dense shape of output ``index``."""
+            return ca.Sparsity.dense(n, sizes[index] * self.m)
+
+        def has_eval_buffer(self):
+            """Return True: evaluate on CasADi's buffers."""
+            return True
+
+        def eval_buffer(self, arg, res):
+            """Write the blocks' derivatives CasADi asks for; return 0."""
+            time, states, params = point_of(arg[:3])
+            m = self.m
+            # Seeds of t, x and p, a column per direction; f's are not
+            # needed, the Jacobians do not depend on it.
+            seed_time, seed_states, seed_params = (
+                np.zeros(size * m) if buffer is None
+                else np.frombuffer(buffer, dtype=float, count=size * m)
+                for buffer, size in zip(arg[7:10], sizes))
+            wanted = [block for block, buffer
+                      in zip(("time", "states", "params"), res)
+                      if buffer is not None]
+
+            derivatives = model.jac_tangents(
+                time, states, seed_time,
+                seed_states.reshape(m, n).T,
+                seed_params.reshape(m, k) @ directions, params,
+                blocks=wanted)
+
+            # Direction j's block is stored column by column after the
+            # blocks of the directions before it.
+            if res[0] is not None:
+                np.frombuffer(res[0], dtype=float).reshape(m, n)[:] = (
+                    derivatives["time"].T)
+
+            if res[1] is not None:
+                np.frombuffer(res[1], dtype=float).reshape(m, n, n)[:] = (
+                    derivatives["states"].transpose(2, 1, 0))
+
+            if res[2] is not None:
+                np.frombuffer(res[2], dtype=float).reshape(m, k, n)[:] = (
+                    derivatives["params"][:, free, :].transpose(2, 1, 0))
+
+            return 0
+
+    class Jacobian(ca.Callback):
+        """d f / d t, d f / d x and d f / d p, from t, x, p and f."""
+
+        def __init__(self, name, opts):
+            """Build it under the name and options CasADi gives."""
+            ca.Callback.__init__(self)
+            # CasADi keeps no reference to the derivatives it asks for.
+            self.derivatives = []
+            self.construct(name, opts)
+
+        def get_n_in(self):
+            """Return 4: ``t``, ``x``, ``p`` and the value of ``f``."""
+            return 4
+
+        def get_n_out(self):
+            """Return 3: d f / d t, d f / d x and d f / d p."""
+            return 3
+
+        def get_sparsity_in(self, index):
+            """Return the dense shape of input ``index``."""
+            return ca.Sparsity.dense((1, n, k, n)[index], 1)
+
+        def get_sparsity_out(self, index):
+            """Return the dense shape of output ``index``."""
+            return ca.Sparsity.dense(n, sizes[index])
+
+        def has_eval_buffer(self):
+            """Return True: evaluate on CasADi's buffers."""
+            return True
+
+        def eval_buffer(self, arg, res):
+            """Write the blocks CasADi asks for into ``res``; return 0."""
+            time, states, params = point_of(arg[:3])
+
+            # CasADi asks for d f / d t too, because the start time is in
+            # the integrator's p, though it seeds no direction there.
+            if res[0] is not None:
+                rates = (None if arg[3] is None
+                         else np.frombuffer(arg[3], dtype=float, count=n))
+                np.frombuffer(res[0], dtype=float)[:] = kept(
+                    "time", time, states, params, rates)
+
+            if res[1] is not None:
+                np.frombuffer(res[1], dtype=float).reshape(
+                    (n, n), order="F")[:] = kept("states", time, states,
+                                                 params)
+
+            if res[2] is not None:
+                np.frombuffer(res[2], dtype=float).reshape(
+                    (n, k), order="F")[:] = kept("params", time, states,
+                                                 params)
+
+            return 0
+
+        def has_forward(self, nfwd):
+            """Return True: exact second derivatives, in forward mode."""
+            return True
+
+        def get_forward(self, nfwd, name, inames, onames, opts):
+            """Return the forward derivatives, and keep them alive."""
+            forward = JacobianForward(nfwd, name, opts)
+            self.derivatives.append(forward)
+
+            return forward
+
+    class RightHandSide(ca.Callback):
+        """``f(t, x, p)``, evaluated by the compiled model."""
+
+        def __init__(self):
+            """Build it under the function's name."""
+            ca.Callback.__init__(self)
+            # CasADi keeps no reference to the Jacobians it asks for.
+            self.derivatives = []
+            self.construct(name, {})
+
+        def get_n_in(self):
+            """Return 3: ``t``, ``x`` and ``p``."""
+            return 3
+
+        def get_n_out(self):
+            """Return 1: the rates."""
+            return 1
+
+        def get_name_in(self, index):
+            """Return the name of input ``index``."""
+            return ("t", "x", "p")[index]
+
+        def get_name_out(self, index):
+            """Return the name of the output."""
+            return "ode"
+
+        def get_sparsity_in(self, index):
+            """Return the dense shape of input ``index``."""
+            return ca.Sparsity.dense(sizes[index], 1)
+
+        def get_sparsity_out(self, index):
+            """Return the dense shape of the output."""
+            return ca.Sparsity.dense(n, 1)
+
+        def has_eval_buffer(self):
+            """Return True: evaluate on CasADi's buffers."""
+            return True
+
+        def eval_buffer(self, arg, res):
+            """Write the rates [state units/s] into ``res``; return 0."""
+            np.frombuffer(res[0], dtype=float)[:] = model.rhs(
+                *point_of(arg))
+
+            return 0
+
+        def has_jacobian(self):
+            """Return True: the exact Jacobian is available."""
+            return True
+
+        def get_jacobian(self, name, inames, onames, opts):
+            """Return the Jacobian function, and keep it alive."""
+            jacobian = Jacobian(name, opts)
+            self.derivatives.append(jacobian)
+
+            return jacobian
+
+    return RightHandSide()
+
+
 class _CompiledModelBackend:
     """
     What the integrator backends on a ``TracedModel`` have in common.
@@ -2569,6 +3087,132 @@ class _CompiledModelBackend:
 
         return counters
 
+    def output_tangents(self, unit):
+        """
+        Return how the output states move along the sensitivities.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            The unit solved.
+
+        Returns
+        -------
+        callable or None
+            As ``MultiPhaseVessel.retrieve_sensitivities`` takes it, from
+            the compiled replay (``TracedOutputs``). None for a
+            ConcurrentVessel, whose members' output states get none.
+
+        Warns
+        -----
+        RuntimeWarning
+            For a unit whose output states cannot be compiled yet, such as
+            QMOM's (issue 603): they then get no sensitivities.
+        """
+        from PharmaPy.ConcurrentVessel import ConcurrentVessel
+        from PharmaPy.Mechanisms import QMOMPopulationBalance
+
+        if isinstance(unit, ConcurrentVessel):
+            return None
+
+        qmom = [type(mechanism).__name__ for mechanism
+                in unit.iter_mechanisms()
+                if isinstance(mechanism, QMOMPopulationBalance)]
+
+        if qmom:
+            return self._no_output_tangents(
+                unit, f"the moment inversion of {qmom} cannot be compiled "
+                "yet (https://github.com/PharmaPy-org/PharmaPy/issues/603)")
+
+        backend = self
+
+        def tangents(time, solver_states, sensitivities, values):
+            """Return the output states' tangents along the solve."""
+            free = backend.parameters.free_index
+
+            try:
+                outputs = backend._outputs_for(unit, time[0],
+                                               solver_states[0])
+            except backend.model._jax.errors.JAXTypeError as error:
+                return backend._no_output_tangents(unit, str(error))(
+                    time, solver_states, sensitivities, values)
+
+            primal, fields = outputs.along(time, solver_states,
+                                           sensitivities, free)
+            problem = _replay_gap(unit, time, primal)
+
+            if problem is not None:
+                warnings.warn(
+                    f"The compiled output states of this "
+                    f"{type(unit).__name__} differ from its replay: "
+                    f"{problem}. A number they read that is not declared "
+                    "has changed; they are compiled again. Declare it "
+                    "(PharmaPy.Parameters) to change it without compiling.",
+                    RuntimeWarning, stacklevel=5)
+                backend.outputs = TracedOutputs(
+                    backend.model, unit, time[0], solver_states[0])
+                _, fields = backend.outputs.along(time, solver_states,
+                                                  sensitivities, free)
+
+            return fields
+
+        return tangents
+
+    def _outputs_for(self, unit, time, states):
+        """
+        Return the compiled output states for the current model.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel
+            The unit solved.
+        time : float
+            A time of the solve [s].
+        states : numpy.ndarray
+            Solver states at ``time``, each in its own units.
+
+        Returns
+        -------
+        TracedOutputs
+            Kept, and compiled again when the model is.
+        """
+        if self.outputs is None or self.outputs.model is not self.model:
+            self.outputs = TracedOutputs(self.model, unit, time, states)
+
+        return self.outputs
+
+    @staticmethod
+    def _no_output_tangents(unit, reason):
+        """
+        Warn that the output states get no sensitivities.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel
+            The unit solved.
+        reason : str
+            Why.
+
+        Returns
+        -------
+        callable
+            Tangents that give no output state.
+
+        Warns
+        -----
+        RuntimeWarning
+            Naming the output states that get none, and why.
+        """
+        names = [unit.output_state_collection.format_key(key)
+                 for key in unit.output_state_collection.states]
+
+        warnings.warn(
+            f"The output states {names} of this {type(unit).__name__} get "
+            f"no sensitivities, only its solver states: {reason}.",
+            RuntimeWarning, stacklevel=5)
+
+        return lambda time, solver_states, sensitivities, values: {}
+
 
 class JaxBackend(_CompiledModelBackend, ScipyBackend):
     """
@@ -3054,132 +3698,6 @@ class JaxAssimuloBackend(_CompiledModelBackend, AssimuloBackend):
             "side, which the jump of the sensitivities needs, are not "
             "known.")
 
-    def output_tangents(self, unit):
-        """
-        Return how the output states move along the sensitivities.
-
-        Parameters
-        ----------
-        unit : MultiPhaseVessel or ConcurrentVessel
-            The unit solved.
-
-        Returns
-        -------
-        callable or None
-            As ``MultiPhaseVessel.retrieve_sensitivities`` takes it, from
-            the compiled replay (``TracedOutputs``). None for a
-            ConcurrentVessel, whose members' output states get none.
-
-        Warns
-        -----
-        RuntimeWarning
-            For a unit whose output states cannot be compiled yet, such as
-            QMOM's (issue 603): they then get no sensitivities.
-        """
-        from PharmaPy.ConcurrentVessel import ConcurrentVessel
-        from PharmaPy.Mechanisms import QMOMPopulationBalance
-
-        if isinstance(unit, ConcurrentVessel):
-            return None
-
-        qmom = [type(mechanism).__name__ for mechanism
-                in unit.iter_mechanisms()
-                if isinstance(mechanism, QMOMPopulationBalance)]
-
-        if qmom:
-            return self._no_output_tangents(
-                unit, f"the moment inversion of {qmom} cannot be compiled "
-                "yet (https://github.com/PharmaPy-org/PharmaPy/issues/603)")
-
-        backend = self
-
-        def tangents(time, solver_states, sensitivities, values):
-            """Return the output states' tangents along the solve."""
-            free = backend.parameters.free_index
-
-            try:
-                outputs = backend._outputs_for(unit, time[0],
-                                               solver_states[0])
-            except backend.model._jax.errors.JAXTypeError as error:
-                return backend._no_output_tangents(unit, str(error))(
-                    time, solver_states, sensitivities, values)
-
-            primal, fields = outputs.along(time, solver_states,
-                                           sensitivities, free)
-            problem = _replay_gap(unit, time, primal)
-
-            if problem is not None:
-                warnings.warn(
-                    f"The compiled output states of this "
-                    f"{type(unit).__name__} differ from its replay: "
-                    f"{problem}. A number they read that is not declared "
-                    "has changed; they are compiled again. Declare it "
-                    "(PharmaPy.Parameters) to change it without compiling.",
-                    RuntimeWarning, stacklevel=5)
-                backend.outputs = TracedOutputs(
-                    backend.model, unit, time[0], solver_states[0])
-                _, fields = backend.outputs.along(time, solver_states,
-                                                  sensitivities, free)
-
-            return fields
-
-        return tangents
-
-    def _outputs_for(self, unit, time, states):
-        """
-        Return the compiled output states for the current model.
-
-        Parameters
-        ----------
-        unit : MultiPhaseVessel
-            The unit solved.
-        time : float
-            A time of the solve [s].
-        states : numpy.ndarray
-            Solver states at ``time``, each in its own units.
-
-        Returns
-        -------
-        TracedOutputs
-            Kept, and compiled again when the model is.
-        """
-        if self.outputs is None or self.outputs.model is not self.model:
-            self.outputs = TracedOutputs(self.model, unit, time, states)
-
-        return self.outputs
-
-    @staticmethod
-    def _no_output_tangents(unit, reason):
-        """
-        Warn that the output states get no sensitivities.
-
-        Parameters
-        ----------
-        unit : MultiPhaseVessel
-            The unit solved.
-        reason : str
-            Why.
-
-        Returns
-        -------
-        callable
-            Tangents that give no output state.
-
-        Warns
-        -----
-        RuntimeWarning
-            Naming the output states that get none, and why.
-        """
-        names = [unit.output_state_collection.format_key(key)
-                 for key in unit.output_state_collection.states]
-
-        warnings.warn(
-            f"The output states {names} of this {type(unit).__name__} get "
-            f"no sensitivities, only its solver states: {reason}.",
-            RuntimeWarning, stacklevel=5)
-
-        return lambda time, solver_states, sensitivities, values: {}
-
 
 def _replay_gap(unit, time, compiled):
     """
@@ -3249,13 +3767,64 @@ def _replay_gap(unit, time, compiled):
 # the same steps after another start time reuses the integrator.
 GRID_ROUNDING = 8 * np.finfo(float).eps
 
+# How much slower CasADi's forward sensitivities were with Sundials'
+# second-order correction (CasadiBackend with second_order_correction=True)
+# than without it, the default [-]: the median second solve of paired runs,
+# each pinned to its own core, on a laptop, CasADi 3.7.2, rtol and atol 1e-6
+# (tests/test_sensitivities.py's FVM batch crystallizer, 25 states over
+# 1200 s): 2.6 to 3.6 with 5 free parameters, 6.1 with 13; 1.5 on a CSTR
+# with 4. The sensitivities agreed to the tolerance, and the steps and
+# Newton iterations to within 3 %.
+SECOND_ORDER_SLOWDOWN = (2.6, 6.1)  # [-]
+SECOND_ORDER_SLOWDOWN_CASE = ("a batch crystallizer of 25 states with 5 to "
+                              "13 free parameters")
+
+
+def _inner_statistics(function):
+    """
+    Return the counters of the sensitivity integrator inside a function.
+
+    Parameters
+    ----------
+    function : casadi.Function
+        ``_CasadiIntegrator._sensitivity_integrator``'s, after a call.
+
+    Returns
+    -------
+    dict
+        ``stats()`` of the CVODES integrator CasADi built for the forward
+        sensitivities (the one not named ``pharmapy_sensitivities``), such
+        as ``nsteps``, ``nniters`` and ``nncfails``; empty if it reports
+        none.
+
+    Notes
+    -----
+    CasADi keeps a function's counters with the memory a call ran on: 0
+    for a call of its own, and another, checked out when it was built, for
+    a call from inside another function, as here (CasADi 3.7.2).
+    """
+    for inner in function.find_functions():
+        if (inner.class_name() != "CvodesInterface"
+                or inner.name() == "pharmapy_sensitivities"):
+            continue
+
+        for memory in (1, 0):
+            try:
+                return dict(inner.stats(memory))
+            except RuntimeError:
+                continue
+
+    return {}
+
 
 class _CasadiIntegrator(_AssimuloOptions, IntegratorBackend):
     """
     CasADi's CVODES, or IDAS for algebraic states, on a compiled model.
 
     The integrating half of ``CasadiBackend``, which supplies the model
-    (``self.model``); see there. Events are not located.
+    (``self.model``), the declared parameters (``self.parameters``) and the
+    output states' sensitivities (``output_tangents``); see there. Events
+    are not located.
 
     Parameters
     ----------
@@ -3318,6 +3887,14 @@ class _CasadiIntegrator(_AssimuloOptions, IntegratorBackend):
         self._built = None
         self._stats = {}
 
+        # Whether the solve under way takes sensitivities; the integrator
+        # built for them, beside ``_built``; and those of the last solve.
+        self.eval_sens = False
+        self._built_sensitivities = None
+        self._sensitivities = None
+        # Whether the slowness of second_order_correction=True was told.
+        self._warned_correction = False
+
     def compile_integrator(self, unit, eval_sens=False, jac_v_prod=False,
                            options=None, verbose=True, any_event=True):
         """
@@ -3343,6 +3920,7 @@ class _CasadiIntegrator(_AssimuloOptions, IntegratorBackend):
 
         self._caller_options = {**(options or {}), **self.options}
         self._built = None
+        self._built_sensitivities = None
 
         unit.configure_solver()
         self._settings, self._scales = self._solver_settings(unit, options)
@@ -3539,6 +4117,94 @@ class _CasadiIntegrator(_AssimuloOptions, IntegratorBackend):
 
         return integrator
 
+    def _sensitivity_integrator(self, unit, relative, start):
+        """
+        Return the CasADi function of a sensitivity solve, built once.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            Unit being solved, without algebraic states.
+        relative : numpy.ndarray
+            Output times less the start [s].
+        start : float
+            Time the solve starts at [s].
+
+        Returns
+        -------
+        casadi.Function
+            ``(x0, p, t0) -> (xf, jac_xf_p)``: the scaled states at the
+            start, the free parameters, each in its owner's units, and the
+            start time [s], to the scaled states at the output times after
+            the start, shape ``(n_states, num_times)``, and their derivative
+            by ``p``, shape ``(n_states * num_times, k)``, the states of one
+            time after another.
+
+        Notes
+        -----
+        A second CVODES integrator, beside ``_integrator``'s, on
+        ``TracedModel.casadi_function(free_index=...)``, with ``p`` =
+        ``vertcat(t0, free parameters)``. The derivative is CasADi's forward
+        sensitivities, one direction per free parameter. The start time
+        gets no direction, so nothing is integrated for its column, which
+        would be dropped. Kept beside ``_built`` and reused by every solve
+        with the same model, free parameters and output times counted from
+        its start, as a control step with sensitivities.
+
+        Sundials' ``second_order_correction`` is False here unless the
+        options set it: the second derivatives it adds to the Newton matrix
+        changed how the iteration converged, not the sensitivities, and cost
+        ``SECOND_ORDER_SLOWDOWN``. CVODES under ``JaxAssimuloBackend``
+        leaves them out too. The plain integrator gets the options as they
+        are; the correction does nothing there, as it has no sensitivities.
+        """
+        free = tuple(int(index) for index in self.parameters.free_index)
+        layout = (self.parameters.size, free)
+        built = self._built_sensitivities
+        # As in _integrator [s].
+        rounding = GRID_ROUNDING * (abs(start) + abs(start + relative[-1]))
+
+        if (built is not None and built['model'] is self.model
+                and built['layout'] == layout
+                and built['relative'].shape == relative.shape
+                and np.all(np.abs(built['relative'] - relative) <= rounding)):
+            return built['sensitivities']
+
+        ca = import_casadi()
+        n = self.model.n_states
+
+        tau = ca.MX.sym("t")  # [s] since the start
+        start_time = ca.MX.sym("t0")  # [s]
+        x = ca.MX.sym("x", n)
+        p = ca.MX.sym("p", len(free))
+        scales = ca.DM(self._scales)  # [state units]
+
+        function = self.model.casadi_function(free_index=free)
+        rates = function(start_time + tau, scales * x, p)
+        dae = {'t': tau, 'x': x, 'p': ca.vertcat(start_time, p),
+               'ode': rates / scales}
+        settings = dict(self._settings)
+        settings.setdefault('second_order_correction', False)
+        integrator = ca.integrator("pharmapy_sensitivities", "cvodes", dae,
+                                   0.0, relative.tolist(), settings)
+
+        # The same integrator, differentiated by the free parameters only.
+        x0 = ca.MX.sym("x0", n)
+        values = ca.MX.sym("p", len(free))
+        begin = ca.MX.sym("t0")  # [s]
+        final = integrator(x0=x0, p=ca.vertcat(begin, values))['xf']
+        sensitivities = ca.Function(
+            "pharmapy_sensitivity_solve", [x0, values, begin],
+            [final, ca.jacobian(final, values)], ["x0", "p", "t0"],
+            ["xf", "jac_xf_p"])
+
+        self._built_sensitivities = {
+            'model': self.model, 'relative': relative, 'layout': layout,
+            'integrator': integrator, 'function': function,
+            'sensitivities': sensitivities}
+
+        return sensitivities
+
     def solve(self, unit, runtime=None, time_grid=None, eval_sens=False,
               jac_v_prod=False, verbose=True, options=None, any_event=True,
               parameters=None):
@@ -3548,7 +4214,12 @@ class _CasadiIntegrator(_AssimuloOptions, IntegratorBackend):
         Parameters
         ----------
         unit, runtime, time_grid, eval_sens, jac_v_prod, verbose, options
-            As ``IntegratorBackend.solve`` takes them.
+            As ``IntegratorBackend.solve`` takes them. With ``eval_sens``
+            the result also holds ``sensitivities`` and ``param_names``
+            (``MultiPhaseVessel.retrieve_sensitivities``), for the free
+            declared parameters, or every kinetic one when nothing is
+            declared. Switching it from one solve to the next builds or
+            reuses the other integrator, where the unit stands.
         any_event, parameters
             Not used here.
 
@@ -3557,14 +4228,26 @@ class _CasadiIntegrator(_AssimuloOptions, IntegratorBackend):
         time, states : numpy.ndarray
             As ``IntegratorBackend.solve``.
         """
+        if eval_sens:
+            self._declare_sensitivities(unit)
+
         if not self._compiled:
             self.compile_integrator(unit, eval_sens, jac_v_prod, options,
                                     verbose, any_event)
 
+        if eval_sens:
+            self._warn_second_order_correction()
+
+        self.eval_sens = eval_sens
         time, states = self.fast_solve(unit, runtime=runtime,
                                        time_grid=time_grid, verbose=verbose)
 
         unit.retrieve_results(time, states)
+
+        if eval_sens:
+            unit.retrieve_sensitivities(time, states, self._sensitivities,
+                                        self.parameters,
+                                        self.output_tangents(unit))
 
         return time, states
 
@@ -3592,12 +4275,22 @@ class _CasadiIntegrator(_AssimuloOptions, IntegratorBackend):
         RuntimeError
             Before ``compile_integrator`` has run, or if CasADi's solver
             fails.
+
+        Notes
+        -----
+        While ``eval_sens`` is set, the solve also takes the sensitivities
+        (``_solve_with_sensitivities``).
         """
         if not self._compiled:
             raise RuntimeError("Integrator has not been compiled.")
 
         start = float(unit.elapsed_time)  # [s]
         times, relative = self._output_times(start, runtime, time_grid)
+
+        if self.eval_sens:
+            return self._solve_with_sensitivities(unit, times, relative,
+                                                  start)
+
         integrator = self._integrator(unit, relative, start)
 
         algebraic = np.asarray(unit.solver_state_collection.algebraic_mask,
@@ -3623,6 +4316,83 @@ class _CasadiIntegrator(_AssimuloOptions, IntegratorBackend):
 
         return times, states
 
+    def _warn_second_order_correction(self):
+        """
+        Tell, once per backend, that the second-order correction is slow.
+
+        Warns
+        -----
+        RuntimeWarning
+            At the first sensitivity solve with ``second_order_correction``
+            set True in the options.
+        """
+        if (self._warned_correction
+                or not self._settings.get('second_order_correction', False)):
+            return
+
+        self._warned_correction = True
+        low, high = SECOND_ORDER_SLOWDOWN
+
+        warnings.warn(
+            "second_order_correction=True adds the second derivatives of the "
+            "rates to the Newton matrix of CasADi's sensitivity equations. "
+            "It changes how the Newton iteration converges, not the "
+            "sensitivities, and it is usually slower (measured: about "
+            f"{low:.1f}x to {high:.0f}x on {SECOND_ORDER_SLOWDOWN_CASE}). "
+            "Leave the option out, or set it False, for the faster default.",
+            RuntimeWarning, stacklevel=5)
+
+    def _solve_with_sensitivities(self, unit, times, relative, start):
+        """
+        Integrate with the forward sensitivities of the free parameters.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            Unit being solved, without algebraic states.
+        times : numpy.ndarray
+            Output times [s], the start first.
+        relative : numpy.ndarray
+            The same after the start, less the start [s].
+        start : float
+            Time the solve starts at [s].
+
+        Returns
+        -------
+        time, states : numpy.ndarray
+            As ``fast_solve``.
+
+        Notes
+        -----
+        The free parameters go in as ``p``, read from their owners at every
+        solve; nothing is compiled for new values. The sensitivities,
+        stored as ``_sensitivities``, shape ``(num_times, num_states,
+        num_free)``, each in its state's units per unit of its parameter,
+        are zero at the start, whose states are fixed, and the solver's,
+        which are of the scaled states, times each state's scale after it.
+        """
+        function = self._sensitivity_integrator(unit, relative, start)
+
+        states_init = _vector_argument(unit.create_solver_init_states())
+        scaled = states_init / self._scales  # [-]
+        values = _vector_argument(self.parameters.free_values())
+
+        final, derivative = function(scaled, values, start)
+        self._stats = _inner_statistics(function)
+
+        states = np.empty((times.size, states_init.size))
+        states[0] = states_init
+        states[1:] = np.asarray(final.full()).T
+        states[1:] *= self._scales
+
+        sensitivities = np.zeros((times.size, states_init.size, values.size))
+        sensitivities[1:] = np.asarray(derivative.full()).reshape(
+            relative.size, states_init.size, values.size)
+        sensitivities[1:] *= self._scales[:, None]
+        self._sensitivities = sensitivities
+
+        return times, states
+
     @property
     def statistics(self):
         """
@@ -3631,7 +4401,9 @@ class _CasadiIntegrator(_AssimuloOptions, IntegratorBackend):
         Returns
         -------
         dict
-            ``integrator.stats()``, such as ``nsteps`` and ``nfevals``.
+            ``integrator.stats()``, such as ``nsteps`` and ``nfevals``. For
+            a sensitivity solve, those of the integrator CasADi builds for
+            the sensitivities (``_inner_statistics``).
         """
         return dict(self._stats)
 
@@ -3656,6 +4428,8 @@ class CasadiBackend(_CompiledModelBackend, _CasadiIntegrator):
         ``inith`` [s] and ``maxord`` are translated; other names go to CasADi
         as they are. Tolerances default to 1e-6, as CVode's, and the unit's
         per-state absolute tolerances apply unless ``atol`` is given.
+        CasADi's ``second_order_correction`` is False for sensitivities
+        unless given; True warns (see Notes).
     n_points : int, optional
         Output times, the start included, of a solve given ``runtime`` and
         no ``time_grid``. Default 201. CasADi cannot report every step, as
@@ -3686,7 +4460,31 @@ class CasadiBackend(_CompiledModelBackend, _CasadiIntegrator):
 
     A solve with the output times of the last one, counted from its start,
     reuses the CasADi integrator; see ``_CasadiIntegrator._integrator``.
+
+    Sensitivities (``eval_sens=True``), with respect to the free declared
+    parameters, every kinetic parameter when nothing is declared, are
+    CasADi's forward sensitivities on a second CVODES integrator, which
+    takes the free parameters as inputs, so that new values compile
+    nothing (``_CasadiIntegrator._sensitivity_integrator``). CasADi forms
+    their right-hand side from the exact Jacobians. Their Newton matrix
+    leaves out the second derivatives, as CVODES does under
+    ``JaxAssimuloBackend``: that changes how the iteration converges, not
+    the sensitivities. ``second_order_correction=True`` in the options puts
+    them in, exactly, from JAX (``TracedModel.jac_tangents``), with a
+    warning at the first sensitivity solve that it is usually slower
+    (``SECOND_ORDER_SLOWDOWN``). The output states'
+    sensitivities come from their compiled replay (``TracedOutputs``), as
+    on ``JaxAssimuloBackend``. Switching ``eval_sens`` or the free mask
+    between solves compiles nothing and resets nothing. Refused with them,
+    by ``check_sensitivity_support``: algebraic states, and any event whose
+    rates are not declared continuous (``StateEvent.continuous_rates``).
+    Stepped through, an event whose rates are continuous leaves the
+    sensitivities right to the integration tolerance, but where the rates
+    jump the sensitivities jump too, which needs the event located
+    (``JaxAssimuloBackend``).
     """
+
+    supports_sensitivities = True
 
     def __init__(self, options=None, n_points=201, check_undeclared=True,
                  allow_hidden_state=False):
@@ -3694,6 +4492,50 @@ class CasadiBackend(_CompiledModelBackend, _CasadiIntegrator):
         super().__init__(options=options, check_undeclared=check_undeclared,
                          allow_hidden_state=allow_hidden_state,
                          n_points=n_points)
+
+    def check_sensitivity_support(self, unit):
+        """
+        Refuse sensitivities this backend cannot take for a unit.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            The unit, after ``compile_structure()``.
+
+        Raises
+        ------
+        PharmaPyNonImplementedError
+            For algebraic states, among them those of a ConcurrentVessel
+            with ``tear_mode='algebraic'``: IDAS's sensitivities are not
+            taken. And for an event whose rates are not declared continuous
+            (``StateEvent.continuous_rates`` False): CasADi steps through
+            events without locating them, and the sensitivities jump at
+            such an event, which only a located event gives.
+        """
+        if unit.has_algebraic_balance:
+            keys = [str(key) for key
+                    in unit.solver_state_collection.algebraic_keys]
+
+            raise PharmaPyNonImplementedError(
+                f"CasadiBackend takes sensitivities (eval_sens=True) of "
+                f"differential states only, and this {type(unit).__name__} "
+                f"has the algebraic states {keys}, such as the tear states "
+                "of a recycle with tear_mode='algebraic': sensitivities on "
+                "IDAS are not taken.")
+
+        jumping = [event.name for event in unit.compiled_events
+                   if not getattr(event, 'continuous_rates', False)]
+
+        if jumping:
+            raise PharmaPyNonImplementedError(
+                f"CasadiBackend steps through events without locating "
+                f"them, and the rates may jump at the events {jumping} of "
+                f"this {type(unit).__name__} (StateEvent.continuous_rates "
+                "is False). The sensitivities jump there too, which the "
+                "stepped-through solve would leave out. Use "
+                "JaxAssimuloBackend, which locates the event and applies "
+                "the jump, or declare continuous_rates=True on an event "
+                "whose rates do not jump.")
 
     def _refuse_unsupported(self, unit, eval_sens, jac_v_prod):
         """

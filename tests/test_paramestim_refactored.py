@@ -8,11 +8,11 @@ What is pinned here, and where each expected value comes from:
   without any solver of sensitivities, against sensitivities written into
   the result by hand.
 - Parameters used to make synthetic data are recovered from a perturbed
-  start: the CSTR's k_1 and k_2, on ``AssimuloBackend`` and on
-  ``JaxAssimuloBackend``, two experiments at two temperatures sharing their
-  constants, and the FVM batch crystallizer's growth constant k_g and order
-  g. The data are the unit's own output at the true values, so the true
-  values are the expected ones.
+  start: the CSTR's k_1 and k_2, on ``AssimuloBackend``,
+  ``JaxAssimuloBackend`` and ``CasadiBackend``, two experiments at two
+  temperatures sharing their constants, and the FVM batch crystallizer's
+  growth constant k_g and order g. The data are the unit's own output at
+  the true values, so the true values are the expected ones.
 - Each experiment's model is compiled once over a whole estimation, and
   ``AssimuloBackend`` warns once per backend that it is slow.
 - The Ziegler case of ``doc/online_docs/examples/param_estimation_solved
@@ -26,7 +26,8 @@ What is pinned here, and where each expected value comes from:
 
 Lanes: the layout and the refusals need neither Assimulo nor JAX and run on
 ``ScipyBackend`` (``unit``); the ``AssimuloBackend`` cases are ``assimulo``;
-the ``JaxAssimuloBackend`` cases are ``jax`` and ``assimulo``. Builders are
+the ``JaxAssimuloBackend`` cases are ``jax`` and ``assimulo``, the
+``CasadiBackend`` case ``jax`` (it skips without CasADi). Builders are
 those of the fork's tests, as ``tests/test_sensitivities.py`` has them,
 without importing ``tests/test_traced_right_hand_side.py``, which needs
 JAX. The refusals take under a second; the estimations a few seconds to
@@ -665,3 +666,35 @@ def test_ziegler_matches_legacy_parameter_estimation():
     assert list(intervals) == estimation.name_params
     assert all(low < value < high for (low, high), value
                in zip(intervals.values(), params))
+
+
+# ---------------------------------------------------------------------
+# CasadiBackend: CasADi's forward sensitivities, one compilation
+# ---------------------------------------------------------------------
+
+@pytest.mark.jax
+def test_reactor_constants_are_recovered_on_casadi():
+    """k_1 and k_2 from 30 % off, as on the other backends, with CasADi's
+    forward sensitivities on the exact derivatives. The model is compiled
+    at the synthetic solve and the sensitivity integrator built at the
+    first iterate; every later iterate reaches CasADi as its input p."""
+    pytest.importorskip("jax")
+    pytest.importorskip("casadi")
+    from PharmaPy.TracedBackends import CasadiBackend
+
+    experiment, truth = synthetic(
+        reactor(CasadiBackend(options=REACTOR_SOLVER)), REACTOR_GRID,
+        ("mole_conc_liquid0", ["A", "C", "D"]), REACTOR_START)
+    estimation = ParameterEstimation(experiment, optimize_flags=REACTOR_FREE)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        params, _, _ = estimation.estimate(optim_options=REACTOR_OPTIONS,
+                                           verbose=False)
+
+    integrator = experiment.unit.integrator
+    assert params == pytest.approx(truth[:2], rel=RECOVERY_RTOL)
+    assert estimation.name_params == ["k_1", "k_2"]
+    assert len(estimation.objfun_iter) > 2
+    assert integrator.compilations == 1
+    assert integrator._built_sensitivities["layout"] == (4, (0, 1))

@@ -31,14 +31,28 @@ value comes from:
   where it can be known then.
 - Switching ``eval_sens`` or the ``free`` mask between solves rebuilds only
   the solver: no compilation, no reset.
+- On ``CasadiBackend`` (CasADi's forward sensitivities) the reactor's agree
+  with the same whole-solve differences, and with JaxAssimuloBackend's on
+  the reactor, the FVM crystallizer and the pair, solver and output states
+  alike. By default CasADi takes no second derivatives;
+  ``second_order_correction=True`` asks them, agrees too, and warns once.
+  The second derivatives CasADi then asks of the Jacobian callback are
+  checked against central differences of the compiled Jacobians, and where
+  JAX gives them as not finite (a square root of a species at zero) they
+  are such differences. New values over twenty solves and switching
+  ``eval_sens`` compile nothing. An event whose rates jump and algebraic
+  states are refused there.
 
 Lanes: the refusals that need neither Assimulo nor JAX are ``unit``; the
 ``AssimuloBackend`` cases are ``assimulo``; the ``JaxAssimuloBackend`` cases
-are ``jax`` and ``assimulo``. Builders follow
+are ``jax`` and ``assimulo``; the ``CasadiBackend`` cases are ``jax`` (they
+skip without CasADi), and ``assimulo`` where JaxAssimuloBackend or whole
+AssimuloBackend solves give their reference. Builders follow
 ``tests/test_traced_right_hand_side.py``, without importing it, which needs
 JAX; the FVM crystallizer is the fork's, with its milder nucleation. Each
-case takes a few seconds, the FVM crystallizer about 13 s: horizons are
-short, and whole-solve references are few.
+case takes a few seconds, the FVM crystallizer about 13 s, and its CasADi
+agreement about 10 s: horizons are short, and whole-solve references are
+few.
 
 Units: volume [m**3], flow [m**3/s], mass [kg], molar concentration
 [kmol/m**3], temperature [K], time [s].
@@ -772,6 +786,32 @@ def jax_assimulo(options=None, **kwargs):
         **kwargs)
 
 
+def casadi_backend(options=None, **kwargs):
+    """Return a CasadiBackend, skipping without JAX or CasADi.
+
+    Parameters
+    ----------
+    options : dict, optional
+        Solver options; ``SENSITIVITY_OPTIONS`` by default.
+    **kwargs
+        Other arguments of the backend.
+
+    Returns
+    -------
+    CasadiBackend
+    """
+    pytest.importorskip("jax")
+    pytest.importorskip("casadi")
+    from PharmaPy.TracedBackends import CasadiBackend
+
+    return CasadiBackend(
+        options=dict(SENSITIVITY_OPTIONS if options is None else options),
+        **kwargs)
+
+
+# The backends that take exact sensitivities, by the fork's test ids.
+SENSITIVITY_BACKENDS = {"jax_cvode": jax_assimulo, "casadi": casadi_backend}
+
 needs_jax = [pytest.mark.jax, pytest.mark.assimulo]
 
 
@@ -1055,24 +1095,15 @@ def test_switching_sensitivities_on_and_off_continues_the_solve():
 @pytest.mark.assimulo
 def test_backends_on_jax_without_sensitivities_refuse():
     pytest.importorskip("jax")
-    from PharmaPy.TracedBackends import CasadiBackend, JaxBackend
+    from PharmaPy.TracedBackends import JaxBackend
 
-    backends = [JaxBackend]
+    unit = reactor(JaxBackend())
 
-    try:
-        import casadi  # noqa: F401
-        backends.append(CasadiBackend)
-    except ImportError:
-        pass
-
-    for backend in backends:
-        unit = reactor(backend())
-
-        with pytest.raises(NotImplementedError,
-                           match="sensitivities.*JaxAssimuloBackend.*"
-                                 "AssimuloBackend"):
-            unit.solve_unit(time_grid=REACTOR_GRID, verbose=False,
-                            eval_sens=True)
+    with pytest.raises(NotImplementedError,
+                       match="sensitivities.*JaxAssimuloBackend.*"
+                             "AssimuloBackend"):
+        unit.solve_unit(time_grid=REACTOR_GRID, verbose=False,
+                        eval_sens=True)
 
 
 @pytest.mark.jax
@@ -1106,9 +1137,11 @@ def test_exact_parameter_jacobian_matches_central_differences():
 
 @pytest.mark.jax
 @pytest.mark.assimulo
-def test_reactor_sensitivities_match_differences():
+@pytest.mark.parametrize("backend", sorted(SENSITIVITY_BACKENDS))
+def test_reactor_sensitivities_match_differences(backend):
     """Solver and output fields; the level target acts on the outlet flow
-    directly, so dh/dp counts in ``outlet_vol_flow``."""
+    directly, so dh/dp counts in ``outlet_vol_flow``. On JaxAssimuloBackend
+    (``jax_cvode``) and on CasadiBackend's forward sensitivities."""
     fields = ("mass_j_liquid0", "mole_conc_liquid0", "vessel_vol",
               "outlet_vol_flow", "Total_m_in_vessel")
     expected = whole_solve_differences(reactor, reactor_with_level,
@@ -1117,8 +1150,8 @@ def test_reactor_sensitivities_match_differences():
 
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
-        unit = sensitivity_solve(reactor(jax_assimulo()), REACTOR_GRID,
-                                 reactor_with_level)
+        unit = sensitivity_solve(reactor(SENSITIVITY_BACKENDS[backend]()),
+                                 REACTOR_GRID, reactor_with_level)
 
     assert unit.result.param_names == reactor_with_level(unit).names
     assert_sensitivities_match(unit, REACTOR_GRID, expected,
@@ -1547,3 +1580,446 @@ def test_an_event_handler_of_its_own_is_refused():
     with pytest.raises(PharmaPyNonImplementedError,
                        match=r"StagedReactor.handle_event.*sensitivities"):
         sensitivity_solve(unit, REACTOR_GRID, reactor_with_level)
+
+
+# ---------------------------------------------------------------------
+# CasadiBackend: CasADi's forward sensitivities
+# ---------------------------------------------------------------------
+
+# Agreement of CasadiBackend's and JaxAssimuloBackend's sensitivities [-]:
+# two integrators that share nothing but the compiled model, each to its own
+# tolerance; the fork's bound. Measured 2.7e-9 on the reactor at 1e-10 and
+# 1.7e-7 on the FVM crystallizer at 1e-8.
+AGREEMENT_RTOL = 1e-6
+# A traceable temperature ramp, so that the rates depend on the time [K/s].
+RAMP_RATE = 0.01
+# One absolute tolerance per species mass of the reactor [kg], A to the
+# solvent: CasADi integrates each state divided by its tolerance over the
+# largest (``_CasadiIntegrator._solver_settings``), 1 down to 1e-4 here.
+ATOL_PER_STATE = 1e-10 * np.logspace(0.0, -4.0, 5)
+
+
+@pytest.mark.jax
+@pytest.mark.assimulo
+@pytest.mark.parametrize("form", ["reactor", "crystallizer"])
+def test_casadi_and_cvode_sensitivities_agree(form):
+    """Two integrators that share nothing but the compiled model: CVODES
+    under Assimulo with the exact sensitivity right-hand side, and CasADi's
+    own forward sensitivities on the exact first and second derivatives.
+    The same fields on both, and solver and output states alike agree, so
+    the output states' sensitivities on CasADi are those of the compiled
+    replay. The fork's test is the reactor's; the FVM crystallizer is
+    solved at 1e-8, where 1e-10 took 40 s on CasADi. Its total mass and
+    volume are left out: they hold in a batch, so their sensitivities are
+    rounding, some 1e-5 of nothing apart."""
+    if form == "reactor":
+        build, declare, grid = reactor, reactor_with_level, REACTOR_GRID
+        options = SENSITIVITY_OPTIONS
+        fields = ("mass_j_liquid0", "mole_conc_liquid0", "vessel_vol",
+                  "outlet_vol_flow", "Total_m_in_vessel")
+    else:
+        build, declare, grid = (crystallizer, declare_crystallizer,
+                                CRYST_GRID)
+        options = crystallizer_options(1e-8)
+        fields = ("mass_j_liquid0", "distrib_solid0", "supersat", "mu_n")
+
+    solved = {}
+
+    for name, backend in (("cvode", jax_assimulo),
+                          ("casadi", casadi_backend)):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            solved[name] = sensitivity_solve(build(backend(options)), grid,
+                                             declare)
+
+    cvode, casadi = solved["cvode"], solved["casadi"]
+
+    assert casadi.result.param_names == cvode.result.param_names
+    assert set(casadi.result.sensitivities) == set(
+        cvode.result.sensitivities)
+
+    for field in fields:
+        reference = sensitivity_at(cvode, field, grid)
+        computed = sensitivity_at(casadi, field, grid)
+
+        for column in range(reference.shape[-1]):
+            gap = max_rel(computed[..., column], reference[..., column])
+            assert gap < AGREEMENT_RTOL, (field, column, gap)
+
+
+@pytest.mark.jax
+@pytest.mark.assimulo
+def test_casadi_sensitivities_of_scaled_states_are_unscaled():
+    """With a tolerance per state CasADi integrates scaled states, and so
+    differentiates those; multiplied back by each state's scale, they agree
+    with JaxAssimuloBackend's under the same tolerances."""
+    options = dict(SENSITIVITY_OPTIONS, atol=ATOL_PER_STATE)
+    grid = REACTOR_GRID[:3]  # [s]
+    solved = [sensitivity_solve(reactor(backend(options)), grid,
+                                kinetics_only)
+              for backend in (jax_assimulo, casadi_backend)]
+
+    assert not np.all(solved[1].integrator._scales == 1.0)
+
+    for field in ("mass_j_liquid0", "mole_conc_liquid0", "vessel_vol"):
+        reference, computed = (sensitivity_at(unit, field, grid)
+                               for unit in solved)
+        assert max_rel(computed, reference) < AGREEMENT_RTOL, field
+
+
+@pytest.mark.jax
+@pytest.mark.assimulo
+def test_casadi_gives_a_concurrent_vessel_each_members_sensitivities():
+    """The members' solver states of 6a's pair, against JaxAssimuloBackend,
+    with the same warning that the output states get none."""
+    def declare(unit):
+        """Declare both members' kinetics, R01's k_1 and k_2 free."""
+        parameters = Parameters.kinetics(unit)
+        parameters.free = [True, True] + [False] * 6  # R01's k_1, k_2
+
+        return parameters
+
+    solved = {}
+
+    for name, backend in (("cvode", jax_assimulo),
+                          ("casadi", casadi_backend)):
+        unit = reactor_pair(backend())
+
+        with pytest.warns(RuntimeWarning, match="output states"):
+            solved[name] = sensitivity_solve(unit, REACTOR_GRID, declare)
+
+    for field in ("R01.mass_j_liquid0", "R02.mass_j_liquid0"):
+        reference = sensitivity_at(solved["cvode"], field, REACTOR_GRID)
+        computed = sensitivity_at(solved["casadi"], field, REACTOR_GRID)
+        assert max_rel(computed, reference) < AGREEMENT_RTOL, field
+
+    unit = solved["casadi"]
+    assert unit.result.sensitivities["R02"] is (
+        unit.members["R02"].result.sensitivities)
+
+
+@pytest.mark.jax
+def test_casadi_new_values_compile_nothing_over_twenty_solves():
+    """New values reach CasADi as its input p: twenty sensitivity solves,
+    one compilation and one sensitivity integrator, and the last solve
+    equals a fresh unit's at its values bit for bit."""
+    unit = reactor(casadi_backend())
+    parameters = Parameters.kinetics(unit)
+    nominal = parameters.values()
+    grid = REACTOR_GRID[:3]  # [s]
+
+    for step in range(20):
+        parameters.assign(nominal * (1.0 + 0.01 * step))
+        unit.reset()
+        unit.solve_unit(time_grid=grid, verbose=False, parameters=parameters,
+                        eval_sens=True)
+
+        if step == 0:
+            model = unit.integrator.model
+            built = unit.integrator._built_sensitivities["sensitivities"]
+
+    assert unit.integrator.compilations == 1
+    assert unit.integrator.model is model and model.traces == 1
+    assert unit.integrator._built_sensitivities["sensitivities"] is built
+
+    fresh = reactor(casadi_backend())
+    fresh_parameters = Parameters.kinetics(fresh)
+    fresh_parameters.assign(parameters.values())
+    fresh.solve_unit(time_grid=grid, verbose=False,
+                     parameters=fresh_parameters, eval_sens=True)
+
+    for field in ("mass_j_liquid0", "mole_conc_liquid0", "vessel_vol"):
+        np.testing.assert_array_equal(unit.result.sensitivities[field],
+                                      fresh.result.sensitivities[field])
+
+
+@pytest.mark.jax
+def test_casadi_switches_sensitivities_without_compiling_and_continues():
+    """Q6 on CasADi: eval_sens off, on, off, then another free mask. One
+    compilation, each solve starts where the last ended, and the plain
+    solves keep the plain integrator: the sensitivity one is another."""
+    unit = reactor(casadi_backend())
+    parameters = Parameters.kinetics(unit)
+    starts, ends, plain = [], [], []
+
+    for eval_sens in (False, True, False):
+        unit.solve_unit(runtime=300.0, verbose=False, parameters=parameters,
+                        eval_sens=eval_sens)
+        starts.append(np.asarray(unit.result.mass_j_liquid0)[0])
+        ends.append(np.asarray(unit.result.mass_j_liquid0)[-1])
+
+        assert hasattr(unit.result, "sensitivities") == eval_sens
+
+        if not eval_sens:
+            plain.append(unit.integrator._built["integrator"])
+
+    np.testing.assert_allclose(starts[1], ends[0], rtol=CONTINUATION_RTOL)
+    np.testing.assert_allclose(starts[2], ends[1], rtol=CONTINUATION_RTOL)
+    assert plain[0] is plain[1]
+    assert unit.integrator._built_sensitivities["integrator"] is not plain[0]
+
+    parameters.free = [True, False, True, False]
+    unit.solve_unit(runtime=300.0, verbose=False, eval_sens=True)
+
+    assert unit.result.param_names == ["k_1", "E_{a, 1}"]
+    assert unit.result.sensitivities["mass_j_liquid0"].shape[-1] == 2
+    assert np.ravel(unit.result.time)[0] == 900.0
+    assert unit.integrator.compilations == 1
+
+
+@pytest.mark.jax
+def test_casadi_takes_no_second_derivatives_by_default():
+    """The default leaves Sundials' second-order correction out of the
+    Newton matrix of CasADi's sensitivity equations, as CVODES does under
+    JaxAssimuloBackend: CasADi never asks the Jacobian callback for second
+    derivatives, and nothing warns. The agreement tests above run on this
+    default."""
+    unit = reactor(casadi_backend())
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        sensitivity_solve(unit, REACTOR_GRID[:3], kinetics_only)
+
+    model = unit.integrator.model
+    assert model.counts["jac"] > 0
+    assert model.counts["second"] == 0
+
+
+@pytest.mark.jax
+@pytest.mark.assimulo
+def test_the_second_order_correction_is_an_opt_in_that_warns_once():
+    """``second_order_correction=True`` puts the exact second derivatives
+    into the Newton matrix: CasADi asks them of the Jacobian callback, the
+    sensitivities are JaxAssimuloBackend's, and the backend says once, at
+    its first sensitivity solve, that it is usually slower."""
+    grid = REACTOR_GRID[:3]  # [s]
+    unit = reactor(casadi_backend(dict(SENSITIVITY_OPTIONS,
+                                       second_order_correction=True)))
+
+    with pytest.warns(RuntimeWarning, match=(
+            r"second_order_correction=True.*not the sensitivities.*"
+            r"slower.*measured.*set it False")):
+        sensitivity_solve(unit, grid, reactor_with_level)
+
+    assert unit.integrator.model.counts["second"] > 0
+    reference = sensitivity_solve(reactor(jax_assimulo()), grid,
+                                  reactor_with_level)
+
+    for field in ("mass_j_liquid0", "vessel_vol", "outlet_vol_flow"):
+        assert max_rel(sensitivity_at(unit, field, grid),
+                       sensitivity_at(reference, field, grid)) < (
+            AGREEMENT_RTOL), field
+
+    unit.reset()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sensitivity_solve(unit, grid, reactor_with_level)
+
+    assert not [warning for warning in caught
+                if "second_order_correction" in str(warning.message)]
+
+
+@pytest.mark.jax
+def test_the_second_order_correction_changes_no_plain_solve():
+    """The option reaches the plain integrator as given, where it does
+    nothing: there are no sensitivities to correct. Bit for bit, and no
+    warning."""
+    solved = []
+
+    for extra in ({}, {"second_order_correction": True}):
+        unit = reactor(casadi_backend(dict(SENSITIVITY_OPTIONS, **extra)))
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            solved.append(unit.solve_unit(time_grid=REACTOR_GRID[:3],
+                                          verbose=False))
+
+    np.testing.assert_array_equal(solved[0][1], solved[1][1])
+
+
+@pytest.mark.jax
+def test_casadi_refuses_an_event_whose_rates_jump():
+    """CasADi steps through events: the jump of the sensitivities at the
+    tank's switch would be left out. Refused before the unit is touched,
+    naming the event and the backend that applies the jump."""
+    unit = tank(casadi_backend())
+
+    with pytest.raises(PharmaPyNonImplementedError,
+                       match=r"steps through.*\['tank_level'\].*"
+                             r"JaxAssimuloBackend"):
+        sensitivity_solve(unit, TANK_GRID, declare_tank)
+
+    assert unit.integrator.model is None
+    assert unit.elapsed_time == 0.0
+
+
+@pytest.mark.jax
+def test_casadi_refuses_algebraic_states():
+    """The tear states of an algebraic recycle are solved by IDAS, whose
+    sensitivities are not taken. Refused before anything is compiled."""
+    pytest.importorskip("jax")
+    import test_traced_right_hand_side as forms
+
+    unit = forms.reactor_pair(recycle=True)
+    unit.integrator = casadi_backend()
+
+    with pytest.raises(PharmaPyNonImplementedError,
+                       match=r"differential states only.*algebraic.*IDAS"):
+        sensitivity_solve(unit, REACTOR_GRID, kinetics_only)
+
+    assert unit.integrator.model is None
+
+
+@pytest.mark.jax
+def test_casadi_refuses_sensitivities_with_nothing_free():
+    unit = reactor(casadi_backend())
+    parameters = Parameters.kinetics(unit, free=[False] * 4)
+
+    with pytest.raises(PharmaPyValueError, match="free"):
+        unit.solve_unit(time_grid=REACTOR_GRID, verbose=False,
+                        parameters=parameters, eval_sens=True)
+
+    assert unit.integrator.model is None
+
+
+def ramped_reactor(integrator):
+    """Build the CSTR on a temperature ramp a trace can follow.
+
+    Parameters
+    ----------
+    integrator : IntegratorBackend or None
+        Backend to solve it.
+
+    Returns
+    -------
+    ContinuousReactor
+        Its temperature rises at ``RAMP_RATE`` from ``TEMP_RXN``, so its
+        rates depend on the time.
+    """
+    return reactor(integrator, controller=ContinuousVesselController(
+        lambda time: TEMP_RXN + RAMP_RATE * time, target_volume=VOLUME))
+
+
+@pytest.mark.jax
+def test_casadi_second_derivatives_are_the_jacobians_derivatives():
+    """What CasADi's sensitivity Newton matrix asks of the Jacobian
+    callback, its forward derivatives, taken through CasADi itself, against
+    central differences of ``model.jac``, ``model.jac_params`` and
+    ``model.jac_time`` along the same direction of time, states and free
+    parameters; and the callback's first derivatives against those."""
+    casadi = pytest.importorskip("casadi")
+    pytest.importorskip("jax")
+    from PharmaPy.TracedBackends import TracedModel
+
+    unit = ramped_reactor(None)
+    unit.compile_structure()
+    unit.reset()
+    states = np.asarray(unit.create_solver_init_states(), dtype=float)
+    states = states + 0.05 * np.max(states)  # [kg], every species present
+    parameters = reactor_with_level(unit)
+    parameters.free = [True, False, False, True, True]  # k_1, E_2, level
+    free = parameters.free_index
+    model = TracedModel(unit, 0.0, states, parameters)
+    function = model.casadi_function(free_index=free)
+
+    time = casadi.MX.sym("t")
+    x = casadi.MX.sym("x", states.size)
+    p = casadi.MX.sym("p", free.size)
+    rates = function(time, x, p)
+    blocks = [casadi.jacobian(rates, argument) for argument in (time, x, p)]
+    seed = casadi.MX.sym("seed", 1 + states.size + free.size)
+    second = casadi.jtimes(casadi.vertcat(*map(casadi.vec, blocks)),
+                           casadi.vertcat(time, x, p), seed)
+    evaluate = casadi.Function("second", [time, x, p, seed],
+                               blocks + [second])
+
+    when = 30.0  # [s]
+    values = parameters.free_values()
+    # An asymmetric direction: every state and free parameter moves by its
+    # own share of itself, the time by 1 s per unit.
+    moves = np.linspace(0.3, -0.2, 1 + states.size + free.size)
+    direction = moves * np.concatenate(([1.0], states, values))
+    *first, derivative = (np.asarray(block.full()) for block in
+                          evaluate(when, states, values, direction))
+
+    def jacobians(shift):
+        """Return the three blocks, stacked, ``shift`` along the direction."""
+        moved = model.parameter_values.copy()
+        moved[free] += shift * direction[1 + states.size:]
+        at = (when + shift * direction[0],
+              states + shift * direction[1:1 + states.size], moved)
+
+        return np.concatenate([model.jac_time(*at).ravel(order="F"),
+                               model.jac(*at).ravel(order="F"),
+                               model.jac_params(*at)[:, free].ravel(
+                                   order="F")])
+
+    expected = (jacobians(JACOBIAN_STEP_RATIO)
+                - jacobians(-JACOBIAN_STEP_RATIO)) / (2 * JACOBIAN_STEP_RATIO)
+
+    np.testing.assert_array_equal(first[0].ravel(),
+                                  model.jac_time(when, states))
+    np.testing.assert_array_equal(first[1], model.jac(when, states))
+    np.testing.assert_array_equal(first[2],
+                                  model.jac_params(when, states)[:, free])
+    assert np.any(first[0] != 0)
+    assert max_rel(derivative.ravel(), expected) < 1e-7
+    assert model.counts["second"] > 0 and model.patched_directions == 0
+
+
+@pytest.mark.jax
+def test_non_finite_second_derivatives_are_central_differences():
+    """A square root of B in a custom rate law, with B at zero, has an
+    infinite slope there (``jac`` patches that column); JAX's derivative
+    of the Jacobian along a direction that leaves B alone is 0 times
+    infinity in that column. Those entries are central differences of the
+    patched Jacobian, the direction is counted, and every entry agrees with
+    central differences of ``model.jac`` taken here."""
+    pytest.importorskip("jax")
+    import test_traced_right_hand_side as forms
+    from PharmaPy.TracedBackends import TracedModel
+
+    unit = forms.reactor_without_b()
+    time, states = forms.start(unit)
+    model = TracedModel(unit, time, states, Parameters.kinetics(unit))
+    direction = np.zeros_like(states)
+    direction[0] = 0.01 * states[0]  # [kg] of A per unit; B stays at zero
+
+    derivative = model.jac_tangents(
+        time, states, np.zeros(1), direction[:, None],
+        np.zeros((1, model.parameter_values.size)),
+        blocks=("states",))["states"][..., 0]
+
+    step = 1e-4  # [-] of the direction; the Jacobian is linear in A here
+    expected = (model.jac(time, states + step * direction)
+                - model.jac(time, states - step * direction)) / (2 * step)
+
+    assert model.patched_directions == 1
+    assert np.isfinite(derivative).all()
+    assert max_rel(derivative, expected) < 1e-7
+
+
+@pytest.mark.jax
+def test_second_derivatives_along_the_time_need_a_traceable_profile():
+    """JAX cannot differentiate a function of time it evaluates outside the
+    compiled function, so a direction that moves the time is refused there;
+    one that does not is taken exactly."""
+    pytest.importorskip("jax")
+    from PharmaPy.TracedBackends import TracedModel
+
+    unit = reactor(None, controller=ContinuousVesselController(
+        cooling, target_volume=VOLUME))
+    unit.compile_structure()
+    unit.reset()
+    states = np.asarray(unit.create_solver_init_states(), dtype=float)
+    model = TracedModel(unit, 0.0, states, Parameters.kinetics(unit))
+    no_parameters = np.zeros((1, model.parameter_values.size))
+
+    with pytest.raises(PharmaPyNonImplementedError, match="along the time"):
+        model.jac_tangents(0.0, states, np.ones(1), np.zeros((states.size, 1)),
+                           no_parameters)
+
+    moved = model.jac_tangents(0.0, states, np.zeros(1), states[:, None],
+                               no_parameters, blocks=("states",))
+    assert np.isfinite(moved["states"]).all()

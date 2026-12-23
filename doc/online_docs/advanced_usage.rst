@@ -1468,7 +1468,51 @@ slower; its first sensitivity solve says by how much on a measured case.
 It refuses a unit with an event whose rates jump, whose jump needs the
 event function's exact derivatives, and a :code:`ConcurrentVessel`.
 
-**Refused.** :code:`JaxBackend`, :code:`CasadiBackend`, :code:`ScipyBackend`,
+**On CasADi.** :code:`CasadiBackend` computes sensitivities too, with the
+same call and the same result. They are CasADi's forward sensitivities, on a
+second CVODES integrator that takes the free parameters as inputs, so new
+values compile nothing and switching :code:`eval_sens` or the :code:`free`
+mask resets nothing, as above. CasADi forms their right-hand side from the
+exact Jacobians of the compiled model, and the Newton iterations of the
+equations they add use those Jacobians alone, as CVODES does under
+:code:`JaxAssimuloBackend`. CasADi's second-order correction, which would
+add their second derivatives to the Newton matrix, is off: it changes how
+the iteration converges, not the sensitivities. Measured on a batch
+crystallizer of 25 states with 5 to 13 free parameters, the sensitivities
+agreed to the integration tolerance without it, the steps and Newton
+iterations to within 3 %, and a solve took 2.6 to 6 times as long with it. The output states' sensitivities come from
+the compiled replay, as on :code:`JaxAssimuloBackend`:
+
+.. code-block:: python
+
+    from PharmaPy.TracedBackends import CasadiBackend
+
+    reactor.integrator = CasadiBackend(options={'maxh': 60.0})  # [s]
+    reactor.solve_unit(time_grid=grid, parameters=parameters, eval_sens=True)
+
+    reactor.result.sensitivities['mole_conc_liquid0'].shape  # (7, 5, 2)
+
+To have the correction, pass :code:`second_order_correction=True` among the
+options. Its second derivatives are exact too, from JAX; only an entry that
+JAX gives as not finite is a central difference. The first sensitivity
+solve of such a backend warns that the correction is usually slower.
+
+CasADi does not locate events, it steps through them. Where the rates are
+continuous across an event, the sensitivities need nothing there and come
+out right to the integration tolerance; where the rates jump, the
+sensitivities jump too, and a solve that steps through would leave the
+jump out without a word. So :code:`CasadiBackend` refuses sensitivities for
+a unit with any event not declared :code:`continuous_rates=True`, such as
+:code:`tank_level`, and names :code:`JaxAssimuloBackend`, which applies the
+jump. It also refuses them with algebraic states, among them those of a
+:code:`ConcurrentVessel` with :code:`tear_mode='algebraic'`: IDAS's
+sensitivities are not taken. A :code:`ConcurrentVessel` without them gets
+its members' solver-state sensitivities, as above. On the batch
+crystallizer, with 2 to 13 free parameters, a sensitivity solve took 1.2 to
+1.4 times as long on :code:`CasadiBackend` as on :code:`JaxAssimuloBackend`,
+and on a CSTR with four about two thirds as long.
+
+**Refused.** :code:`JaxBackend`, :code:`ScipyBackend`,
 :code:`AssimuloDAEBackend` and :code:`DiffeqpyBackend` refuse
 :code:`eval_sens=True`, and every backend refuses sensitivities with
 algebraic states. :code:`JaxAssimuloBackend` refuses them with an event
@@ -1581,7 +1625,12 @@ then only takes the new values, as declared parameters:
 estimation, and the sensitivities are exact. An estimation changes
 declared numbers only, so :code:`JaxAssimuloBackend(check_undeclared=False)`
 may leave out the comparison with the unit before each solve, about a
-sixth of the time of the example. Without JAX,
+sixth of the time of the example. :code:`CasadiBackend` works the same
+way: one compilation per unit, and CasADi's integrator for the
+sensitivities is built at the first iterate and then takes each iterate's
+values as its input. Its solves cost about what they cost on
+:code:`JaxAssimuloBackend` (above), and it refuses a unit with an event
+whose rates jump. Without JAX,
 :code:`AssimuloBackend` takes them by CVODES's difference quotients. That
 works but is much slower, and each backend says so with one
 :code:`RuntimeWarning` at its first sensitivity solve. A backend without
@@ -1598,10 +1647,12 @@ on its members, so their fields cannot be measured yet, and
 Not supported
 -------------
 
-Refused with an error: sensitivities on :code:`JaxBackend` and
-:code:`CasadiBackend` (use :code:`JaxAssimuloBackend`, above), algebraic
-states and recycles (use :code:`AssimuloDAEBackend`, or
-:code:`CasadiBackend` below), and the units below that cannot be compiled.
+Refused with an error: sensitivities on :code:`JaxBackend` (use
+:code:`JaxAssimuloBackend` or :code:`CasadiBackend`, above), on
+:code:`CasadiBackend` across an event whose rates jump (use
+:code:`JaxAssimuloBackend`), and with algebraic states on every backend;
+algebraic states and recycles (use :code:`AssimuloDAEBackend`, or
+:code:`CasadiBackend` below); and the units below that cannot be compiled.
 
 CasADi
 ------
@@ -1614,7 +1665,8 @@ tolerances are merged as in :code:`AssimuloBackend`, and declared numbers and
 :code:`check_undeclared` work as above. It does not stop at events: the
 solver steps through them, and a unit with an event that ends the run is
 refused. Without :code:`time_grid` a solve reports 201 times
-(:code:`n_points`).
+(:code:`n_points`). With :code:`eval_sens=True` it also takes
+sensitivities (see Sensitivities, above).
 
 For control, solve short steps from the current state with the set point
 declared, and leave the comparison out:

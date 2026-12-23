@@ -151,6 +151,45 @@ class IntegratorBackend(ABC):
             "which handles them through a mass matrix."
         )
 
+    def _declare_sensitivities(self, unit):
+        """
+        Settle the parameters the sensitivities are taken for.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel or ConcurrentVessel
+            The unit about to be solved.
+
+        Raises
+        ------
+        PharmaPyTypeError
+            If the declaration is not a ``PharmaPy.Parameters.Parameters``.
+        PharmaPyValueError
+            If none of its numbers is free.
+
+        Notes
+        -----
+        With nothing declared, every kinetic parameter of the unit
+        (``Parameters.kinetics``), as legacy ``eval_sens`` did; that
+        declaration is kept for the next solves. For the backends that take
+        sensitivities and keep their declaration as ``self.parameters``:
+        ``AssimuloBackend`` and ``CasadiBackend``.
+        """
+        from PharmaPy.Parameters import Parameters
+
+        if self.parameters is None:
+            self.parameters = Parameters.kinetics(unit)
+
+        if not isinstance(self.parameters, Parameters):
+            raise PharmaPyTypeError(
+                "parameters must be a PharmaPy.Parameters.Parameters, not a "
+                f"{type(self.parameters).__name__}.")
+
+        if not self.parameters.free.any():
+            raise PharmaPyValueError(
+                "Sensitivities (eval_sens=True) need at least one free "
+                f"parameter, and none of {self.parameters.names} is free.")
+
     def invalidate(self):
         """
         Forget the compiled problem, so the next solve compiles afresh.
@@ -659,43 +698,6 @@ class AssimuloBackend(_AssimuloOptions, IntegratorBackend):
                 "JaxAssimuloBackend (PharmaPy.TracedBackends, needs JAX), "
                 "or declare continuous_rates=True on an event whose rates "
                 "do not jump.")
-
-    def _declare_sensitivities(self, unit):
-        """
-        Settle the parameters the sensitivities are taken for.
-
-        Parameters
-        ----------
-        unit : MultiPhaseVessel or ConcurrentVessel
-            The unit about to be solved.
-
-        Raises
-        ------
-        PharmaPyTypeError
-            If the declaration is not a ``PharmaPy.Parameters.Parameters``.
-        PharmaPyValueError
-            If none of its numbers is free.
-
-        Notes
-        -----
-        With nothing declared, every kinetic parameter of the unit
-        (``Parameters.kinetics``), as legacy ``eval_sens`` did; that
-        declaration is kept for the next solves.
-        """
-        from PharmaPy.Parameters import Parameters
-
-        if self.parameters is None:
-            self.parameters = Parameters.kinetics(unit)
-
-        if not isinstance(self.parameters, Parameters):
-            raise PharmaPyTypeError(
-                "parameters must be a PharmaPy.Parameters.Parameters, not a "
-                f"{type(self.parameters).__name__}.")
-
-        if not self.parameters.free.any():
-            raise PharmaPyValueError(
-                "Sensitivities (eval_sens=True) need at least one free "
-                f"parameter, and none of {self.parameters.names} is free.")
 
     def _layout(self):
         """
