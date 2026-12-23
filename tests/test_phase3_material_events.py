@@ -118,7 +118,8 @@ def test_equivalent_output_step_units_preserve_feed_and_sample_ledger():
         candidate = deepcopy(document)
         candidate['numerical']['step'] = step
         assembly = build_bioreactor(candidate, thermo_path=thermo)
-        before, after = assembly.solve()
+        initial, before, after = assembly.solve()
+        np.testing.assert_allclose(initial.vessel_vol, .001, rtol=0., atol=VOLUME_ATOL)  # [m3] before feed
         np.testing.assert_allclose(before.vessel_vol, .0012, rtol=0., atol=VOLUME_ATOL)  # [m3]
         np.testing.assert_allclose(after.vessel_vol, .0011, rtol=0., atol=VOLUME_ATOL)  # [m3]
         expected_mass = (1.0001 + .2) * 11./12.  # [kg], well-mixed withdrawal of 1/12
