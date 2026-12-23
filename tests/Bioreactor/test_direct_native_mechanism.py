@@ -75,3 +75,15 @@ def test_boolean_cannot_supply_a_physical_quantity(section, name):
         document[section][name] = True
     with pytest.raises(ValueError, match=name):
         build_bioreactor(document, thermo_path=EXAMPLES / 'thermo.json')
+
+
+@pytest.mark.parametrize('budget', [
+    {'value': True}, {'values': {'nutrient': 0., 'water': True}},
+])
+def test_inventory_budget_rejects_boolean_limits(budget):
+    # A Boolean must never grant a one-kilogram allowance for a signed residual.
+    document = json.loads((EXAMPLES / 'batch.json').read_text())
+    document['numerical']['inventory_acceptance'] = {'mass_j': dict(unit='kg', **budget)}
+    assembly = build_bioreactor(document, thermo_path=EXAMPLES / 'thermo.json')
+    with pytest.raises(ValueError, match='inventory_acceptance'):
+        assembly.solve()
