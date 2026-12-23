@@ -861,8 +861,9 @@ class NativeBioreactorAssembly:
     _inlets: dict = field(default_factory=dict, repr=False)
     inventory_acceptance: Optional[dict] = None
     construction: dict = field(default_factory=dict)
+    _reset_required: bool = field(default=False, init=False, repr=False)
 
-    def reset(self):
+    def reset(self) -> None:
         """Restore initial inventories and clear the assembly's scheduled inlets."""
         self._inlets.clear()
         self.unit.inlet_connections = []
@@ -871,6 +872,7 @@ class NativeBioreactorAssembly:
             volume.inlet_connections = ()
             volume.volume_rate = 0.  # [m3/s]
         self.unit.reset()
+        self._reset_required = False
 
     def _set_inlet(self, event: Mapping) -> None:
         """Start, change or stop one continuous inlet flow.
@@ -1141,7 +1143,9 @@ class NativeBioreactorAssembly:
         ------
         ValueError
             Complete inputs are required and an addition has unknown
-            composition, or ``report_times`` are invalid (see ``_report_grid``).
+            composition, an operation is infeasible, or report times are invalid.
+        RuntimeError
+            A previous scheduled solve failed. Call ``reset()`` before retrying.
 
         Notes
         -----
@@ -1152,6 +1156,8 @@ class NativeBioreactorAssembly:
         and the final state after terminal operations. Adjacent solve windows
         share the already applied endpoint. Call reset before replaying.
         """
+        if self._reset_required:
+            raise RuntimeError("Incomplete scheduled solve. Call reset() before retrying.")
         audit = self.input_audit()
         if self.require_complete_inputs and audit["incomplete_additions"]:
             raise ValueError("complete feed compositions are required; unknown or unspecified additions remain")
@@ -1174,6 +1180,9 @@ class NativeBioreactorAssembly:
             return (self.unit.result,)
         boundaries = sorted({initial_time, final_time,  # [s]
                              *(time for time, _ in scheduled)})
+        # A snapshot or partial event sequence can update native state before
+        # failure. Only a completed window is safe to continue without reset.
+        self._reset_required = True
         histories = []
         if any(time == initial_time and event['event_type'] != 'flow' for time, event in scheduled):
             histories.append(self._snapshot(initial_time))
@@ -1190,6 +1199,7 @@ class NativeBioreactorAssembly:
             for event in terminal:
                 self._apply_event(event)
             histories.append(self._snapshot(final_time))
+        self._reset_required = False
         return tuple(histories)
 
 
