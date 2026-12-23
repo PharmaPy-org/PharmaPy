@@ -145,6 +145,26 @@ def configured_case(backend, method=None):
 
 # Public solver paths are checked against physical solutions, not event layout.
 @pytest.mark.integration
+def test_scipy_default_and_empty_budgets_return_identical_inventories():
+    """Omitting limits must preserve the same signed RK45 output as an empty map."""
+    fraction = 1.e-10  # [-], trace reactant mass fraction
+    charge = 1.  # [kg], unit charge to isolate trace-scale depletion
+    grid = np.linspace(0., 10., 501)  # [s], 40 reaction times with dense late depletion output
+    # Resolve the initial reactant mass to a thousandth while allowing signed
+    # interpolation residuals near depletion. Their sign is solver dependent.
+    options = {"rtol": 1.e-7, "atol": charge * fraction / 1000.}  # [-], [kg], same relative tolerance as the sequential case
+    results = []
+    for limits in (None, {}):
+        unit = vessel(ScipyBackend(options, method="RK45", inventory_boundaries=True,
+                                   inventory_limits=limits))
+        unit.Phases[0].updatePhase(mass_frac=np.array([fraction, 0., 0., 1.-fraction]), mass=charge)
+        _, states = unit.solve_unit(time_grid=grid, verbose=False)  # [s], [kg]
+        results.append(states)
+    # Identical integration inputs require identical reported values, including roundoff.
+    np.testing.assert_array_equal(results[0], results[1])
+
+
+@pytest.mark.integration
 def test_scipy_sequential_reaction_conserves_and_resolves_transient():
     """B starts empty, grows, and decays; compare with t*exp(-t) exactly."""
     backend = ScipyBackend({'rtol':1e-7, 'atol':1e-12}, inventory_boundaries=True)
