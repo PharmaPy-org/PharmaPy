@@ -29,3 +29,25 @@ def test_pathway_declaration_rejects_duplicate_pathway_identities():
     with pytest.raises(ValueError, match='unique'):
         PathwayModelDefinition(('A',), ('same', 'same'), matrix,
                                [1., 2.], [3., 4.])  # [growth/flux], [objective/flux]
+
+
+def test_depletion_targets_are_owned_by_definition():
+    targets = ['p']
+    rule = dict(type='disable-at-depletion', species='A', pathways=targets)
+    model = PathwayModelDefinition(('A',), ('p',), [[-1.]], [1.], [1.],
+                                   pathway_bound_rules=[rule])
+    targets.clear()
+    assert model.pathway_bound_rules[0]['pathways'] == ('p',)
+
+
+@pytest.mark.parametrize('field,value', [
+    ('exchange_matrix', [[-1., True]]), ('growth_coefficients', [1., False]),
+    ('objective_coefficients', [np.bool_(True), 1.]), ('parameters', {'cap': True}),
+    ('depletion_tolerance', False)])
+def test_declaration_rejects_boolean_quantities(field, value):
+    # Unit coefficients for two identical columns expose mixed numeric coercion.
+    fields = dict(exchange_matrix=[[-1., -1.]], growth_coefficients=[1., 1.],
+                  objective_coefficients=[1., 1.])
+    fields[field] = value
+    with pytest.raises(ValueError, match=field):
+        PathwayModelDefinition(('A',), ('p', 'q'), **fields)
