@@ -4,6 +4,7 @@ import numpy as np
 
 from PharmaPy.IntegratorBackends import check_inventory
 from .BioreactorUnitConverter import BioreactorUnitConverter
+from .input_format import _finite_number
 
 
 # Acceptance requirements stay separate from the integrator's local error controls.
@@ -55,12 +56,10 @@ def inventory_limits(unit, declaration: dict) -> dict:
             values = quantity['value']  # [declared unit]
             if np.ndim(values) != 0:
                 raise ValueError("inventory_acceptance value must be scalar; use named values for components")
-        try:
-            values = np.asarray(values, dtype=float)  # [declared unit]
-        except (TypeError, ValueError) as error:
-            raise ValueError('inventory_acceptance values must be numeric') from error
-        if not np.all(np.isfinite(values)) or np.any(values < 0.):
+        entries = values if 'values' in quantity else [values]  # [declared unit]
+        if any(not _finite_number(value) or value < 0. for value in entries):
             raise ValueError("inventory_acceptance values must be finite and nonnegative")
+        values = np.asarray(values, dtype=float)  # [declared unit]
         if quantity['unit'] == state.units:
             limits[key] = values.copy()  # [state.units]; exact native basis, including specialized units
         else:
