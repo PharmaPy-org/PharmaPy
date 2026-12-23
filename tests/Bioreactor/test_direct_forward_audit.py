@@ -165,3 +165,18 @@ def test_refinement_rejects_one_step_gap_between_event_sides():
     with pytest.raises(ValueError, match='segments must meet'):
         refinement_report(histories, histories, histories, scales={'vessel_vol': [.001]},
                           tolerance=np.finfo(float).eps)  # [m3] initial volume, [-] machine precision
+
+
+@pytest.mark.parametrize('overrides, message', [
+    (dict(report_times=[False, True]), 'report_times'),
+    (dict(report_times=[0., True, 2.]), 'report_times'),
+    (dict(conserved_mass_kg=True), 'conserved_mass_kg'),
+    (dict(reference_index=False), 'reference_index'),
+    (dict(reference_index=True), 'reference_index'),
+])
+def test_convergence_rejects_boolean_quantities_and_indices(overrides, message):
+    case = json.loads((DIRECT_INPUTS / 'batch.json').read_text())
+    options = dict(report_times=[0., 1.], reference_index=0)  # [s] valid comparison grid
+    options.update(overrides)
+    with pytest.raises(ValueError, match=message):
+        run_convergence(case, DIRECT_INPUTS / 'thermo.json', [{}, {}], **options)
