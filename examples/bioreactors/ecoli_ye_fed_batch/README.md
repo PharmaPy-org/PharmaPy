@@ -54,6 +54,8 @@ The notebooks generate forward CSV and PNG/SVG exports under their configured ou
 in temporary directories and compare against the source observations and an
 independent concentration-based Radau calculation. Measurement-only RMSE appears in the feed-scenario table below;
 the source-supplied initial biomass is excluded from those scores.
+For optional sampling, `inputs/observations.json` maps the workbook concentrations
+to `read_observations` and `predict_measurements` at pre-event times.
 
 Native trajectories are checked against independently implemented balances away from event discontinuities. Tests also check event conservation, multiple inlets and stopping, sampling of biological inventories, final volume, equivalent units, and renamed species with a different recipe.
 

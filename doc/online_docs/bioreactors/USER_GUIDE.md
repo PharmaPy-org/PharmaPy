@@ -316,9 +316,10 @@ pools to native phase properties or establish elemental closure.
 
 ### Scheduled operations at the endpoint
 
-Events at time zero apply before integration. Interior events retain the preceding
+A one-point result preserves the state before initial material changes.
+Interior events retain the preceding
 segment's pre-event endpoint and the next segment's post-event initial point.
-Events at the final time now apply exactly once, followed by a one-point native
+Events at the final time apply exactly once, followed by a one-point native
 result holding their post-event state. No integration occurs beyond the requested
 runtime. A final flow change updates the inlet configuration but transports no
 material after that endpoint. At equal times, recipe order is physical order:
@@ -327,8 +328,8 @@ sampling before a feed generally differs from sampling after it.
 Auditing and solving use the same declared-unit event-time conversion. Distinct
 representable instants remain distinct; nearby requested times are not snapped
 to events or endpoints. Call `assembly.reset()` before replaying the
-recipe. Observations selecting the post-event side can use the final one-point
-result. Consumers iterating histories must allow a one-point final segment.
+recipe. Adjacent solve windows share the already applied endpoint. Consumers
+iterating histories must allow a one-point first or last segment.
 The JSON Assimulo path enables the existing native continuous-reporting option
 to retain requested times near the last solver step; it does not interpolate
 missing rows afterward or silently retry with different tolerances.
