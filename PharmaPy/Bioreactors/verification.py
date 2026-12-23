@@ -4,7 +4,7 @@ from copy import deepcopy
 import numpy as np
 
 from .construction import build_bioreactor
-from .input_format import NUMERICAL_FIELDS, normalize_forward_inputs
+from .input_format import NUMERICAL_FIELDS, _finite_number, _numeric_vector, normalize_forward_inputs
 
 
 # Compare named material inventories on the same requested time grid.
@@ -90,18 +90,19 @@ def run_convergence(case: dict, thermo_path, settings: list, *, report_times,
     ValueError
         Settings alter unsupported fields, times are invalid, the explicit
         reference is absent, or a conserved mass is nonfinite/negative.
+        Boolean values are invalid for times, mass and the reference index.
     """
     normalize_forward_inputs(case, definition)
-    times = np.asarray(report_times, dtype=float)  # [s]
-    if (times.ndim != 1 or not times.size
-            or not np.all(np.isfinite(times)) or np.any(np.diff(times) <= 0.)):
+    times = _numeric_vector(report_times, 'report_times')  # [s]
+    if not times.size or np.any(np.diff(times) <= 0.):
         raise ValueError('report_times must be finite and strictly increasing')
     allowed = set(NUMERICAL_FIELDS) | {'method'}
-    if (not settings or not isinstance(reference_index, int)
+    if (not settings or isinstance(reference_index, bool) or not isinstance(reference_index, int)
             or not 0 <= reference_index < len(settings)
             or any(not isinstance(item, dict) or set(item) - allowed for item in settings)):
         raise ValueError('declare numerical settings and a valid reference_index; acceptance must remain fixed')
-    if conserved_mass_kg is not None and (not np.isfinite(conserved_mass_kg) or conserved_mass_kg < 0.):
+    if conserved_mass_kg is not None and (
+            not _finite_number(conserved_mass_kg) or conserved_mass_kg < 0.):
         raise ValueError('conserved_mass_kg must be finite and nonnegative')
     records = []
     for options in settings:
