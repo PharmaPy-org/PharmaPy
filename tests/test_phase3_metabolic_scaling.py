@@ -203,3 +203,11 @@ def test_near_tie_is_qualified_by_solver_accuracy():
     with pytest.warns(UserWarning, match='within solver tolerances'):
         result = ConfiguredPathwayModel(definition).solve_fluxes([1.]*4, 1.)
     assert result.primary_objective == pytest.approx(1.+gap, rel=LP_SOLVER_TOLERANCE)
+
+
+def test_closed_screen_keeps_small_consumption_in_mixed_row():
+    # Neither column can offset the other, even across 18 decades of units.
+    definition = PathwayModelDefinition(('A',), ('p', 'q'), [[-1e9, -1e-9]], [1., 1.], [1., 1.])
+    report = ConfiguredPathwayModel(definition).audit_closed_uptake()
+    assert report['status'] == 'PASS'
+    assert report['maximum_exports'] == pytest.approx({'A': 0., 'growth': 0.}, abs=0.)
