@@ -25,6 +25,8 @@ FloatArray = NDArray[np.float64]
 # the post-solve audit. These do not set physical depletion concentrations.
 LP_SOLVER_TOLERANCE = 1e-9  # [-], established HiGHS primal/dual feasibility target
 FLUX_AUDIT_TOLERANCE = 1e-8  # [-], established relative original-problem audit budget
+LP_OPTIONS = dict(primal_feasibility_tolerance=LP_SOLVER_TOLERANCE,  # [-]
+                  dual_feasibility_tolerance=LP_SOLVER_TOLERANCE)
 DUAL_ZERO_TOLERANCE = 1e-8  # [-], established conservative zero test for optimal duals
 
 
@@ -151,6 +153,27 @@ def _check_flux_constraints(flux, lower, upper, matrix, capacity):
 
 
 # Validate and freeze input arrays before constructing model declarations.
+def _reject_booleans(values, name: str) -> None:
+    """Reject logical values before numeric conversion loses their type.
+
+    Parameters
+    ----------
+    values : scalar or array_like
+        Raw values in the caller's declared units.
+    name : str
+        Field name for the error.
+
+    Raises
+    ------
+    ValueError
+        A quantity is Boolean.
+    """
+    if isinstance(values, np.ndarray) and values.dtype.kind in 'iuf':
+        return
+    if any(isinstance(item, (bool, np.bool_)) for item in np.asarray(values, dtype=object).flat):
+        raise ValueError(f"{name} must contain numbers, not booleans.")
+
+
 def _readonly_vector(values, name, length=None):
     """Return one finite immutable vector with an optional required length.
 
@@ -171,8 +194,9 @@ def _readonly_vector(values, name, length=None):
     Raises
     ------
     ValueError
-        The array is not one-dimensional, is nonfinite, or has the wrong length.
+        The array contains booleans, is not one-dimensional, is nonfinite, or has the wrong length.
     """
+    _reject_booleans(values, name)
     result = np.asarray(values, dtype=float)  # [units of the named coefficient vector]
     if result.ndim != 1 or not np.all(np.isfinite(result)):
         raise ValueError(f"{name} must be a finite one-dimensional sequence.")
@@ -203,8 +227,9 @@ def _readonly_matrix(values, name, shape=None):
     Raises
     ------
     ValueError
-        The array is not two-dimensional, is nonfinite, or has the wrong shape.
+        The array contains booleans, is not two-dimensional, is nonfinite, or has the wrong shape.
     """
+    _reject_booleans(values, name)
     result = np.asarray(values, dtype=float)  # [units of the named coefficient matrix]
     if result.ndim != 2 or not np.all(np.isfinite(result)):
         raise ValueError(f"{name} must be a finite two-dimensional array.")
@@ -305,7 +330,9 @@ class PathwayModelDefinition:
         objective = _readonly_vector(  # [-]
             self.objective_coefficients, "objective_coefficients", len(pathways)
         )
-        parameters = {str(key): float(value) for key, value in self.parameters.items()}
+        _reject_booleans(list(self.parameters.values()), "parameters")
+        _reject_booleans(self.depletion_tolerance, "depletion_tolerance")
+        parameters = {str(key): float(value) for key, value in self.parameters.items()}  # [declared parameter units]
         if any(not key for key in parameters) or not np.isfinite(
             list(parameters.values())
         ).all():
@@ -325,7 +352,8 @@ class PathwayModelDefinition:
             MappingProxyType(dict(item)) for item in self.uptake_constraints
         ))
         object.__setattr__(self, "pathway_bound_rules", tuple(
-            MappingProxyType(dict(item)) for item in self.pathway_bound_rules
+            MappingProxyType(dict(item, pathways=tuple(item.get("pathways", ()))))
+            for item in self.pathway_bound_rules
         ))
         secondary = self.secondary_optimization
         if secondary is not None:
@@ -349,8 +377,8 @@ class PathwayModelDefinition:
         Raises
         ------
         ValueError
-            An uptake or bound rule has an unknown type, missing or extra fields, or
-            references an unknown species, pathway or parameter.
+            A rule has an unknown type or reference, missing or extra fields,
+            or a negative constant capacity.
         """
         state_set = set(self.state_ids)
         pathway_set = set(self.pathway_ids)
@@ -393,6 +421,8 @@ class PathwayModelDefinition:
             ]
             if missing:
                 raise ValueError(f"uptake constraint has unknown parameter references: {missing}")
+            if rule["type"] == "constant" and self.parameters[rule["maximum_parameter"]] < 0.:
+                raise ValueError("constant uptake capacity must be nonnegative")
         for rule in self.pathway_bound_rules:
             if (
                 set(rule) != {"type", "species", "pathways"}
@@ -561,6 +591,7 @@ class ConfiguredPathwayModel:
         self.source_matrix = definition.exchange_matrix
         self.growth_coefficients = definition.growth_coefficients  # [growth units per pathway flux unit]
         self.depletion_tolerance = definition.depletion_tolerance  # [mol/m3]
+        _reject_booleans(exchange_scale, "exchange_scale")
         if not np.isfinite(exchange_scale) or exchange_scale <= 0.:
             raise ValueError('exchange_scale must be finite and positive')
         self.exchange_scale = float(exchange_scale)  # [mol/(kgDW time) per declared flux unit]
@@ -643,7 +674,7 @@ class ConfiguredPathwayModel:
         Raises
         ------
         ValueError
-            Inputs are misaligned, nonfinite or negative where forbidden.
+            Inputs are misaligned, Boolean, nonfinite or negative where forbidden.
         MetabolicInfeasibleError
             The LP is infeasible.
         MetabolicNumericalError
@@ -659,6 +690,8 @@ class ConfiguredPathwayModel:
         When positive optimal dual multipliers certify a unique primary flux,
         lexicographic solves are unnecessary and the audited primary witness is
         retained. An explicitly requested minimum-norm policy still runs.
+        Reported ambiguity includes objectives indistinguishable within solver
+        tolerances. It does not establish an exact mathematical tie.
         Fixed fluxes retain their solved values: a small pathway coordinate can
         carry a significant physical rate when its exchange coefficients are large.
         """
@@ -669,7 +702,8 @@ class ConfiguredPathwayModel:
         if isinstance(concentrations, Mapping):
             if set(concentrations) != set(self.state_names):
                 raise ValueError("concentration identifiers must exactly match state_ids.")
-            state = {name: float(concentrations[name]) for name in self.state_names}
+            _reject_booleans(list(concentrations.values()), "concentrations")
+            state = {name: float(concentrations[name]) for name in self.state_names}  # [mol/m3]
         else:
             values = _readonly_vector(
                 concentrations, "concentrations", len(self.state_names)
@@ -677,6 +711,7 @@ class ConfiguredPathwayModel:
             state = dict(zip(self.state_names, values))
         if not np.isfinite(list(state.values())).all():
             raise ValueError("concentrations must be finite.")
+        _reject_booleans(biomass, "biomass")
         biomass_value = float(biomass) if biomass is not None else np.nan  # [kgDW/m3]
         if not np.isfinite(biomass_value) or biomass_value <= 0.0:
             raise ValueError("biomass must be finite and positive.")
@@ -687,6 +722,7 @@ class ConfiguredPathwayModel:
         state_index = {name: index for index, name in enumerate(self.state_names)}
         expected = {r['output'] for r in self.definition.uptake_constraints if r['type'] == 'provider'}
         supplied = dict(uptake_limits or {})
+        _reject_booleans(list(supplied.values()), "uptake_limits")
         if set(supplied) != expected or any(not np.isfinite(v) or v < 0. for v in supplied.values()):
             raise ValueError('provider uptake limits must match declared outputs and be finite nonnegative capacities')
         for rule in self.definition.uptake_constraints:
@@ -722,8 +758,6 @@ class ConfiguredPathwayModel:
         b_ub = np.asarray(limits, dtype=float) if limits else None
         # Solve more accurately than the final 1e-8 feasibility audit, including
         # each secondary solve that fixes an optimal pathway allocation.
-        solver_options = {"primal_feasibility_tolerance": LP_SOLVER_TOLERANCE,
-                          "dual_feasibility_tolerance": LP_SOLVER_TOLERANCE}
         nonzero_objective = abs(self.definition.objective_coefficients[self.definition.objective_coefficients != 0.])  # [objective/flux]
         # Preserve every nonzero objective coefficient above the solver's absolute
         # cost tolerance; scaling by the largest can erase a smaller physical term.
@@ -731,7 +765,7 @@ class ConfiguredPathwayModel:
         objective_row = self.definition.objective_coefficients / (objective_scale or 1.)  # [-]
         result = _scaled_linprog(
             c=-objective_row,
-            A_ub=a_ub, b_ub=b_ub, bounds=bounds, method="highs", options=solver_options,
+            A_ub=a_ub, b_ub=b_ub, bounds=bounds, method="highs", options=LP_OPTIONS,
         )
         if not result.success:
             if result.status == 2:
@@ -771,7 +805,7 @@ class ConfiguredPathwayModel:
             deterministic_result = _scaled_linprog(
                 c=objective, A_ub=a_ub, b_ub=b_ub,
                 A_eq=equality, b_eq=equality_rhs, bounds=deterministic_bounds, method="highs",
-                options=solver_options,
+                options=LP_OPTIONS,
             )
             if not deterministic_result.success:
                 raise MetabolicNumericalError(f"Pathway LP tie-break failed for {pathway!r}.")
@@ -797,14 +831,14 @@ class ConfiguredPathwayModel:
                                           for name, value in source_values.items()})
         else:
             intervals = (self._source_ranges(a_ub, b_ub, bounds, equality, equality_rhs,
-                                            objective_row, normalized_optimum, solver_options)
+                                            objective_row, normalized_optimum, LP_OPTIONS)
                          if source_ranges or not hasattr(availability, "step_day") else None)
         if intervals is not None:
             ambiguous = tuple(name for name, (low, high) in intervals.items()
                               if not np.isfinite([low, high]).all()
                               or high - low > FLUX_AUDIT_TOLERANCE * max(abs(low), abs(high)))
             if ambiguous and self.definition.secondary_optimization is None:
-                warnings.warn("The primary pathway optimum has ambiguous biological outputs: "
+                warnings.warn("The primary pathway optimum has ambiguous biological outputs within solver tolerances: "
                               + ", ".join(ambiguous)
                               + "; lexicographic selection is numerical, not a biological prediction.",
                               UserWarning, stacklevel=2)
@@ -1014,7 +1048,25 @@ class ConfiguredPathwayModel:
             raise MetabolicNumericalError(f'Pathway minimum-norm selection failed: {result.message}')
 
     # Audit resource-free production independently of a simulated trajectory.
-    def audit_closed_uptake(self):
+    def exchange_keys(self, reserved: str) -> tuple:
+        """Keep model outputs distinct from species with the same name.
+
+        Parameters
+        ----------
+        reserved : str
+            Model output key in the target mapping.
+
+        Returns
+        -------
+        tuple of str
+            Species keys in state order. Prefix all exchanges on collision
+            so even identifiers already starting with "exchange:" stay unique.
+        """
+        if reserved in self.state_names:
+            return tuple("exchange:" + name for name in self.state_names)
+        return self.state_names
+
+    def audit_closed_uptake(self) -> dict:
         """Screen for growth or secretion without net uptake; not elemental closure.
 
         Returns
@@ -1022,18 +1074,31 @@ class ConfiguredPathwayModel:
         dict
             ``status`` (``'PASS'``, ``'FAIL'`` or ``'UNRESOLVED'``) and the maximum
             growth or export reachable with total activity <= 1 and no uptake.
-            Exports above 1e-7 [-] fail; that threshold sits above LP roundoff.
+            Maxima use declared output units per unit activity. If a species
+            is named "growth", all species keys are prefixed with "exchange:".
+            Inconclusive solves or failed feasibility checks return UNRESOLVED.
         """
         count = len(self.pathway_ids)
-        matrix = np.vstack((-self.source_matrix, np.ones(count)))
-        capacity = np.r_[np.zeros(len(self.state_names)), 1.]
-        maxima = {}
+        matrix = np.vstack((-self.source_matrix, np.ones(count)))  # [exchange/activity; -]
+        capacity = np.r_[np.zeros(len(self.state_names)), 1.]  # [zero uptake; unit total activity]
+        bounds = [(0., None)] * count  # [-], nonnegative normalized activity
+        maxima = {}  # [declared output per unit activity]
         for name, objective in [('growth', self.growth_coefficients),
-                                *zip(self.state_names, self.source_matrix)]:
-            result = linprog(-objective, A_ub=matrix, b_ub=capacity,
-                             bounds=(0., None), method='highs')
-            if not result.success:
-                return dict(status='UNRESOLVED', reason=result.message)
-            maxima[name] = max(0., float(-result.fun))  # [declared source-rate units]
-        return dict(status='FAIL' if max(maxima.values()) > 1e-7 else 'PASS',
+                                *zip(self.exchange_keys('growth'), self.source_matrix)]:
+            try:
+                result = _scaled_linprog(-objective, matrix, capacity, bounds, options=LP_OPTIONS)
+                if not result.success:
+                    return dict(status='UNRESOLVED', reason=result.message)
+                _check_flux_constraints(result.x, np.zeros(count), np.full(count, np.inf),
+                                        matrix, capacity)
+            except MetabolicNumericalError as error:
+                return dict(status='UNRESOLVED', reason=str(error))
+            # Zero activity is feasible. Compare against the contributing
+            # terms in this output's own units, never a shared physical floor.
+            value = float(objective @ result.x)  # [output/activity]
+            scale = float(abs(objective) @ result.x)  # [output/activity]
+            if not np.isfinite([value, scale]).all() or value < 0. or 0. < value <= FLUX_AUDIT_TOLERANCE * scale:
+                return dict(status='UNRESOLVED', reason=f'Uncertain closed-uptake maximum for {name}')
+            maxima[name] = value
+        return dict(status='FAIL' if max(maxima.values()) > 0. else 'PASS',
                     maximum_exports=maxima, scope='Normalized total pathway activity <= 1; no net uptake.')
