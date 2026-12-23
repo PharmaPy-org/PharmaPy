@@ -1154,7 +1154,11 @@ def operation_reference(case, config, histories, continuous=False, precision=1.)
     native = case['operation']['volume_policy'] == 'native'
     growth = config['parameters']['rates']['g'] > 0.
     for history in histories:
-        times = history.time/86400.
+        times = history.time/86400.  # [day] 86400 seconds per day
+        if not answer and times.size == 1:
+            # The initial snapshot precedes all operations at the same time.
+            answer.append(state[None, :].copy())
+            continue
         for event in config['recipes']['benchmark']:
             if abs(event['time']['value']-times[0]) > 1e-12:
                 continue
@@ -2095,7 +2099,9 @@ def test_operation_final_endpoint_in_another_unit_is_applied_once():
     case['operation']['runtime'] = {'value': .003, 'unit': 'day'}  # [day]; shorten the fixture to the tested endpoint
     config['recipes']['benchmark'][-1]['time'] = {'value': .003*86400., 'unit': 's'}  # [s]; same direct conversion as declared runtime
     assembly, histories, _ = operation_run(case, config, thermo)
-    before, after = histories
+    initial, before, after = histories
+    np.testing.assert_array_equal(initial.time, [0.])
+    assert network_observed(assembly, initial)[0, 6] == pytest.approx(1., abs=1e-12)  # [L] before feed
     assert network_observed(assembly, before)[-1, 6] == pytest.approx(1.02, abs=1e-12)  # [L]; initial 1 L plus 0.02 L feed
     assert network_observed(assembly, after)[0, 6] == pytest.approx(1.01, abs=1e-12)  # [L]; remove the declared 0.01 L sample
     np.testing.assert_array_equal(after.time, [before.time[-1]])
