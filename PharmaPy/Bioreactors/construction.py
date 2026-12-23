@@ -834,7 +834,7 @@ class NativeBioreactorAssembly:
         Native thermodynamic file, used to build inlet streams.
     inventory_acceptance : dict, optional
         Named absolute negative-error budgets with explicit units. Omission
-        retains legacy output handling; explicit limits preserve raw output.
+        uses the default budgets. Accepted solver output is preserved.
     construction : dict
         Initial assumptions, defaults, physical-basis declarations and numerical
         settings. Returned by input_audit as a defensive copy; this records
