@@ -1637,6 +1637,17 @@ works but is much slower, and each backend says so with one
 sensitivities, such as :code:`ScipyBackend`, refuses at the first solve,
 and the refusals of the sensitivities above apply.
 
+**A smooth FVM.** :code:`OneDFVMMechanism` limits its fluxes with van
+Leer's limiter by default, whose limited slope has a kink wherever
+neighbouring differences of the number density change sign: at the peak
+of a distribution and at the edge of its support. For derivative-based
+estimation, :code:`OneDFVMMechanism(..., limiter='van_albada')` takes van
+Albada's instead, a rational function of those differences with no kink
+(:code:`PharmaPy.Mechanisms.FLUX_LIMITERS` lists both). It is not strictly
+TVD, so a small overshoot is possible at an extremum. On a batch cooling
+crystallizer with a grid of equal cells, the two agreed to 0.3 % on the
+moments, and both held the vessel's mass to 4e-4.
+
 **Limits.** All columns of an experiment share its sample times, and an
 observation cannot be missing. Legacy :code:`PharmaPy.ParamEstim.Experiment`
 and :code:`Measurement`, which allow both, hold a model function rather than
