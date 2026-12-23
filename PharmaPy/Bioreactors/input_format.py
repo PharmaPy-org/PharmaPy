@@ -3,6 +3,9 @@
 from copy import deepcopy
 from math import isfinite
 from numbers import Real
+
+import numpy as np
+
 from .BioreactorUnitConverter import BioreactorUnitConverter
 from .relationships import expand_relationships
 
@@ -41,6 +44,32 @@ def _finite_number(value):
         Whether the value is a finite real number other than a Boolean.
     """
     return isinstance(value, Real) and not isinstance(value, bool) and isfinite(value)
+
+
+def _numeric_vector(values, name: str) -> np.ndarray:
+    """Validate a vector before mixed Boolean and numeric inputs lose their types.
+
+    Parameters
+    ----------
+    values : array_like
+        One-dimensional samples in the declared field unit.
+    name : str
+        Field name for diagnostics.
+
+    Returns
+    -------
+    ndarray
+        Finite floating-point samples in the original units and order.
+
+    Raises
+    ------
+    ValueError
+        The input is not a vector of finite real quantities.
+    """
+    samples = np.asarray(values, dtype=object)  # [field unit]
+    if samples.ndim != 1 or not all(_finite_number(value) for value in samples):
+        raise ValueError(f"{name} must be a one-dimensional vector of finite numbers")
+    return samples.astype(float)
 
 
 def _parameters(values, prefix=""):
