@@ -13,6 +13,9 @@ kg/s. Native vessel balances and the selected integrator advance the state.
 native solves and returns their native result segments. Recipes declare physical
 time units separately from reporting/integration spacing. Distinct representable
 event times remain distinct, and simultaneous events retain their declared order.
+Initial material changes and terminal operations retain both event sides at the
+same time. Adjacent solve windows apply their shared events once. Use
+`assembly.reset()` before replaying the recipe.
 
 Volume is an explicit modeling choice. Native mixture density must agree with
 initial mass and volume. An explicit constant mixture density or additive
