@@ -327,3 +327,27 @@ def test_adjacent_windows_share_one_feed_and_reset_replays_it(backend):
     totals = [before.mass_j_liquid0[-1].sum(), after.mass_j_liquid0[0].sum(),
               continued.mass_j_liquid0[-1].sum(), replay[-1].mass_j_liquid0[-1].sum()]  # [kg]
     np.testing.assert_allclose(totals, [1., 1.5, 1.5, 1.5], rtol=1e-8)  # fixture solver tolerance
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize('time', [0., 1.])  # [s] opening or shared endpoint of the two-second case
+def test_failed_event_cannot_be_skipped_on_retry(time):
+    document = configured_case('scipy')
+    # Even after the first addition, a 2 L sample exceeds the 1.5 L inventory.
+    document['recipes']['batch'] = [
+        dict(event_type='feed', time=time, volume_l=.5, composition='nutrient-free',
+             concentrations_mmol_l={}),  # [L] carrier only
+        dict(event_type='sample', time=time, volume_l=2.),  # [L]
+    ]
+    assembly = build_bioreactor(canonical_input(document), thermo_path=EXAMPLE/'thermo.json')
+    grid = assembly.time_grid  # [s]
+    assembly.time_grid = grid[grid <= 1.]
+    with pytest.raises(ValueError, match='sample volume'):
+        assembly.solve()
+    assembly.time_grid = grid[grid >= time]
+    with pytest.raises(RuntimeError, match='reset'):
+        assembly.solve()
+    assembly.reset()
+    assembly.time_grid = grid
+    with pytest.raises(ValueError, match='sample volume'):
+        assembly.solve()
