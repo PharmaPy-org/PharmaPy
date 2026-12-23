@@ -573,6 +573,53 @@ def crystallizer_train():
                             [StreamLink("CR01", "CR02")])
 
 
+class SplitOnTheProduct(ContinuousVesselController):
+    """Send on a share of the outlet that rises with the vessel's own C.
+
+    The share is written to the link's split key, as a jacket controller
+    writes the utility temperature. It is smooth in the state and stays
+    inside (LOW, LOW + SPAN), so the clip to [0, 1] never acts and the
+    Jacobian carries the split's own derivative.
+    """
+
+    LABEL = "R01->R02"
+    LOW = 0.2  # [-]
+    SPAN = 0.6  # [-]
+    HALF = 0.1  # [kmol/m**3] of C, where the share is half-way
+
+    def actuate(self, time, completed_state, unit, resolved_inlets=None,
+                resolved_outlets=None):
+        """Hold the level, then set the link's share.
+
+        Parameters
+        ----------
+        time, completed_state, unit, resolved_inlets, resolved_outlets
+            As ``Controller.actuate``.
+        """
+        super().actuate(time, completed_state, unit, resolved_inlets,
+                        resolved_outlets)
+
+        product = unit.Phases.Liquids[0].mole_conc[2]  # [kmol/m**3]
+        self.operating_conditions[StreamLink.split_key_for(self.LABEL)] = (
+            self.LOW + self.SPAN * product / (product + self.HALF))  # [-]
+
+
+def controlled_split_pair():
+    """Build two reactors whose link's share the first one's controller sets.
+
+    The link's own fraction is 0, so every share it takes is the
+    controller's; what it does not take leaves as a purge.
+
+    Returns
+    -------
+    ConcurrentVessel
+    """
+    first = reactor(controller=SplitOnTheProduct(lambda time: TEMP_RXN))
+
+    return ConcurrentVessel({"R01": first, "R02": reactor(fed=False)},
+                            [StreamLink("R01", "R02", fraction=0.0)])
+
+
 FORMS = {
     "reactor_batch": lambda: reactor(BatchReactor),
     "reactor_semibatch": lambda: reactor(SemiBatchReactor),
@@ -608,6 +655,8 @@ FORMS = {
     "reactor_pair_controlled": lambda: reactor_pair(controlled=True),
     "reactor_pair_pi_controlled": pi_controlled_pair,
     "reactor_pair_recycle": lambda: reactor_pair(recycle=True),
+    # A link whose share the source's controller sets from its state.
+    "reactor_pair_controlled_split": controlled_split_pair,
     "crystallizer_train": crystallizer_train,
 }
 
