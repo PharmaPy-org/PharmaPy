@@ -47,6 +47,8 @@ The tests compare both runs with independent concentration-based Radau balances,
 check event inventories and final volumes, and verify equivalent units, renamed
 species and Eq. 19 oxygen-demand outputs. Source observations, operating records
 and citations are retained in `reference/` and `inputs/provenance.json`.
+For optional sampling, `inputs/observations.json` maps the workbook concentrations
+to `read_observations` and `predict_measurements` at pre-event times.
 
 Oxygen demand is diagnostic: no dissolved-oxygen feedback or transfer-capacity
 constraint is imposed. The source coefficients are used without refitting.
