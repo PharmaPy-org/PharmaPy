@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from PharmaPy.Bioreactors import build_bioreactor
 from PharmaPy.Bioreactors.construction_checks import density_contract
 from PharmaPy.Bioreactors.input_format import normalize_forward_inputs
 from PharmaPy.Bioreactors.mechanisms import ConfiguredRates, WorkingVolume
@@ -48,3 +49,29 @@ def test_density_contract_rejects_inconsistent_declared_volume():
     operation['initial_volume'] = {'value': 2., 'unit': 'L'}  # [L], inconsistent with 1 kg and 1 kg/L
     with pytest.raises(ValueError, match='initial_mass_kg must agree'):
         density_contract(operation, phase)
+
+
+# Invalid solver inputs must fail at construction, before backend coercion.
+@pytest.mark.parametrize('name', ['relative_tolerance', 'absolute_tolerance'])
+@pytest.mark.parametrize('value', [True, '1', 0., -1., float('nan'), float('inf')])
+def test_invalid_tolerance_fails_at_construction(name, value):
+    document = json.loads((EXAMPLES / 'batch.json').read_text())
+    document['numerical'][name] = value  # [-] relative or [native state units] absolute
+    with pytest.raises(ValueError, match=name):
+        build_bioreactor(document, thermo_path=EXAMPLES / 'thermo.json')
+
+
+@pytest.mark.parametrize('section, name', [
+    ('operation', 'temperature_k'), ('operation', 'initial_mass_kg'),
+    ('operation', 'carrier_density_kg_l'), ('operation', 'initial_volume'),
+    ('operation', 'runtime'), ('numerical', 'step'), ('numerical', 'maximum_step'),
+])
+def test_boolean_cannot_supply_a_physical_quantity(section, name):
+    document = json.loads((EXAMPLES / 'batch.json').read_text())
+    field = document[section][name]
+    if isinstance(field, dict):
+        field['value'] = True
+    else:
+        document[section][name] = True
+    with pytest.raises(ValueError, match=name):
+        build_bioreactor(document, thermo_path=EXAMPLES / 'thermo.json')
