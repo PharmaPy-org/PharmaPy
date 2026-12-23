@@ -814,10 +814,11 @@ class PathwayMetabolism(Mechanism):
         """
         self._step_s = float(step_s)  # [s]
 
-    def reset(self):
-        """Clear the fixed step and the last accepted solution."""
+    def reset(self) -> None:
+        """Clear the step, pathway solution and rate-provider result."""
         self._step_s = None  # [s; None selects instantaneous rates]
         self.last_solution = None
+        self.last_provider_result = None
 
     def audit_conservation(self):
         """Report the scope of conservation evidence for the reduced pathway map.
@@ -956,12 +957,13 @@ class PathwayMetabolism(Mechanism):
                                            uptake_limits=limits)
         self.last_solution = solution
         flux_time = self.flux_time_unit[2:]
+        keys = self.model.exchange_keys('growth_rate')
         provider_result = RateProviderResult(
-            rates={**dict(zip(self.model.state_names,
+            rates={**dict(zip(keys,
                               solution.extracellular_rates * self.unit_converter.exchange_scale)),
                    "growth_rate": solution.growth_rate},
             units={**{name: f"mol/(kgDW {flux_time})"
-                      for name in self.model.state_names},
+                      for name in keys},
                    "growth_rate": f"1/{flux_time}"},
             provider_id="pathway-optimization",
             version="1",
