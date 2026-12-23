@@ -12,6 +12,8 @@ import numpy as np
 import pytest
 from scipy.integrate import solve_ivp
 
+from PharmaPy.Bioreactors import predict_measurements, read_observations
+
 ROOT = Path(__file__).parents[2]
 EXAMPLE = ROOT / 'examples/bioreactors/ecoli_ye_fed_batch'
 DIRECT = Path(__file__).parents[2] / 'examples/bioreactors/ecoli_ye_fed_batch/direct'
@@ -201,6 +203,25 @@ def test_native_feed_inventory_and_independent_kinetics(native_runs, run):
     volume += flow*(case['operation']['runtime']['value']-previous)
     assert rows[-1]['volume_l'] == pytest.approx(volume, abs=1e-11)
     assert (native_runs['EXPORT_DIR'] / run / 'trajectories.csv').exists()
+
+
+@pytest.mark.parametrize('run', ['F10', 'F11'])
+def test_declared_predictions_match_workbook_columns(native_runs, run):
+    declaration = read_input_json(EXAMPLE / 'inputs/observations.json')
+    rows = native_runs['tables'][run]
+    # Use the first row at each endpoint for pre-event readings. Zero placeholders
+    # request predictions independently of any experimental measurements.
+    end = next(row for row in rows if row['time_h'] == rows[-1]['time_h'])
+    samples = {name: dict(time_h=[end['time_h'], 0.], g_l=[0., 0.])  # [h, g/L]
+               for name in declaration['fields']}
+    observations = read_observations(declaration, samples)
+    assembly = native_runs['assemblies'][run]
+    histories = native_runs['solutions'][run][1]
+    predictions = predict_measurements(assembly, histories, declaration, observations)
+    for name, field in predictions.measurements.items():
+        column = name + '_g_l'
+        expected = [rows[0][column], end[column]]  # [g/L] sorted into native time order
+        np.testing.assert_allclose(field.values, expected, rtol=1e-12)  # unit-conversion roundoff
 
 
 def test_notebook_adapter_accepts_renamed_species_and_new_recipe(tmp_path):

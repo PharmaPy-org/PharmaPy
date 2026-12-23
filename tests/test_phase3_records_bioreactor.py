@@ -133,3 +133,29 @@ def test_native_prediction_rejects_missing_exact_sampling_time():
     shifted = read_observations(declaration, source)
     with pytest.raises(RuntimeError, match='absent from the solution'):
         predict_measurements(assembly, histories, declaration, shifted)
+
+
+# The same physical instant can carry two different concentration readings.
+@pytest.mark.parametrize('time', [0., .25, .5])  # [h] start, midpoint and endpoint
+def test_pulse_predictions_preserve_both_sides(time):
+    assembly = native_case(pulse=True)
+    assembly.events[0]['time'] = time  # [h]
+    declaration, source = observation_inputs()
+    for field in source.values():
+        field.update(t=[time], y=[0.])  # [h, g/L] synthetic placeholders independent of predictions
+    observed = read_observations(declaration, source)
+    histories = assembly.solve(report_times=sampling_times(observed))
+    predictions = predict_measurements(assembly, histories, declaration, observed)
+    # No reaction. The pulse adds 2 g in 0.1 L to 1 g in 1 L.
+    for name, expected in [('before', 1.), ('after', 3./1.1)]:  # [g/L]
+        field = predictions.measurements[name]
+        np.testing.assert_array_equal(field.x, observed.measurements[name].x)
+        np.testing.assert_allclose(field.values, [expected], rtol=1e-12)  # dilution roundoff budget
+
+
+@pytest.mark.parametrize('column', ['t', 'y'])
+def test_observation_flags_are_not_zero_samples(column):
+    declaration, source = observation_inputs()
+    source['after'][column][1] = False
+    with pytest.raises(ValueError, match='after.*finite'):
+        read_observations(declaration, source)

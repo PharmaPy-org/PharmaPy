@@ -25,7 +25,7 @@ from PharmaPy.Reactors_Refactored import BatchReactor, SemiBatchReactor, Continu
 from PharmaPy.Streams_Refactored import LiquidStream
 
 from .mechanisms import ConfiguredRates, PathwayMetabolism, RateReconciledCulture, WorkingVolume, DeclaredStreamDensity
-from .input_format import _finite_number, normalize_forward_inputs
+from .input_format import _finite_number, _numeric_vector, normalize_forward_inputs
 from .numerical import inventory_limits
 from .construction_checks import consistent_quantity, density_contract, reaction_contract
 from .BioreactorUnitConverter import BioreactorUnitConverter
@@ -463,14 +463,13 @@ def _event_time_seconds(event, time_unit):
         if isinstance(quantity, Mapping):
             _require_keys(quantity, {'unit', 'value'}, 'event time')
             time_unit, quantity = quantity['unit'], quantity['value']
-        value = float(quantity)  # [declared recipe time unit]
     else:
         raise ValueError("recipe event must declare time")
     if time_unit is None:
         raise ValueError('recipe.time_unit is required for numeric event times')
-    if not np.isfinite(value) or value < 0.0:
+    if not _finite_number(quantity) or quantity < 0.0:
         raise ValueError("recipe event time must be finite and nonnegative")
-    return BioreactorUnitConverter.convert(value, time_unit, 's')
+    return BioreactorUnitConverter.convert(quantity, time_unit, 's')
 
 
 def _normalize_event(event, phase):
@@ -514,6 +513,8 @@ def _normalize_event(event, phase):
                          'or a volume-defined feed for native-volume additions')
     required, optional = fields[event['event_type']]
     _require_keys(event, {'time', 'event_type'} | required, 'recipe event', optional)
+    if any(event[key] is None for key in required):
+        raise ValueError('required recipe event quantities cannot be null')
     event = {key: value for key, value in event.items() if value is not None}
     for name, normalized, target in (('volume', 'volume_l', 'L'),
                                      ('volume_flow', 'volume_l_h', 'L/h'),
@@ -521,6 +522,8 @@ def _normalize_event(event, phase):
         if name in event:
             quantity = event.pop(name)
             _require_keys(quantity, {'unit', 'value'}, name)
+            if not _finite_number(quantity['value']):
+                raise ValueError(f'{name} must be a finite number')
             event[normalized] = BioreactorUnitConverter.convert(quantity['value'], quantity['unit'], target)
     names = list(phase.name_species)
     if 'concentrations' in event:
@@ -529,6 +532,8 @@ def _normalize_event(event, phase):
         unit, values = declaration['unit'], declaration['values']
         if not isinstance(values, Mapping) or set(values) - set(names):
             raise ValueError('feed concentrations must name phase species')
+        if not all(_finite_number(value) for value in values.values()):
+            raise ValueError('feed concentrations must be finite numbers')
         event['concentrations_mmol_l'] = {  # [mmol/L]
             name: BioreactorUnitConverter.convert(value, unit, 'mmol/L',
                                                   molecular_weight_g_mol=phase.mw[names.index(name)])
@@ -536,6 +541,8 @@ def _normalize_event(event, phase):
     if 'target_concentration' in event:
         declaration = event.pop('target_concentration')
         _require_keys(declaration, {'unit', 'value'}, 'target concentration')
+        if not _finite_number(declaration['value']):
+            raise ValueError('target concentration must be a finite number')
         species = event['target_species']
         if species not in names:
             raise ValueError('target concentration must name a phase species')
@@ -787,15 +794,15 @@ def _report_grid(time_grid, report_times, fixed_step):
     Raises
     ------
     ValueError
-        A report time is nonfinite or outside the grid, or, for fixed-step
+        Times must be a numeric scalar or vector. A time is nonfinite or
+        outside the grid, or, for fixed-step
         propagation, does not coincide with a grid point. Inserting a point
         there would change the step sequence and therefore the solution.
     """
     if report_times is None:
         return time_grid
-    times = np.asarray(report_times, dtype=float).reshape(-1)  # [s]
-    if not np.isfinite(times).all():
-        raise ValueError("report times must be finite")
+    requested = np.asarray(report_times, dtype=object)  # [s] preserve mixed Boolean entries
+    times = _numeric_vector(np.atleast_1d(requested), 'report times')  # [s]
     if np.any(times < time_grid[0]) or np.any(times > time_grid[-1]):
         raise ValueError("report times must lie within the simulated time grid")
     new = np.setdiff1d(times, time_grid)  # [s], exact identity preserves distinct observations
@@ -1093,6 +1100,23 @@ class NativeBioreactorAssembly:
             "Reaction dependencies are structural possibilities, not proof of active flux limitation.")
         return report
 
+    def _snapshot(self, time: float):
+        """Record one event side through the native result pipeline.
+
+        Parameters
+        ----------
+        time : float
+            Endpoint time [s].
+
+        Returns
+        -------
+        DynamicResult
+            One native row with the current inventories [kg] and volume [m3].
+        """
+        state = self.unit.complete_state({}, time)  # [native state units]
+        packed = self.unit.solver_state_collection.pack(state)  # [native state units]
+        return self.unit.retrieve_results(np.array([time]), packed[None, :])
+
     def solve(self, *, verbose: bool = False,
               report_times: Optional[ArrayLike] = None) -> tuple:
         """Execute scheduled operations between native reactor solves.
@@ -1124,9 +1148,9 @@ class NativeBioreactorAssembly:
         Event coordinates use physical declarations, independently of output
         spacing. Only exactly equal event times share an instant; recipe order
         is preserved within that instant.
-        Terminal operations are applied once after the last interval; a native
-        one-point result retains their post-event state without integrating
-        beyond the requested endpoint. Call reset before replaying the recipe.
+        One-point results retain the initial state before material operations
+        and the final state after terminal operations. Adjacent solve windows
+        share the already applied endpoint. Call reset before replaying.
         """
         audit = self.input_audit()
         if self.require_complete_inputs and audit["incomplete_additions"]:
@@ -1139,17 +1163,20 @@ class NativeBioreactorAssembly:
             self.unit.compile_integrator(verbose=False)
         if self.inventory_acceptance is not None:
             self.unit.integrator.inventory_limits = inventory_limits(self.unit, self.inventory_acceptance)
-        if not self.events:
-            self.unit.solve_unit(time_grid=time_grid, verbose=verbose)
-            return (self.unit.result,)
         scheduled = self._schedule()
+        initial_time = float(time_grid[0])  # [s]
+        if self.unit.result is not None and self.unit.elapsed_time == initial_time:
+            # The previous window already applied its terminal events.
+            scheduled = [(time, event) for time, event in scheduled if time > initial_time]
         final_time = float(time_grid[-1])  # [s]
         if not scheduled:
             self.unit.solve_unit(time_grid=time_grid, verbose=verbose)
             return (self.unit.result,)
-        boundaries = sorted({float(time_grid[0]), final_time,  # [s]
+        boundaries = sorted({initial_time, final_time,  # [s]
                              *(time for time, _ in scheduled)})
         histories = []
+        if any(time == initial_time and event['event_type'] != 'flow' for time, event in scheduled):
+            histories.append(self._snapshot(initial_time))
         for start, end in zip(boundaries[:-1], boundaries[1:]):
             for time, event in scheduled:
                 if time == start:
@@ -1162,9 +1189,7 @@ class NativeBioreactorAssembly:
         if terminal:
             for event in terminal:
                 self._apply_event(event)
-            states = self.unit.solver_state_collection.pack(self.unit.complete_state({}, final_time))  # [native state units]
-            self.unit.retrieve_results(np.array([final_time]), states[None, :])
-            histories.append(self.unit.result)
+            histories.append(self._snapshot(final_time))
         return tuple(histories)
 
 
