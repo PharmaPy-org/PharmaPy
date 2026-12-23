@@ -1697,12 +1697,67 @@ class PopulationBalanceMechanism(CrossPhaseTransferMechanism):
         return {key: -(net_vol_flow / vol_slurry) * state}
 
 
+def van_leer_limiter(theta):
+    """Van Leer's flux limiter.
+
+    Parameters
+    ----------
+    theta : numpy.ndarray
+        Ratio of neighbouring differences of the number density [-].
+
+    Returns
+    -------
+    numpy.ndarray
+        phi(theta) = (theta + |theta|) / (1 + |theta|) [-].
+
+    Notes
+    -----
+    Second order and TVD, but |theta| puts a kink at theta = 0: the limited
+    slope's derivative jumps where neighbouring differences change sign, at
+    the peak of a distribution and at the edge of its support.
+    """
+    return (np.abs(theta) + theta) / (1 + np.abs(theta))
+
+
+def van_albada_limiter(theta):
+    """Van Albada's flux limiter.
+
+    Parameters
+    ----------
+    theta : numpy.ndarray
+        Ratio of neighbouring differences of the number density [-].
+
+    Returns
+    -------
+    numpy.ndarray
+        phi(theta) = (theta**2 + theta) / (theta**2 + 1) [-].
+
+    Notes
+    -----
+    Second order like van Leer's, and smooth everywhere: the limited slope
+    phi(a/b) * b = (a**2 b + a b**2) / (a**2 + b**2) is a rational function
+    of the neighbouring differences a and b, with no kink where they change
+    sign. That suits derivative-based estimation. It is not strictly TVD:
+    for -1 < theta < 0, phi dips to -0.21 where van Leer's is zero, so a
+    small overshoot is possible at an extremum.
+    """
+    return (theta ** 2 + theta) / (theta ** 2 + 1)
+
+
+# The flux limiters ``OneDFVMMechanism(limiter=...)`` takes, by name.
+FLUX_LIMITERS = {
+    "van_leer": van_leer_limiter,
+    "van_albada": van_albada_limiter,
+}
+
+
 class OneDFVMMechanism(PopulationBalanceMechanism):
     """Finite-volume population balance on a fixed one-dimensional size grid.
 
     Carries the number density n [#/(um m3 slurry)] as cell averages on
     ``x_grid``. Growth and dissolution move crystals between cells through a
-    Van Leer limited flux, nuclei enter the first cell through the boundary
+    limited flux, van Leer's by default or van Albada's (``limiter``,
+    ``FLUX_LIMITERS``); nuclei enter the first cell through the boundary
     flux, and moments and the crystal mass sum over the cells
     (``integrate_over_size``). Agglomeration and breakage kernels add the
     terms of ``FVMKernelSources`` through ``kernel_sources``.
@@ -1736,6 +1791,7 @@ class OneDFVMMechanism(PopulationBalanceMechanism):
         agglomeration=None,
         breakage=None,
         fragments=None,
+        limiter="van_leer",
     ):
         """Finite-volume population balance on a fixed size grid.
 
@@ -1784,12 +1840,17 @@ class OneDFVMMechanism(PopulationBalanceMechanism):
             fragments [-] at each node of one parent at each node, as the
             built-in distributions of ``PharmaPy.CrystallizationKernels`` do.
             Given with ``breakage``.
+        limiter : str, optional
+            Flux limiter of the second-order upwind reconstruction, a key of
+            ``FLUX_LIMITERS``: ``'van_leer'``, the default, or
+            ``'van_albada'``, the smooth one (see ``van_albada_limiter``).
+            Chosen at construction.
 
         Raises
         ------
         ValueError
             If the grid has fewer than two nodes or is not strictly
-            increasing.
+            increasing, or if ``limiter`` is not a key of ``FLUX_LIMITERS``.
         PharmaPyTypeError
             If ``agglomeration`` or ``breakage`` is neither None nor
             callable, or ``fragments`` has no ``grid_counts`` method.
@@ -1817,6 +1878,12 @@ class OneDFVMMechanism(PopulationBalanceMechanism):
         if np.any(np.diff(self.x_grid) <= 0):
             raise ValueError(
                 'The size grid must be strictly increasing.')
+
+        if limiter not in FLUX_LIMITERS:
+            raise ValueError(
+                f"limiter={limiter!r} is not one of {sorted(FLUX_LIMITERS)}.")
+
+        self.limiter = limiter
 
         self.x_grid_sq = self.x_grid**2
         self.x_grid_cu = self.x_grid**3
@@ -2436,11 +2503,11 @@ class OneDFVMMechanism(PopulationBalanceMechanism):
         else:
             theta = (f_diff[1:]/ (f_diff[:-1] + eps * 10))
 
-        #Van-Leer limiter
+        # Flux limiter: van Leer's unless the mechanism was built otherwise
         limiter = np.zeros_like(f_diff)
         limiter = np.set_at(
             limiter, slice(None, -1),
-            (np.abs(theta) + theta) / (1 + np.abs(theta)))  # [-]
+            FLUX_LIMITERS[self.limiter](theta))  # [-]
         self._timers['pop_balance_compute_limiter'] = self._timers.get('pop_balance_compute_limiter',0)+perf_counter()-t0
 
         # t0 = perf_counter()

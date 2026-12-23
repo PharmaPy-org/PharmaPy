@@ -347,6 +347,39 @@ def test_assign_reaches_the_compiled_model_and_the_unit():
     assert model.traces == 1
 
 
+def test_size_dependent_growth_has_an_exact_derivative():
+    """alpha and beta of the growth factor (1 + beta*L)**alpha are inputs of
+    the compiled model: an assigned beta gives the unit's rates without a
+    new trace, and the derivative by beta is exact, not the zero of a number
+    held in the trace."""
+    unit = forms.crystallizer(BatchCrystallizer,
+                              growth=forms.GROWTH + forms.SIZE_FACTOR)
+    time, states = forms.start(unit)
+    states = forms.with_crystals(unit, states)
+    parameters = Parameters.kinetics(unit)
+    beta = parameters.names.index("beta")
+    model = TracedModel(unit, time, states, parameters)
+
+    values = parameters.values()
+    values[beta] *= 2.5  # [1/um]
+    parameters.assign(values)
+    model.refresh_parameters()
+    forms.assert_reproduces(model, unit, [(time, states)])
+
+    exact = model.jac_params(time, states)[:, beta]
+    step = forms.DIFFERENCE_STEP * values[beta]  # [1/um]
+    up, down = values.copy(), values.copy()
+    up[beta] += step
+    down[beta] -= step
+    differences = (model.rhs(time, states, up)
+                   - model.rhs(time, states, down)) / (2 * step)
+
+    assert np.max(np.abs(exact)) > 0
+    assert (np.max(np.abs(exact - differences))
+            < forms.DIFFERENCE_RTOL * np.max(np.abs(differences)))
+    assert model.traces == 1
+
+
 def test_a_concurrent_vessel_takes_each_members_parameters():
     unit = forms.reactor_pair()
     time, states = forms.start(unit)
