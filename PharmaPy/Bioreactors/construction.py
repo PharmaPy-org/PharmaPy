@@ -23,7 +23,7 @@ from PharmaPy.Reactors_Refactored import BatchReactor, SemiBatchReactor, Continu
 from PharmaPy.Streams_Refactored import LiquidStream
 
 from .mechanisms import ConfiguredRates, PathwayMetabolism, WorkingVolume, DeclaredStreamDensity
-from .input_format import normalize_forward_inputs
+from .input_format import _finite_number, normalize_forward_inputs
 from .numerical import inventory_limits
 from .construction_checks import consistent_quantity, density_contract, reaction_contract
 from .BioreactorUnitConverter import BioreactorUnitConverter
@@ -75,6 +75,31 @@ def _require_keys(mapping, required, name, optional=()):
         raise ValueError(f"{name} has " + " and ".join(details))
 
 
+def _positive_number(value, name):
+    """Validate a strictly positive scalar before conversion.
+
+    Parameters
+    ----------
+    value : object
+        Physical quantity or tolerance in the field's declared units.
+    name : str
+        Input field for error reporting.
+
+    Returns
+    -------
+    float
+        Validated value in the same units.
+
+    Raises
+    ------
+    ValueError
+        The input is not a finite, positive real number.
+    """
+    if not _finite_number(value) or value <= 0:
+        raise ValueError(f"{name} must be finite and positive")
+    return float(value)
+
+
 def _quantity_seconds(quantity, name):
     """Convert a ``{'unit', 'value'}`` time quantity to seconds.
 
@@ -101,9 +126,7 @@ def _quantity_seconds(quantity, name):
     unit = quantity["unit"]
     if unit not in _TIME_FACTORS:
         raise ValueError(f"unsupported {name} time unit {unit!r}")
-    value = float(quantity["value"])  # [declared time unit]
-    if not np.isfinite(value) or value <= 0.0:
-        raise ValueError(f"{name} must be finite and positive")
+    value = _positive_number(quantity["value"], name)  # [declared time unit]
     return BioreactorUnitConverter.convert(value, unit, "s")
 
 
@@ -133,7 +156,8 @@ def _quantity_liters(quantity, name):
     factors = BioreactorUnitConverter.VOLUME
     if quantity["unit"] not in factors:
         raise ValueError(f"unsupported {name} volume unit {quantity['unit']!r}")
-    value = BioreactorUnitConverter.convert(quantity["value"], quantity["unit"], "L")
+    volume = _positive_number(quantity["value"], name)  # [declared volume unit]
+    value = BioreactorUnitConverter.convert(volume, quantity["unit"], "L")  # [L]
     if not np.isfinite(value) or value <= 0.0:
         raise ValueError(f"{name} must be finite and positive")
     return value
@@ -342,8 +366,8 @@ def _integrator(numerics):
             optional,
         )
         options = {
-            "rtol": float(numerics["relative_tolerance"]),
-            "atol": float(numerics["absolute_tolerance"]),
+            "rtol": _positive_number(numerics["relative_tolerance"], "relative_tolerance"),  # [-]
+            "atol": _positive_number(numerics["absolute_tolerance"], "absolute_tolerance"),  # [native state units]
         }
         if "maximum_step" in numerics:
             options["max_step" if backend == "scipy" else "maxh"] = _quantity_seconds(  # [s]
@@ -1108,16 +1132,12 @@ def build_bioreactor(case: Mapping, definition: Optional[Mapping] = None,
     temperature_k = operation.get("temperature_k")  # [K; None selects the native default]
     if temperature_k is None:
         temperature_k = 298.15  # [K]; native LiquidPhase default
-    temperature_k = float(temperature_k)  # [K]
-    if not np.isfinite(temperature_k) or temperature_k <= 0.0:
-        raise ValueError("temperature_k must be finite and positive")
+    temperature_k = _positive_number(temperature_k, "temperature_k")  # [K]
     mode = operation["mode"]
     if mode not in _REACTORS:
         raise ValueError(f"unsupported native reactor mode {mode!r}")
-    mass_kg = float(operation["initial_mass_kg"])  # [kg]
-    density = float(operation["carrier_density_kg_l"])  # [kg/L]
-    if not np.isfinite(density) or density <= 0.0:
-        raise ValueError("carrier_density_kg_l must be finite and positive")
+    mass_kg = _positive_number(operation["initial_mass_kg"], "initial_mass_kg")  # [kg]
+    density = _positive_number(operation["carrier_density_kg_l"], "carrier_density_kg_l")  # [kg/L]
     initial_volume_l = _quantity_liters(  # [L]
         operation["initial_volume"], "initial_volume"
     )
