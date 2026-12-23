@@ -2,6 +2,7 @@
 
 from .input_helpers import canonical_input, read_input_json
 from dataclasses import replace
+import json
 from pathlib import Path
 import numpy as np
 import pytest
@@ -214,3 +215,43 @@ def test_closed_uptake_screen_flags_free_growth_without_claiming_elemental_balan
     report = mechanism.audit_conservation()
     assert report['closed_uptake']['status'] == 'FAIL'
     assert report['elemental_balance'] == 'NOT_ASSESSED'
+
+
+# Public schema and native results must preserve field identity across replay.
+def test_pathway_json_rejects_boolean_coefficient():
+    inputs = EXAMPLES / 'generic_batch/inputs'
+    case = json.loads((inputs / 'mechanism.json').read_text())
+    case['model']['pathways']['growth_coefficients'] = [True]
+    with pytest.raises(ValueError, match='growth_coefficients'):
+        build_bioreactor(case, thermo_path=inputs / 'thermo.json')
+
+
+@pytest.mark.parametrize('species', ['growth', 'growth_rate'])
+def test_pathway_species_cannot_replace_growth_outputs(tmp_path, species):
+    inputs = EXAMPLES / 'generic_batch/inputs'
+    thermo = tmp_path / 'thermo.json'
+    thermo.write_text((inputs / 'thermo.json').read_text().replace('nutrient', species))
+    case = json.loads((inputs / 'mechanism.json').read_text().replace('nutrient', species))
+    assembly = build_bioreactor(case, thermo_path=thermo)
+    report = assembly.mechanism.audit_conservation()['closed_uptake']
+    assert report['status'] == 'PASS'
+    assert set(report['maximum_exports']) == {'growth', 'exchange:growth' if species == 'growth' else species}
+    assembly.solve()
+    provider = assembly.mechanism.last_provider_result
+    key = 'exchange:growth_rate' if species == 'growth_rate' else species
+    # Fixture uptake is 2 mol/(kgDW h) and 10 mol are required per kgDW.
+    assert provider.rates == pytest.approx({key: -2., 'growth_rate': .2}, rel=1e-8)
+    assert provider.units == {key: 'mol/(kgDW h)', 'growth_rate': '1/h'}
+
+
+def test_pathway_reset_clears_both_results_and_replays():
+    inputs = EXAMPLES / 'generic_batch/inputs'
+    case = json.loads((inputs / 'mechanism.json').read_text())
+    assembly = build_bioreactor(case, thermo_path=inputs / 'thermo.json')
+    initial = assembly.solve()[-1].biomass_kg_liquid0.copy()  # [kgDW]
+    assert assembly.mechanism.last_provider_result is not None
+    assert assembly.mechanism.last_solution is not None
+    assembly.reset()
+    assert assembly.mechanism.last_provider_result is None
+    assert assembly.mechanism.last_solution is None
+    np.testing.assert_array_equal(assembly.solve()[-1].biomass_kg_liquid0, initial)

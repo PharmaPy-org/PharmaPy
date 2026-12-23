@@ -1,8 +1,10 @@
 """Independent tests for the capabilities introduced at this stack head."""
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
-from PharmaPy.Metabolic.pathways import ConfiguredPathwayModel, PathwayModelDefinition
+from PharmaPy.Metabolic.pathways import ConfiguredPathwayModel, LP_SOLVER_TOLERANCE, PathwayModelDefinition
 pytestmark = pytest.mark.unit
 
 
@@ -115,3 +117,46 @@ def test_pathway_audits_reject_overflowed_absolute_scales():
         _check_flux_constraints(candidate,np.zeros(2),candidate,np.array([[1.,-1.]]),np.array([-1.]))
     with pytest.raises(MetabolicNumericalError, match='primary optimum'):
         ConfiguredPathwayModel._check_primary_face(candidate,np.array([1.,-1.]),1.)
+
+
+# Closed-uptake diagnostics must depend on feasibility, not reporting units.
+@pytest.mark.parametrize('scale', [1e-12, 1., 1e12])
+def test_closed_screen_preserves_sign_under_row_rescaling(scale):
+    # A negative row forces zero activity, a zero row leaves the unit cap.
+    for coefficient, status in [(-scale, 'PASS'), (0., 'FAIL')]:
+        definition = PathwayModelDefinition(('A',), ('p',), [[coefficient]], [scale], [1.])
+        report = ConfiguredPathwayModel(definition).audit_closed_uptake()
+        assert report['status'] == status
+        expected = scale if coefficient == 0. else 0.  # [growth per unit activity]
+        assert report['maximum_exports']['growth'] == pytest.approx(expected, rel=1e-8, abs=0.)
+
+
+def test_closed_screen_separates_growth_and_species():
+    definition = PathwayModelDefinition(('growth', 'exchange:growth'), ('p',),
+                                        [[0.], [0.]], [1.], [1.])
+    report = ConfiguredPathwayModel(definition).audit_closed_uptake()
+    assert report['status'] == 'FAIL'
+    assert report['maximum_exports'] == pytest.approx(
+        {'growth': 1., 'exchange:growth': 0., 'exchange:exchange:growth': 0.})
+
+
+@pytest.mark.parametrize('state,mass', [([1., True, 0., 0.], 1.), (dict(A=True, B=1., P=0., Q=0.), 1.),
+                                        ([1.]*4, np.bool_(True))])
+def test_solve_checks_state_before_conversion(state, mass):
+    with pytest.raises(ValueError, match='concentrations|biomass'):
+        resource_model().solve_fluxes(state, mass)
+
+
+def test_constant_capacity_domain_includes_zero():
+    with pytest.raises(ValueError, match='nonnegative'):
+        resource_model(-1.)
+    np.testing.assert_array_equal(resource_model(0.).solve_fluxes([1.]*4, 1.).fluxes, [0., 0.])
+
+
+def test_near_tie_is_qualified_by_solver_accuracy():
+    # A sub-tolerance objective gap need not resolve the winning column.
+    gap = LP_SOLVER_TOLERANCE / 10.  # [-], one order below dual feasibility
+    definition = replace(resource_model(ambiguous=True).definition, objective_coefficients=[1.+gap, 1.])
+    with pytest.warns(UserWarning, match='within solver tolerances'):
+        result = ConfiguredPathwayModel(definition).solve_fluxes([1.]*4, 1.)
+    assert result.primary_objective == pytest.approx(1.+gap, rel=LP_SOLVER_TOLERANCE)
