@@ -587,6 +587,42 @@ class LiquidStream(BaseStream):
         verbose=True,
         **kwargs,
     ):
+        """Initialize a liquid stream with optional thermal correlations.
+
+        Parameters
+        ----------
+        path_thermo : str or pathlib.Path, optional
+            Thermodynamic property database.
+        temp, pressure : float or ndarray, optional
+            Temperature [K] and absolute pressure [Pa].
+        mass_flow, mole_flow, vol_flow : float or ndarray, optional
+            Total flow on one basis, [kg/s], [mol/s] or [m**3/s], respectively.
+        mass_j_flow : ndarray, optional
+            Species flows [kg/s] in database order, shape (num_species,).
+        mass_frac, mole_frac : ndarray, optional
+            Mass or mole fractions [-] in database order, species axis last.
+        mass_conc, mole_conc : ndarray, optional
+            Concentrations [kg/m**3] or [mol/L], respectively, species axis last.
+        name_solv : str, optional
+            Solvent for concentration closure.
+        controls : dict, optional
+            Deprecated time-dependent controls. Prefer DynamicInlet.
+        num_interpolation_points : int, optional
+            Point count [-] for local Newton interpolation.
+        check_input, verbose : bool, optional
+            Validate composition and emit diagnostic messages, respectively.
+        **kwargs
+            Base parameters including reference temperature temp_ref [K].
+
+        Raises
+        ------
+        ValueError
+            Incompatible quantity or composition specifications.
+
+        Notes
+        -----
+        Heat capacity and vapor pressure data are required only when used.
+        """
         self.phase_family='liquid'
         from PharmaPy.Phases_Refactored import LiquidPhase
         self.phase_class = LiquidPhase
@@ -609,8 +645,12 @@ class LiquidStream(BaseStream):
             verbose=verbose,
             **kwargs,
         )
-        self.cp_liq = np.atleast_2d(self.cp_liq)
-        self.p_vap = np.atleast_2d(self.p_vap)
+        # Match LiquidPhase: missing correlations are checked when evaluated,
+        # not required for construction of an isothermal stream.
+        for property_name in ('cp_liq', 'p_vap'):
+            if property_name in self.__dict__:
+                setattr(self, property_name,
+                        np.atleast_2d(self.__dict__[property_name]))
 class VaporStream(BaseStream):
     LEGACY_CLASS_NAME = 'VaporStream'
     phase_family = 'vapor'
