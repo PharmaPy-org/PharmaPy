@@ -1081,7 +1081,13 @@ class ConfiguredPathwayModel:
         count = len(self.pathway_ids)
         matrix = np.vstack((-self.source_matrix, np.ones(count)))  # [exchange/activity; -]
         capacity = np.r_[np.zeros(len(self.state_names)), 1.]  # [zero uptake; unit total activity]
-        bounds = [(0., None)] * count  # [-], nonnegative normalized activity
+        # With no positive entry in a row, each consumer must be zero:
+        # nonnegative activities cannot offset even a tiny negative term.
+        consumption_only = self.source_matrix[np.all(self.source_matrix <= 0., axis=1)]
+        blocked = np.any(consumption_only < 0., axis=0)
+        lower = np.zeros(count)  # [-], normalized activity
+        upper = np.where(blocked, 0., 1.)  # [-], total activity is at most one
+        bounds = list(zip(lower, upper))  # [-]
         maxima = {}  # [declared output per unit activity]
         for name, objective in [('growth', self.growth_coefficients),
                                 *zip(self.exchange_keys('growth'), self.source_matrix)]:
@@ -1089,8 +1095,7 @@ class ConfiguredPathwayModel:
                 result = _scaled_linprog(-objective, matrix, capacity, bounds, options=LP_OPTIONS)
                 if not result.success:
                     return dict(status='UNRESOLVED', reason=result.message)
-                _check_flux_constraints(result.x, np.zeros(count), np.full(count, np.inf),
-                                        matrix, capacity)
+                _check_flux_constraints(result.x, lower, upper, matrix, capacity)
             except MetabolicNumericalError as error:
                 return dict(status='UNRESOLVED', reason=str(error))
             # Zero activity is feasible. Compare against the contributing
