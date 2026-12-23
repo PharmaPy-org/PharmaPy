@@ -685,6 +685,28 @@ def test_native_reactive_transfer_conserves_mass_and_reaction_heat():
                                expected_rise, rtol=comparison_rtol)
 
 
+@pytest.mark.integration
+@pytest.mark.parametrize("amount", [5.e-13, 2.e-12, 1.])
+def test_fixed_step_rejects_overdraft_at_any_scale(amount):
+    """Test both sides of the former absolute cutoff and a bulk inventory.
+
+    Parameters
+    ----------
+    amount : float
+        Starting reactant mass [kg] for conservative A to B conversion.
+    """
+    from PharmaPy.IntegratorBackends import FixedStepBackend
+
+    # At 1/s, Euler consumes exactly A in one second and twice A in two.
+    masses = np.array([amount, 0., 0., 1.])  # [kg], reactant and 1 kg inert carrier
+    thermo = Path(__file__).parent / "fixtures/native_four_species.json"
+    unit = MultiPhaseVessel(isothermal=True, integrator=FixedStepBackend())
+    unit.Phases = LiquidPhase(thermo, mass=masses.sum(), mass_frac=masses/masses.sum(), verbose=False)
+    unit.intraphase_processes = [IntraPhaseProcess(PhaseRef("liquid", 0), PowerConversion(1))]
+    with pytest.raises(RuntimeError, match="fixed-step propagation violated"):
+        unit.solve_unit(time_grid=np.array([0., 2.]), verbose=False)  # [s]
+
+
 def test_native_batch_reactor_through_solve_unit():
     from PharmaPy.DataClasses import IntraPhaseProcess, TransferResult
     from PharmaPy.IntegratorBackends import FixedStepBackend
@@ -704,7 +726,16 @@ def test_native_batch_reactor_through_solve_unit():
     np.testing.assert_allclose(unit.result.mass_j_liquid0, states)
 
 
-def test_native_paired_transfer_through_solve_unit():
+@pytest.mark.parametrize("step", [1., 25.])
+def test_native_paired_transfer_through_solve_unit(step):
+    """Check exact depletion when transferring the whole donor inventory.
+
+    Parameters
+    ----------
+    step : float
+        Step [s] requesting twice or fifty times the available donor mass.
+        The larger request exposes cancellation in the scaled transfer.
+    """
     from PharmaPy.DataClasses import PhaseConnection, TransferResult
     from PharmaPy.IntegratorBackends import FixedStepBackend
     from PharmaPy.Mechanisms import CrossPhaseTransferMechanism
@@ -716,7 +747,7 @@ def test_native_paired_transfer_through_solve_unit():
                    for _ in range(2)]
     unit.phase_connections = [PhaseConnection(PhaseRef("liquid", 0), PhaseRef("liquid", 1),
                                               None, mechanism=Exchange())]
-    times, states = unit.solve_unit(time_grid=np.arange(3.), verbose=False)
+    times, states = unit.solve_unit(time_grid=step * np.arange(3.), verbose=False)  # [s], [kg]
     np.testing.assert_allclose(states.sum(axis=1), 2.)
     np.testing.assert_allclose(states[1:, 0], 0.)
     np.testing.assert_allclose(states[1:, 4], .5)
