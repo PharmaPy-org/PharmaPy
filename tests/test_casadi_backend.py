@@ -523,16 +523,15 @@ def test_guards_change_nothing_without_memory():
 # Refusals
 # ---------------------------------------------------------------------
 
-@pytest.mark.parametrize("request_, message", [
-    ({"eval_sens": True}, "does not compute sensitivities.*588"),
-    ({"jac_v_prod": True}, "no Jacobian-vector products"),
-])
-def test_unsupported_requests_are_refused(request_, message):
+def test_jacobian_vector_products_are_refused():
+    """Sensitivities, and what is refused with them, are in
+    tests/test_sensitivities.py."""
     unit = forms.reactor()
     unit.integrator = CasadiBackend()
 
-    with pytest.raises(NotImplementedError, match=message):
-        solve(unit, runtime=STEP, **request_)
+    with pytest.raises(NotImplementedError,
+                       match="no Jacobian-vector products"):
+        solve(unit, runtime=STEP, jac_v_prod=True)
 
 
 def test_an_event_that_ends_the_run_is_refused():

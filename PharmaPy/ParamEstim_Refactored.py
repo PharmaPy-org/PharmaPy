@@ -7,9 +7,9 @@ computes sensitivities. Every iterate of the optimizer assigns the parameters
 to every experiment's unit, resets it and solves it with
 ``eval_sens=True``; the residuals come from the result and their Jacobian
 from ``result.sensitivities``, so no finite differences of whole solves are
-taken. On ``JaxAssimuloBackend`` each experiment's model is compiled once,
-at its first solve, and every later solve takes the new values as declared
-parameters.
+taken. On ``JaxAssimuloBackend`` and ``CasadiBackend`` each experiment's
+model is compiled once, at its first solve, and every later solve takes the
+new values as declared parameters.
 
 Everything after the model is legacy PharmaPy's own: the Levenberg-Marquardt
 optimizer (``LevMarq``), the covariance, the iteration table and the plots
@@ -87,9 +87,11 @@ class UnitExperiment:
     ----------
     unit : MultiPhaseVessel
         Built for this experiment only, with an integrator that computes
-        sensitivities: ``JaxAssimuloBackend`` (exact), or ``AssimuloBackend``
-        (difference quotients, much slower; it warns once). It is reset and
-        solved from its initial state at every iterate of the estimation.
+        sensitivities: ``JaxAssimuloBackend`` (exact), ``CasadiBackend``
+        (CasADi's forward sensitivities on the exact derivatives), or
+        ``AssimuloBackend`` (difference quotients, much slower; it warns
+        once). It is reset and solved from its initial state at every
+        iterate of the estimation.
     time_data : array-like
         Sample times [s], shape ``(num_samples,)``, at or after the unit's
         start.
