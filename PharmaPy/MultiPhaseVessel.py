@@ -2548,6 +2548,7 @@ class MultiPhaseVessel():
                 rate_roundoff[state_slice] += budget  # [native state units/s]
         if not np.isfinite(rate_roundoff).all():
             raise ValueError('assembled material rate error budget must be finite')
+        self._material_rate_roundoff = rate_roundoff  # [native inventory units/s]
         if limiter_dt > 0.0:
             non_inlet_rates = predicted_rates - buffer.contributions[buffer.INLET]  # [inventory units/s]
             for key, state_slice in self._positivity_groups:
@@ -2627,7 +2628,10 @@ class MultiPhaseVessel():
 
             aux["transfer_scale"] = factor
             for material_slice, rate in material_writes:
-                row[material_slice] -= (1.0 - factor) * rate
+                # Replace the requested transfer directly. Subtracting its
+                # rejected fraction loses the accepted rate for small factors.
+                row[material_slice] -= rate
+                row[material_slice] += factor * rate
 
             net_vol_rate = aux.get("net_vol_rate", 0.0)  # [m**3/s]
             if net_vol_rate:
