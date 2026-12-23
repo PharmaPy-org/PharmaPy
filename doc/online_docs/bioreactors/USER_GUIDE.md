@@ -713,6 +713,11 @@ columns follow `pathway_ids`. Positive entries denote secretion, negative
 entries uptake. Several activity mixes can achieve the same objective. At zero
 biomass, metabolic production stops while physical transport can continue.
 
+Species keys normally match the input. If a species shares the model key
+`growth_rate` in provider results or `growth` in the closed-uptake report,
+all species keys in that mapping gain the prefix `exchange:`. Reported
+ambiguity includes alternatives indistinguishable within solver tolerances.
+
 Pathway optimization is scaled before solving and audited in original physical
 coordinates. A full-rank certificate from nonzero optimal dual constraints can
 establish a unique primary flux; activity at a vertex alone cannot. Certified
