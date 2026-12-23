@@ -46,8 +46,7 @@ def _segments(histories, field):
                 or np.any(np.diff(times) <= 0.)):
             raise ValueError(f'invalid accepted history for {field}')
         if result:
-            tolerance = 8 * np.finfo(float).eps * max(1., abs(times[0]))  # [s]; native event roundoff convention
-            if (abs(times[0] - result[-1][0][-1]) > tolerance
+            if (times[0] != result[-1][0][-1]
                     or values.shape[1] != result[-1][1].shape[1]):
                 raise ValueError('history segments must meet in time with aligned states')
         result.append((times, values))
@@ -232,13 +231,9 @@ def refinement_report(coarse, medium, fine, *, scales: Mapping, tolerance: float
             for (times, values), (refined_times, refined_values) in zip(left, right):
                 if values.shape[1] != refined_values.shape[1]:
                     raise ValueError('refinement must retain field column order and count')
-                indices = []
-                for time in times:
-                    epsilon = 8 * np.finfo(float).eps * max(1., abs(time))  # [s]; native roundoff convention
-                    hits = np.flatnonzero(abs(refined_times - time) <= epsilon)
-                    if len(hits) != 1:
-                        raise ValueError('refined history must contain every coarser time and event side')
-                    indices.append(hits[0])
+                indices = np.searchsorted(refined_times, times)
+                if np.any(indices == refined_times.size) or not np.array_equal(refined_times[indices], times):
+                    raise ValueError('refined history must contain every coarser time and event side')
                 if times[0] != refined_times[0] or times[-1] != refined_times[-1]:
                     raise ValueError('refinement must retain segment endpoints')
                 largest = max(largest, float(np.max(abs(values-refined_values[indices])/scale)))  # [-]

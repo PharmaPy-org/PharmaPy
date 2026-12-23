@@ -25,6 +25,7 @@ from PharmaPy.ParamEstim import Experiment, Measurement
 
 from .BioreactorUnitConverter import BioreactorUnitConverter
 from .construction import NativeBioreactorAssembly, build_bioreactor
+from .input_format import _numeric_vector
 
 
 # Declaration layout ----------------------------------------------------------
@@ -192,12 +193,10 @@ def read_observations(declaration: Mapping, data: Mapping) -> Experiment:
         entry = data.get(name) if isinstance(data, Mapping) else None
         if not isinstance(entry, Mapping) or not {field['time_key'], field['value_key']} <= set(entry):
             raise ValueError(f"observations lack field {name!r} or its declared columns")
-        sampled = np.asarray(entry[field['time_key']], dtype=float)  # [source time unit]
-        observed = np.asarray(entry[field['value_key']], dtype=float)  # [field unit]
-        if sampled.ndim != 1 or observed.ndim != 1 or not sampled.size or sampled.shape != observed.shape:
+        sampled = _numeric_vector(entry[field['time_key']], f"{name} times")  # [source time unit]
+        observed = _numeric_vector(entry[field['value_key']], f"{name} values")  # [field unit]
+        if not sampled.size or sampled.shape != observed.shape:
             raise ValueError(f"observations for {name!r} need equal nonempty one-dimensional vectors")
-        if not np.isfinite(sampled).all() or not np.isfinite(observed).all():
-            raise ValueError(f"observations for {name!r} must be finite; omit missing samples")
         order = np.argsort(sampled, kind='stable')
         times = np.atleast_1d(BioreactorUnitConverter.convert(
             sampled[order], declaration['time_unit'], 's'))  # [s]
