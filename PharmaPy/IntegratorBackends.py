@@ -1335,6 +1335,35 @@ def _compile_ode_backend(backend, unit, eval_sens, jac_v_prod, name):
 
 
 
+def _boundary_values(unit, states: np.ndarray) -> np.ndarray:
+    """Represent accepted depletion residuals at zero for physical phase use.
+
+    Parameters
+    ----------
+    unit : MultiPhaseVessel
+        Compiled vessel defining constrained inventories.
+    states : ndarray
+        Accepted solver vector or time-by-state history [native units per state].
+
+    Returns
+    -------
+    ndarray
+        Physical values in the same layout and units. Copy only if a constrained
+        value is negative, leaving the signed numerical solution intact.
+    """
+    physical = states
+    collection = unit.solver_state_collection
+    for key, state_slice in collection.slices.items():
+        if not collection.states[key].limit_negative_inventory:
+            continue
+        values = states[..., state_slice]  # [native units per state]
+        if np.any(values < 0.0):
+            if physical is states:
+                physical = states.copy()
+            physical[..., state_slice] = np.maximum(values, 0.0)
+    return physical
+
+
 class FixedStepBackend(IntegratorBackend):
     """Deterministic sequential propagation on a user-supplied native time grid.
 
@@ -1391,13 +1420,16 @@ class FixedStepBackend(IntegratorBackend):
         Returns
         -------
         tuple of ndarray
-            ``(time, states)``.
+            Times [s] and signed solver states [native units per column].
+            Native phase histories use zero for accepted depletion residuals.
         """
         if not self._compiled or self._unit is not unit:
             self.compile_integrator(unit, eval_sens, jac_v_prod, options,
                                     verbose, any_event)
         time, states = self.fast_solve(unit, runtime, time_grid, verbose)
-        unit.retrieve_results(time, states)
+        # Native phase histories use the physical boundary. The solver
+        # trajectory returned to the caller retains every signed residual.
+        unit.retrieve_results(time, _boundary_values(unit, states))
         return time, states
 
     def fast_solve(self, unit, runtime=None, time_grid=None, verbose=True):
@@ -1422,15 +1454,11 @@ class FixedStepBackend(IntegratorBackend):
         Raises
         ------
         ValueError
-            The grid is missing, has fewer than two points or is not increasing.
+            The grid is missing, has fewer than two points or is not increasing,
+            or a constrained initial inventory is negative.
         RuntimeError
-            A constrained state falls below the legacy -1e-12 cutoff
-            [corresponding state units].
-
-        Notes
-        -----
-        Values in [-1e-12, 0) are set to zero [corresponding state units].
-        This retained absolute cutoff is not a proven roundoff bound.
+            A constrained inventory is nonfinite or its deficit exceeds Euler
+            roundoff plus the vessel's per-component rate budget times the step.
         """
         if time_grid is None:
             raise ValueError("FixedStepBackend requires an explicit time_grid")
@@ -1443,24 +1471,38 @@ class FixedStepBackend(IntegratorBackend):
         for key, state_slice in unit.solver_state_collection.slices.items():
             if unit.solver_state_collection.states[key].limit_negative_inventory:
                 constrained.extend(range(state_slice.start, state_slice.stop))
+        if np.any(states[0, constrained] < 0.0):
+            raise ValueError("initial constrained inventories must be nonnegative")
+        eps = np.finfo(float).eps  # [-], relative roundoff for the Euler product and sum
+        physical = states[0]  # [native units per state]
         for index, step in enumerate(np.diff(times)):  # [s]
             for process in unit.intraphase_processes:
                 prepare = getattr(process.mechanism, "prepare_step", None)
                 if prepare is not None:
                     prepare(step)
-            rates = unit.unit_model(times[index], states[index], limiter_dt=step)  # [state units/s]
-            states[index + 1] = states[index] + step * rates
-            if constrained and np.any(states[index + 1, constrained] < -1e-12):
-                raise RuntimeError(
-                    "fixed-step propagation violated a nonnegative inventory constraint"
-                )
-            states[index + 1, constrained] = np.maximum(
-                states[index + 1, constrained], 0.0
-            )
-            # Fixed-step propagation accepts this state before the next closure.
+            rates = unit.unit_model(times[index], physical, limiter_dt=step)  # [state units/s]
+            change = step * rates  # [native units per state]
+            states[index + 1] = states[index] + change
+            inventory = states[index + 1, constrained]  # [native units per state]
+            if not np.all(np.isfinite(inventory)):
+                raise RuntimeError("fixed-step propagation produced a nonfinite inventory")
+            physical = states[index + 1]
+            if np.any(inventory < 0.0):
+                # Keep signed residuals in the trajectory. Only the physical
+                # evaluation of a depleted pool uses its zero boundary.
+                allowance = eps * np.abs(states[index]) + eps * np.abs(change)  # [native units per state]
+                for key, material_slice in unit._positivity_groups:
+                    state_slice = unit.solver_state_collection.slices[key]
+                    allowance[state_slice] += step * unit._material_rate_roundoff[material_slice]
+                lower = np.minimum(states[index, constrained], 0.0) - allowance[constrained]
+                if np.any(inventory < lower):
+                    raise RuntimeError(
+                        "fixed-step propagation violated a nonnegative inventory constraint; "
+                        "check the material balance and step size"
+                    )
+                physical = _boundary_values(unit, physical)
             completed = unit.complete_state(
-                unit.solver_state_collection.unpack(states[index + 1]),
-                times[index + 1],
+                unit.solver_state_collection.unpack(physical), times[index + 1],
             )
             unit.update_phases_from_state(completed)
         return times, states
