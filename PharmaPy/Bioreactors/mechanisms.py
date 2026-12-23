@@ -1115,9 +1115,14 @@ class RateReconciledCulture(ReportedRates, ThermalBiology):
                     or declaration['unit'] != '1/day' or not definition.flux_basis):
                 raise ValueError('death_increment requires expression, unit 1/day and declared flux_basis')
             expression = declaration['expression']
-            if _references(expression, 'accepted_flux') - set(outputs['exchange_fluxes']):
+            try:
+                flux_names = _references(expression, 'accepted_flux')
+                rate_names = _references(expression)
+            except ValueError as error:
+                raise ValueError(f'death_increment: {error}') from error
+            if flux_names - set(outputs['exchange_fluxes']):
                 raise ValueError('death_increment references an undeclared exchange flux')
-            if _references(expression) - set(required_outputs):
+            if rate_names - set(required_outputs):
                 raise ValueError('death_increment references an unavailable provider output')
         self.rate_provider = build_rate_provider(
             rate_provider, definition, required_outputs
