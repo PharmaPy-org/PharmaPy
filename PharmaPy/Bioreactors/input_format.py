@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from math import isfinite
+from numbers import Real
 from .BioreactorUnitConverter import BioreactorUnitConverter
 from .relationships import expand_relationships
 
@@ -26,6 +27,22 @@ STATE_FIELDS = (
 
 
 # Validate fields and normalize the supported input layouts.
+def _finite_number(value):
+    """Check a numeric input before coercion can turn a Boolean into a quantity.
+
+    Parameters
+    ----------
+    value : object
+        Scalar in the field's declared units.
+
+    Returns
+    -------
+    bool
+        Whether the value is a finite real number other than a Boolean.
+    """
+    return isinstance(value, Real) and not isinstance(value, bool) and isfinite(value)
+
+
 def _parameters(values, prefix=""):
     """Read compact coefficient groups as the solvers' named scalar parameters.
 
@@ -55,7 +72,7 @@ def _parameters(values, prefix=""):
         name = f"{prefix}.{key}" if prefix else str(key)
         if isinstance(value, (dict, list)):
             result.update(_parameters(value, name))
-        elif isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value):
+        elif _finite_number(value):
             result[name] = value
         else:
             raise ValueError(f"parameter {name!r} needs a finite numeric value")
@@ -229,6 +246,12 @@ def normalize_forward_inputs(document: dict, definition=None) -> tuple[dict, dic
     recipe = operation.pop('recipe')
     if not isinstance(conditions, dict) or not isinstance(recipe, dict):
         raise ValueError('operation conditions and recipe must be mappings')
+    recipes = declaration['recipes']
+    if not isinstance(recipes, dict):
+        raise ValueError('recipes must be a mapping of names to event lists')
+    for name, events in recipes.items():
+        if not isinstance(events, list) or not all(isinstance(event, dict) for event in events):
+            raise ValueError(f'recipes.{name} must be a list of event mappings')
     numerical = declaration.pop('numerical')
     _numerical_keys(numerical, 'numerical')
     kind = declaration['mechanism']
@@ -262,6 +285,9 @@ def normalize_forward_inputs(document: dict, definition=None) -> tuple[dict, dic
     _keys(state['species'], ('unit', 'amounts'), 'initial species amounts')
     if not isinstance(state['species']['amounts'], dict):
         raise ValueError('initial species amounts must be a mapping')
+    for name, amount in state['species']['amounts'].items():
+        if not _finite_number(amount):
+            raise ValueError(f'initial amount for {name!r} must be a finite number')
     state = _active(state, {'species'}, 'state')
     inactive = ('network', 'transport', 'flux_time_unit')
     for key in inactive:
