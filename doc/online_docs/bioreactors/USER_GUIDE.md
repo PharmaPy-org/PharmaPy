@@ -19,6 +19,9 @@ Recipe times must be explicit quantities such as `{"unit":"h","value":3}`,
 or scalar values with `operation.recipe.time_unit` declared. Output-step units
 never supply physical recipe units. Events beyond the runtime are errors;
 equal-time events run in recipe order. Nearby times are never merged.
+Initial material changes and terminal operations retain both event sides at the
+same time. Adjacent solve windows apply their shared events once. Use
+`assembly.reset()` before replaying the recipe.
 Volumes, flows, densities and
 target concentrations use `{unit,value}` quantities; composition uses
 `concentrations: {unit,values}`. Unknown fields are errors, including misspelled

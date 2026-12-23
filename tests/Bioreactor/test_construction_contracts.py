@@ -164,6 +164,11 @@ def test_feed_time_has_independent_piecewise_first_order_solution(time):
         'composition': 'supplied', 'concentrations_mmol_l': {'biomass': 2.}}]  # [s], [L], [mmol/L]; adds exactly 1 g biomass
     assembly = build_bioreactor(canonical_input(document), thermo_path=EXAMPLE/'thermo.json')
     histories = assembly.solve()
+    if time == 0.:
+        initial, interval = histories
+        np.testing.assert_array_equal(initial.time, [0.])
+        assert initial.mass_j_liquid0[0, 0] == pytest.approx(.001)  # [kg] before delivery
+        assert interval.mass_j_liquid0[0, 0] == pytest.approx(.002)  # [kg] after delivery
     expected = .001*np.exp(-8.) + .001*np.exp(-4.*(2.-time))  # [kg]; independently superposed first-order trajectories
     assert histories[-1].mass_j_liquid0[-1, 0] == pytest.approx(expected, rel=1e-6, abs=1e-11)
 
@@ -265,3 +270,60 @@ def test_molar_conservation_uses_species_weights_and_order(tmp_path):
         'biomass': [-1.], 'water': [1.], 'substrate': [0.], 'product': [0.]}  # [mol/extent]; column-shaped input must not broadcast molecular weights into a false balance
     with pytest.raises(ValueError, match='finite scalars'):
         build_bioreactor(canonical_input(document), thermo_path=path)
+
+
+# Validate raw quantities before conversion can turn a flag into a physical dose.
+@pytest.mark.unit
+@pytest.mark.parametrize('event', [
+    dict(event_type='sample', time=True, volume_l=.1),
+    dict(event_type='sample', time=0., volume_l=False),
+    dict(event_type='flow', time=0., volume_l_h=True),
+    dict(event_type='feed', time=0., volume_l=.1, density_kg_l=True, concentrations_mmol_l={}),
+    dict(event_type='feed', time=0., volume_l=.1, concentrations_mmol_l={'biomass': False}),
+    dict(event_type='stock_to_target', time=0., target_species='biomass',
+         concentrations_mmol_l={'biomass': 2.}, target_concentration_mmol_l=True),
+])  # [s, L, L/h, kg/L, mmol/L] Small additions to the one-litre fixture.
+def test_event_quantities_reject_booleans(event):
+    document = configured_case('scipy')
+    document['recipes']['batch'] = [event]
+    with pytest.raises(ValueError, match='finite'):
+        build_bioreactor(canonical_input(document), thermo_path=EXAMPLE/'thermo.json')
+
+
+@pytest.mark.unit
+def test_required_event_quantity_cannot_be_null():
+    document = configured_case('scipy')
+    document['recipes']['batch'] = [dict(event_type='sample', time=0., volume=None)]  # [s]
+    with pytest.raises(ValueError, match='cannot be null'):
+        build_bioreactor(document, thermo_path=EXAMPLE/'thermo.json')
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('times', [True, [1., False], [[1.]]])  # [s]
+def test_report_times_reject_flags_and_nested_grids(times):
+    assembly = build_bioreactor(configured_case('scipy'), thermo_path=EXAMPLE/'thermo.json')
+    with pytest.raises(ValueError, match='report times'):
+        assembly.solve(report_times=times)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize('backend', ['scipy', pytest.param('assimulo', marks=pytest.mark.assimulo)])
+def test_adjacent_windows_share_one_feed_and_reset_replays_it(backend):
+    if backend == 'assimulo':
+        pytest.importorskip('assimulo')
+    document = configured_case(backend)
+    document['recipes']['batch'] = [dict(event_type='feed', time=1., volume_l=.5,
+        composition='nutrient-free', concentrations_mmol_l={})]  # [s, L] add 0.5 kg at the midpoint
+    assembly = build_bioreactor(canonical_input(document), thermo_path=EXAMPLE/'thermo.json')
+    grid = assembly.time_grid  # [s]
+    assembly.time_grid = grid[grid <= 1.]
+    before, after = assembly.solve()
+    assembly.time_grid = grid[grid >= 1.]
+    continued, = assembly.solve()
+    assembly.reset()
+    assembly.time_grid = grid
+    replay = assembly.solve()
+    # Equal-mass conversion conserves total mass on both sides of the feed.
+    totals = [before.mass_j_liquid0[-1].sum(), after.mass_j_liquid0[0].sum(),
+              continued.mass_j_liquid0[-1].sum(), replay[-1].mass_j_liquid0[-1].sum()]  # [kg]
+    np.testing.assert_allclose(totals, [1., 1.5, 1.5, 1.5], rtol=1e-8)  # fixture solver tolerance
