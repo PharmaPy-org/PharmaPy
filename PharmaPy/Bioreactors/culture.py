@@ -1,9 +1,19 @@
 """Input-declared kinetic rule graphs for native cell-culture mechanisms."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
 import numpy as np
+
+from .input_format import _finite_number
+
+
+# Operand counts follow the formulas in _evaluate. Reductions need at least one term.
+_OPERANDS = {'negate': 1, 'exp': 1, 'subtract': 2, 'divide': 2, 'monod': 2,
+             'greater-select': 3, 'quadratic': 4}
+_REDUCTIONS = {'add', 'multiply', 'minimum', 'maximum'}
+_LEAVES = {'ref', 'parameter', 'constant', 'concentration', 'state', 'condition', 'accepted_flux'}
 
 
 # Flatten configured parameter groups without changing their values.
@@ -274,16 +284,38 @@ def _references(expression, key="ref"):
     -------
     set
         Referenced names found anywhere in the expression.
+
+    Raises
+    ------
+    ValueError
+        An expression has invalid fields, operands or numeric literals.
     """
-    if not isinstance(expression, dict):
+    if _finite_number(expression):
         return set()
-    found = {expression[key]} if set(expression) == {key} else set()
-    for value in expression.values():
-        if isinstance(value, dict):
-            found.update(_references(value, key))
-        elif isinstance(value, list):
-            for item in value:
-                found.update(_references(item, key))
+    if not isinstance(expression, Mapping):
+        raise ValueError('expression must be a finite number or a mapping')
+    if len(expression) == 1 and expression.keys() <= _LEAVES:
+        field, name = next(iter(expression.items()))
+        if not isinstance(name, str) or not name:
+            raise ValueError(f'expression requires a name for {field}')
+        return {name} if field == key else set()
+
+    op = expression.get('op')
+    if not isinstance(op, str) or (op not in _OPERANDS and op not in _REDUCTIONS):
+        raise ValueError(f'unsupported expression operator {op!r}')
+    fields = {'op', 'args'}
+    if op == 'greater-select':
+        fields.add('threshold')
+        if not _finite_number(expression.get('threshold')):
+            raise ValueError('greater-select expression requires a finite threshold')
+    args = expression.get('args')
+    if set(expression) != fields or not isinstance(args, list) or not args:
+        raise ValueError(f'{op} expression requires {sorted(fields)} and a nonempty args list')
+    if op in _OPERANDS and len(args) != _OPERANDS[op]:
+        raise ValueError(f'{op} expression requires {_OPERANDS[op]} operands')
+    found = set()
+    for item in args:
+        found.update(_references(item, key))
     return found
 
 
@@ -307,7 +339,7 @@ def _validate_graph(definition, outputs=None):
     """
     available = set()
     for rule in definition.rule_graph:
-        if set(rule) != {"identifier", "expression"}:
+        if not isinstance(rule, Mapping) or set(rule) != {"identifier", "expression"}:
             raise ValueError("rules require only identifier and expression")
         if _references(rule['expression'], 'accepted_flux'):
             raise ValueError('accepted fluxes are only available after reconciliation')
@@ -387,7 +419,7 @@ def _evaluate(expr, values, definition, state, conditions, accepted_fluxes=None)
         return _evaluate(branch, values, definition, state, conditions, accepted_fluxes)
     args = [
         _evaluate(item, values, definition, state, conditions, accepted_fluxes)
-        for item in expr.get("args", ())
+        for item in expr["args"]
     ]
     if op == "add":
         return sum(args)
