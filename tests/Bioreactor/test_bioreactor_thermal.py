@@ -619,17 +619,18 @@ def test_stock_addition_with_unequal_species_cp_and_sampling_conserves_sensible_
     # 0.01*2000+0.99*1000=1010 J/K; added capacity is 137.5 J/K.
     expected_temperature = (1010.0 * 300.0 + 137.5 * 280.0) / 1147.5  # [K]
     assembly = build_bioreactor(canonical_input(document), thermo_path=path)
-    histories = assembly.solve()
-    for result in histories:
+    initial, mixed, sampled = assembly.solve()
+    np.testing.assert_allclose(initial.global_temp, [INITIAL_TEMPERATURE], rtol=0., atol=1e-8)
+    for result in (mixed, sampled):
         np.testing.assert_allclose(result.global_temp, expected_temperature, rtol=0.0, atol=1e-8)
     substrate = assembly.phase.name_species.index("substrate")
-    np.testing.assert_allclose(histories[0].mass_j_liquid0[:, substrate], 0.0225,
+    np.testing.assert_allclose(mixed.mass_j_liquid0[:, substrate], 0.0225,
                                rtol=0., atol=ATOL)  # [kg], conserved before sampling
-    np.testing.assert_allclose(histories[1].mass_j_liquid0[:, substrate], 0.0200,
+    np.testing.assert_allclose(sampled.mass_j_liquid0[:, substrate], 0.0200,
                                rtol=0., atol=ATOL)  # [kg], 0.0225 * 8/9 remains afterward
-    assert histories[0].vessel_vol[0] == pytest.approx(0.001125, abs=ATOL)  # [m3]
+    assert mixed.vessel_vol[0] == pytest.approx(0.001125, abs=ATOL)  # [m3]
     # [kg] Sampling removes one ninth of the well-mixed mass, preserving T.
-    np.testing.assert_allclose(histories[1].mass_j_liquid0[0], histories[0].mass_j_liquid0[-1] * 8.0 / 9.0,
+    np.testing.assert_allclose(sampled.mass_j_liquid0[0], mixed.mass_j_liquid0[-1] * 8.0 / 9.0,
                                rtol=RTOL, atol=ATOL)
 
 
@@ -694,9 +695,11 @@ def test_canonical_thermal_feeds_preserve_temperature_and_reject_private_compile
                   build_bioreactor(canonical_input(case, definition), thermo_path=path)]
     with pytest.raises(ValueError, match="canonical|combined|separate"):
         build_bioreactor(normalized_case, normalized_definition, thermo_path=path)
-    reference = assemblies[0].solve()[0]
+    initial, reference = assemblies[0].solve()
+    assert initial.global_temp[0] == pytest.approx(INITIAL_TEMPERATURE, abs=1e-8)  # [K]
     assert reference.global_temp[0] == pytest.approx(290.0, abs=1e-8)  # [K]
     for assembly in assemblies[1:]:
-        result = assembly.solve()[0]
+        before, result = assembly.solve()
+        np.testing.assert_array_equal(before.global_temp, initial.global_temp)
         np.testing.assert_array_equal(result.global_temp, reference.global_temp)
         np.testing.assert_array_equal(result.mass_j_liquid0, reference.mass_j_liquid0)
