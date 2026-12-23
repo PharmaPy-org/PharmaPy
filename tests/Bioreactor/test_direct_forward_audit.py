@@ -145,3 +145,23 @@ def test_observation_report_preserves_event_side(side, expected):
     assert field['event_side'] == side
     assert field['metrics']['all']['rmse'] < 1e-8
     assert field['unobserved_head'] and field['unobserved_tail']
+
+
+def test_refinement_distinguishes_adjacent_representable_times():
+    assembly = native_case()
+    adjacent = np.nextafter(assembly.time_grid[1], np.inf)  # [s] smallest distinct later time
+    histories = assembly.solve(report_times=[adjacent])
+    scales = {'mass_j_liquid0': [.001, 1.]}  # [kg] initial nutrient and total mass
+    budget = np.finfo(float).eps  # [-] identical accepted rows agree to machine precision
+    assert refinement_report(histories, histories, histories, scales=scales, tolerance=budget)['passed']
+    missing = native_case().solve()
+    with pytest.raises(ValueError, match='every coarser time'):
+        refinement_report(histories, missing, missing, scales=scales, tolerance=budget)
+
+
+def test_refinement_rejects_one_step_gap_between_event_sides():
+    histories = native_case(pulse=True).solve()
+    histories[1].time[0] = np.nextafter(histories[1].time[0], np.inf)  # [s] smallest gap
+    with pytest.raises(ValueError, match='segments must meet'):
+        refinement_report(histories, histories, histories, scales={'vessel_vol': [.001]},
+                          tolerance=np.finfo(float).eps)  # [m3] initial volume, [-] machine precision
