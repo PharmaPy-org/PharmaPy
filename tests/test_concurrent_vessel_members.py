@@ -779,7 +779,7 @@ def test_the_default_backend_is_the_one_a_vessel_gets():
     ({'wegstein_bounds': (0.0, -1.0)}, PharmaPyValueError, r'\(low, high\)'),
     ({'links': [('R01', 'R01')]}, PharmaPyValueError, 'cannot feed itself'),
     ({'links': [('R01', 'R02', 1.5)]}, PharmaPyValueError,
-     r'must be in \(0, 1\]'),
+     r'must be in \[0, 1\]'),
 ], ids=['members_not_a_dict', 'name', 'member_type', 'tear_mode',
         'sweeps', 'wegstein', 'self_feed', 'fraction'])
 def test_invalid_input_raises_pharmapy_errors(arguments, error, message):

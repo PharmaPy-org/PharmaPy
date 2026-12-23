@@ -1005,7 +1005,7 @@ class ConcurrentVessel:
             If the source or the sink is not a member.
         PharmaPyValueError
             If a member would feed itself, the label is taken, the fraction
-            is outside (0, 1], or the sink inlet is already fed by a link.
+            is outside [0, 1], or the sink inlet is already fed by a link.
         PharmaPyTypeError
             If the source is not a continuous unit with an outlet, or the
             sink is a batch unit.
