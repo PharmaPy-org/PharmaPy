@@ -72,6 +72,11 @@ columns follow `pathway_ids`. Positive entries denote secretion, negative
 entries uptake. Several activity mixes can achieve the same objective. At zero
 biomass, metabolic production stops while physical transport can continue.
 
+Species keys normally match the input. If a species shares the model key
+`growth_rate` in provider results or `growth` in the closed-uptake report,
+all species keys in that mapping gain the prefix `exchange:`. Reported
+ambiguity includes alternatives indistinguishable within solver tolerances.
+
 The LP scales coordinates and constraint rows for the optimizer, then audits the
 original physical bounds and rows. Relative solver feasibility settings are
 1e-9 and the independent returned-flux audit budget is 1e-8; these are numerical
