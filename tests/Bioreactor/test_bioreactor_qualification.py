@@ -1,6 +1,6 @@
 """Independent population, network, constraint, operation and coupled-model checks."""
 
-from .input_helpers import canonical_input, build_case, read_input_json
+from .input_helpers import build_case, read_input_json
 
 
 from functools import partial
@@ -22,7 +22,6 @@ from scipy.integrate import solve_ivp
 from scipy.linalg import expm
 from scipy.optimize import brentq, minimize_scalar
 
-from PharmaPy.Bioreactors import build_bioreactor
 from PharmaPy.Bioreactors.culture import CultureSnapshot
 from PharmaPy.Metabolic.closures.base import MetabolicInfeasibleError, MetabolicNumericalError
 from .reconciliation_reference import (
@@ -523,7 +522,7 @@ def test_population_fixed_step_convergence(variant):
         case['numerics'] = {k: (v if k == 'step' else 'fixed-step' if k == 'backend' else None)
                             for k, v in case['numerics'].items()}
         case['numerics']['step']['value'] = step
-        a = build_bioreactor(canonical_input(case, config), thermo_path=thermo)
+        a = build_case((case, config, thermo))
         histories = a.solve()
         exact = population_reference(histories, variant)
         errors.append(np.max(np.concatenate([abs(population_observed(a,h)-r)/POPULATION_SCALES for h,r in zip(histories,exact)])))
@@ -539,7 +538,7 @@ def test_population_zero_inventory_boundary(boundary):
         config['state']['viable_cells_million'] = 0.
     else:
         config['state']['species']['amounts']['nutrient'] = 0.
-    a = build_bioreactor(canonical_input(case, config), thermo_path=thermo)
+    a = build_case((case, config, thermo))
     result, = a.solve()
     actual = population_observed(a, result)
     np.testing.assert_allclose(actual[:, 0], actual[0, 0], atol=1e-9)
@@ -550,7 +549,7 @@ def test_population_zero_inventory_boundary(boundary):
 
 def test_population_equivalent_molecular_rate_basis():
     case, config, thermo = population_load('constrained_growth')
-    original = build_bioreactor(canonical_input(case, config), thermo_path=thermo).solve()
+    original = build_case((case, config, thermo)).solve()
     config = deepcopy(config)
     config['parameters']['coefficients']['biomass_amount_per_million_cells'] *= 1000.
     for name, declaration in config['model']['kinetics']['flux_basis'].items():
@@ -562,7 +561,7 @@ def test_population_equivalent_molecular_rate_basis():
     for reaction in config['network']['reactions']:
         reaction['lower'] *= 1000.
         reaction['upper'] *= 1000.
-    a = build_bioreactor(canonical_input(case, config), thermo_path=thermo)
+    a = build_case((case, config, thermo))
     converted = a.solve()
     for x, y in zip(original, converted):
         assert np.max(abs(population_observed(a, x)-population_observed(a, y))/POPULATION_SCALES) < 1e-6
@@ -570,7 +569,7 @@ def test_population_equivalent_molecular_rate_basis():
 
 def test_population_equivalent_specific_growth_basis():
     case, config, thermo = population_load('constrained_growth')
-    original = build_bioreactor(canonical_input(case, config), thermo_path=thermo).solve()
+    original = build_case((case, config, thermo)).solve()
     kinetics = config['model']['kinetics']
     kinetics['flux_basis']['growth'] = dict(amount_unit='1', normalization='none', time_unit='day')
     kinetics['kinetic_outputs']['exchange_fluxes']['growth_sink'] = 'growth'
@@ -578,7 +577,7 @@ def test_population_equivalent_specific_growth_basis():
         if reaction['identifier'] == 'growth_sink':
             reaction['stoichiometry']['B'] *= 2.
             reaction['upper'] /= 2.
-    a = build_bioreactor(canonical_input(case, config), thermo_path=thermo)
+    a = build_case((case, config, thermo))
     converted = a.solve()
     for x, y in zip(original, converted):
         assert np.max(abs(population_observed(a, x)-population_observed(a, y))/POPULATION_SCALES) < 1e-6
@@ -591,7 +590,7 @@ def test_reconciliation_copy_preserves_policy(policy):
     if policy == 'relative-regularized':
         config['model']['reconciliation'].update(reconciliation_relative_bound=1.,
                                                 reconciliation_bound_increment=.5)
-    original = build_bioreactor(canonical_input(case, config), thermo_path=thermo).mechanism
+    original = build_case((case, config, thermo)).mechanism
     original.closure.tolerance = 5e-8  # [-]
     copied = deepcopy(original)
     assert copied.closure is not original.closure
@@ -622,7 +621,7 @@ def test_network_trajectories(variant):
 @pytest.mark.parametrize('variant', NETWORK_VARIANTS)
 def test_network_optimum(variant):
     case, config, thermo = network_load(variant)
-    a = build_bioreactor(canonical_input(case, config), thermo_path=thermo)
+    a = build_case((case, config, thermo))
     targets = {n:config['parameters']['rates'][n] for n in ('ua', 'ub', 'p', 'q', 'g')}
     result = a.mechanism._solve(targets)
     flux = dict(zip(result.reaction_ids, result.fluxes))
@@ -649,7 +648,7 @@ def test_network_optimum(variant):
 @pytest.mark.parametrize('variant', ['conflicting', 'switching', 'growth', 'nonunique'])
 def test_network_rename_and_permute(variant, tmp_path):
     case, config, thermo = network_load(variant)
-    a = build_bioreactor(canonical_input(case, config), thermo_path=thermo)
+    a = build_case((case, config, thermo))
     original = a.solve()
     names = ['nutrient_a', 'nutrient_b', 'byproduct']
     identifiers = names+config['network']['internal_metabolites']+[r['identifier'] for r in config['network']['reactions']]
@@ -665,7 +664,7 @@ def test_network_rename_and_permute(variant, tmp_path):
         rule['expression']['parameter'] = '.'.join(rename.get(part, part) for part in path)
     thermo_path = tmp_path/'thermo.json'
     thermo_path.write_text(json.dumps(thermo))
-    b = build_bioreactor(canonical_input(case, config), thermo_path=thermo_path)
+    b = build_case((case, config, thermo_path))
     changed = b.solve()
     assert len(original) == len(changed)
     for x, y in zip(original, changed):
@@ -697,7 +696,7 @@ def test_network_continuous_reference_convergence(variant):
         case['numerics'] = {k:(v if k == 'step' else 'fixed-step' if k == 'backend' else None)
                             for k,v in case['numerics'].items()}
         case['numerics']['step']['value'] = step
-        a = build_bioreactor(canonical_input(case, config), thermo_path=thermo)
+        a = build_case((case, config, thermo))
         histories = a.solve()
         errors.append(max(np.max(abs(network_observed(a,h)-r)/NETWORK_SCALES)
                           for h,r in zip(histories, network_reference(histories, variant, continuous=True))))
@@ -712,7 +711,7 @@ def test_network_adaptive_refinement(change):
         case['numerics']['absolute_tolerance'] /= 10.
     else:
         case['numerics']['maximum_step']['value'] /= 2.
-    a = build_bioreactor(canonical_input(case, config), thermo_path=thermo)
+    a = build_case((case, config, thermo))
     histories = a.solve()
     assert max(np.max(abs(network_observed(a,h)-r)/NETWORK_SCALES)
                for h,r in zip(histories, network_reference(histories, 'growth'))) < 1e-6
@@ -740,7 +739,7 @@ def test_operation_pathway_receives_native_continuous_supply(backend):
     config['state']['species']['amounts']['nutrient']=0.
     config['recipes']['fed_batch']=[dict(time={'value':0.,'unit':'h'},event_type='flow',
         volume_flow={'value':.1,'unit':'L/h'},concentrations={'unit':'mmol/L','values':{'nutrient':1.}},composition='supplied')]
-    a=build_bioreactor(canonical_input(case, config), thermo_path=folder/'thermo.json')
+    a=build_case((case, config, folder/'thermo.json'))
     h=a.solve()[0]
     hours=h.time/3600.
     np.testing.assert_allclose(h.biomass_kg_liquid0,1e-4+1e-5*hours,atol=1e-12,rtol=0.)

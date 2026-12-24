@@ -1248,7 +1248,7 @@ class RateReconciledCulture(Mechanism):
 
     # Build target rates and solve the actual constrained reconciliation.
     def _targets(self, exchange_fluxes):
-        """Build relative-regularized reconciliation targets.
+        """Apply the declared reconciliation policy to the selected fluxes.
 
         Parameters
         ----------
@@ -1258,8 +1258,20 @@ class RateReconciledCulture(Mechanism):
         Returns
         -------
         tuple of ReconciliationTarget
-            Targets with scale ``max(|value|, floor)`` in network coordinates.
+            Targets and residual scales in network flux units. Unit-scaled
+            targets retain their relative weights, unweighted targets share
+            a scale, and relative regularization uses a floor per reaction.
         """
+        if self.definition.reconciliation_policy == 'unit-scaled':
+            common = max(abs(value) / self.target_scales[reaction]  # [-]
+                         for reaction, value in exchange_fluxes.items()) or 1.
+            return tuple(ReconciliationTarget(reaction, value, self.target_scales[reaction] * common)
+                         for reaction, value in exchange_fluxes.items())
+        if self.definition.reconciliation_policy == "unweighted":
+            # One common scale conditions the objective without changing its minimizer.
+            scale = max(max(abs(value) for value in exchange_fluxes.values()), self.target_floor)  # [network flux]
+            return tuple(ReconciliationTarget(reaction, value, scale)
+                         for reaction, value in exchange_fluxes.items())
         targets = []
         for reaction, value in exchange_fluxes.items():
             scale = max(abs(value), self.target_floors[reaction])  # [network flux]
@@ -1297,25 +1309,13 @@ class RateReconciledCulture(Mechanism):
         """
         exchange_fluxes = {reaction: value for reaction, value in exchange_fluxes.items()  # [declared network flux units]
                            if reaction not in self.definition.untargeted_exchanges}
-        if self.definition.reconciliation_policy == 'unit-scaled':
-            common = max(abs(value) / self.target_scales[reaction]  # [-]
-                         for reaction, value in exchange_fluxes.items()) or 1.
-            targets = tuple(ReconciliationTarget(reaction, value, self.target_scales[reaction] * common)
-                            for reaction, value in exchange_fluxes.items())
-            self.last_reconciliation_relative_bound = None
-            return self.closure.solve(
-                MetabolicEnvironment({}, self.conditions), self.previous_solution,
-                targets=targets, internal_scale=1., availability=availability)
-        if self.definition.reconciliation_policy == "unweighted":
-            # One common scale conditions the objective without changing its minimizer.
-            scale = max(max(abs(value) for value in exchange_fluxes.values()), self.target_floor)  # [network flux]
-            targets = tuple(ReconciliationTarget(reaction, value, scale)
-                            for reaction, value in exchange_fluxes.items())
-            self.last_reconciliation_relative_bound = None
-            return self.closure.solve(
-                MetabolicEnvironment({}, self.conditions), self.previous_solution,
-                targets=targets, internal_scale=1., availability=availability)
         targets = self._targets(exchange_fluxes)
+        if self.definition.reconciliation_policy != "relative-regularized":
+            self.last_reconciliation_relative_bound = None
+            return self.closure.solve(
+                MetabolicEnvironment({}, self.conditions), self.previous_solution,
+                targets=targets, internal_scale=1., availability=availability)
+
         exclusions = set(self.definition.normalization_exclusions)
         internal_scale = abs(sum(value for reaction, value in exchange_fluxes.items()  # [network flux]
                                  if reaction not in exclusions))
