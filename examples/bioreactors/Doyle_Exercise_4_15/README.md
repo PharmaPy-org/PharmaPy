@@ -123,7 +123,7 @@ assumption that the adaptive integrator uses fixed steps.
 
 ## Output and scope
 
-`outputs/report.json` records source revision, runtime environment, input and runner
+`outputs/report.json` records the Git revision when available (otherwise null), runtime environment, input and runner
 checksums, measured errors and all acceptance decisions. Each scenario has
 resolved inputs, `trajectories.csv`, `comparison.png` and `metrics.json`.
 Generated outputs are ignored by Git. Keep the source inputs, runner and this

@@ -31,10 +31,10 @@ from PharmaPy.Metabolic.pathways import (
 )
 
 from .culture import (CultureModelDefinition, CultureSnapshot,
-                      _validate_graph, _evaluate, _references)
+                      _validate_graph, _evaluate, _references, _validate_references)
 from .BioreactorUnitConverter import BioreactorUnitConverter
 from .inventory import InventoryAvailability, LinearInventoryAvailability
-from .rate_providers import RateProviderResult, build_rate_provider
+from .rate_providers import RateProviderResult, RuleGraphRateProvider, build_rate_provider
 
 
 # Keep auxiliary biological inventories separate from native liquid mass.
@@ -1100,11 +1100,15 @@ class RateReconciledCulture(ReportedRates, Mechanism):
             raise ValueError("conditions must be supplied explicitly")
         self.conditions = dict(conditions)
         outputs = definition.kinetic_outputs
+        states = set(CultureSnapshot.__annotations__) - {'concentrations_mmol_l'}
+        states.add('viable_cell_density_million_ml')
+        available = dict(state=states, condition=self.conditions, parameter=definition.parameters,
+                         constant=definition.constants, concentration=definition.extracellular_species)
         self._set_reported_rates(outputs.get('reported_rates', {}), expressions=True)
-        for entry in self.reported_rates.values():
+        for name, entry in self.reported_rates.items():
             if 'expression' in entry:
-                if _references(entry['expression'], 'accepted_flux') - reactions:
-                    raise ValueError('reported expression references an unknown accepted flux')
+                _validate_references(entry['expression'], f'reported_rates.{name}',
+                                     ref=None, accepted_flux=reactions, **available)
                 continue
             expected = self.unit_converter.expected_rate_units.get(entry['rule'], entry['unit'])
             if expected != entry['unit']:
@@ -1134,16 +1138,18 @@ class RateReconciledCulture(ReportedRates, Mechanism):
             expression = declaration['expression']
             try:
                 flux_names = _references(expression, 'accepted_flux')
-                rate_names = _references(expression)
+                _validate_references(expression, 'expression', ref=required_outputs,
+                                     accepted_flux=None, **available)
             except ValueError as error:
                 raise ValueError(f'death_increment: {error}') from error
             if flux_names - set(outputs['exchange_fluxes']):
                 raise ValueError('death_increment references an undeclared exchange flux')
-            if rate_names - set(required_outputs):
-                raise ValueError('death_increment references an unavailable provider output')
         self.rate_provider = build_rate_provider(
             rate_provider, definition, required_outputs
         )
+        if isinstance(self.rate_provider, RuleGraphRateProvider):
+            for rule in definition.rule_graph:
+                _validate_references(rule['expression'], rule['identifier'], ref=None, **available)
         groups = {name: 'exchange' for name in outputs['exchange_fluxes']
                   if name not in definition.untargeted_exchanges}
         if definition.product_mapping['reaction'] in groups:

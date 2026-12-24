@@ -223,7 +223,8 @@ def replay_forward(record: CalibrationRecord, directory: Path, *, predict: bool 
     Raises
     ------
     ValueError
-        Snapshot identity fails or the native process input is invalid.
+        Snapshot identity fails, the destination contains a conflicting
+        thermo.json, or the native process input is invalid.
     """
     validate_snapshots(record)
     experiment = next(iter(record.experiments.values()))
@@ -231,7 +232,19 @@ def replay_forward(record: CalibrationRecord, directory: Path, *, predict: bool 
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     thermo_path = directory / 'thermo.json'
-    thermo_path.write_text(json.dumps(inputs['thermo']))
+    thermo = inputs['thermo']
+    payload = json.dumps(thermo, allow_nan=False)
+    try:
+        with thermo_path.open('x') as stream:
+            stream.write(payload)
+    except FileExistsError:
+        try:
+            existing = json.loads(thermo_path.read_text())
+        except ValueError as error:
+            raise ValueError('Existing thermo.json is invalid') from error
+        # Native mass columns follow species order. Property order is immaterial.
+        if snapshot_hash(existing) != snapshot_hash(thermo) or list(existing) != list(thermo):
+            raise ValueError('Existing thermo.json differs in content or species order')
     assembly = build_bioreactor(inputs['case'], thermo_path=thermo_path)
     observations = read_observations(inputs['declaration'], inputs['source_data'])
     histories = assembly.solve(report_times=sampling_times(observations) if predict else None)
