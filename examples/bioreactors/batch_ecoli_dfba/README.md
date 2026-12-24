@@ -24,6 +24,8 @@ defines the pathways, constraints, initial state and transport. The
 The objective and pathway bounds are scientific modeling choices, not merely
 solver settings. Changing them can change predictions. `numerical.step` specifies
 the requested grid for this SciPy example, not a fixed internal integration step.
+This example selects SciPy’s Radau method because BDF can stall at a
+discontinuous depletion switch. The physical cutoff is unchanged.
 Empty thermodynamic slots must be populated before enabling calculations that
 need them. Do not reorder species/pathway arrays independently of their matrices.
 
