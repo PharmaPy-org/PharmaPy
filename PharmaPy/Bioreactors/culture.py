@@ -324,6 +324,34 @@ def _references(expression, key="ref"):
     return found
 
 
+def _validate_references(expression, context, **available):
+    """Check all branches against the names supplied at evaluation time.
+
+    Parameters
+    ----------
+    expression : Mapping or float
+        Declarative expression with units determined by its consumer.
+    context : str
+        Input field for error messages.
+    **available : collection of str or None
+        Names by leaf type. Omitted types are forbidden. None delegates
+        validation to the caller, such as a provider checking its outputs.
+
+    Raises
+    ------
+    ValueError
+        An expression is malformed or references an unavailable name.
+    """
+    for leaf in sorted(_LEAVES):
+        names = available.get(leaf, ())
+        if names is None:
+            continue
+        unknown = _references(expression, leaf) - set(names)
+        if unknown:
+            label = 'accepted flux' if leaf == 'accepted_flux' else leaf
+            raise ValueError(f"{context}: unknown {label} {sorted(unknown)}")
+
+
 def _validate_graph(definition, outputs=None):
     """Check rule structure, ordering and required outputs.
 
@@ -346,6 +374,8 @@ def _validate_graph(definition, outputs=None):
     for rule in definition.rule_graph:
         if not isinstance(rule, Mapping) or set(rule) != {"identifier", "expression"}:
             raise ValueError("rules require only identifier and expression")
+        if _references(rule['expression'], 'source_rate'):
+            raise ValueError('source_rate requires the thermal source mapping')
         if _references(rule['expression'], 'accepted_flux'):
             raise ValueError('accepted fluxes are only available after reconciliation')
         unknown = _references(rule["expression"]) - available

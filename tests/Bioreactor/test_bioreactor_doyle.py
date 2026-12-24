@@ -10,6 +10,11 @@ import pytest
 EXAMPLE = Path(__file__).parents[2] / 'examples/bioreactors/Doyle_Exercise_4_15'
 
 
+def test_archive_has_no_invented_revision(tmp_path):
+    runner = runpy.run_path(str(EXAMPLE / 'run_benchmarks.py'))
+    assert runner['_source_revision'](tmp_path) is None
+
+
 @pytest.mark.parametrize('scenario_index', range(3))
 def test_doyle_independent_trajectories_and_refinement(scenario_index, tmp_path):
     """Check nominal and dilution-step histories using the declared error budgets.
