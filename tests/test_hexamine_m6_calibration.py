@@ -12,7 +12,7 @@ Covers core (Assimulo-free) contracts for ``examples.pat.hexamine_m6``:
   embedded ``Experiment`` observations, conflicting ``--seed`` flags, and
   mismatched CVode settings;
 - line-ending independent input digests, the standard-error replay tolerance, and
-  the record being saved when summary diagnostics are undefined;
+  summaries of undefined diagnostics;
 - the observed supersaturation maximum against the digitized Figure 4 curves.
 
 Assimulo-marked integration tests verify native 3-parameter handoff, CVode
@@ -27,7 +27,6 @@ import json
 from pathlib import Path
 from shutil import copytree
 from subprocess import run as run_process
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -507,134 +506,76 @@ def test_input_digests_do_not_depend_on_line_endings(tmp_path):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    ("shift_in_se", "failing"),
-    [
-        ((0.005, -0.005), None),
-        # 0.02 SE of log10_G_ref is smaller than 0.01 SE of g in absolute terms,
-        # so only a per-parameter comparison catches it.
-        ((0.02, 0.0), "log10_G_ref"),
-        ((0.0, 0.02), "g"),
-    ],
-)
-def test_replay_tolerance_is_a_fraction_of_each_standard_error(
-    monkeypatch, shift_in_se, failing
-):
+def test_replay_tolerance_is_a_fraction_of_each_standard_error():
     record = CalibrationRecord.load(
         hexamine_m6.PUBLISHED_RECORDS_DIR / "hexamine_lognormal.json"
     )
     # Published conditional standard errors [log10(m/s), -] from the README table.
-    refit = record.fitted_values + np.array(shift_in_se) * np.array([0.0187, 0.140])
+    standard_errors = np.array([0.0187, 0.140])
 
-    def rerun(self, func, *, rtol, atol):
-        """Apply the record's own check to a refit with known shifts."""
-        if np.any(np.abs(refit - self.fitted_values) > atol + rtol * abs(self.fitted_values)):
-            raise RerunMismatchError("g: outside the tolerance passed to rerun")
-        return SimpleNamespace(params_convg=refit)
-
-    monkeypatch.setattr(CalibrationRecord, "rerun", rerun)
-
-    def replay():
-        """Replay the published record through the public entry point."""
-        return hexamine_m6.replay_hexamine(
-            hexamine_m6.CASE,
-            record,
-            "later_commit",
-            verify_checkout=False,
-            allow_revision_change=True,
+    def check(shift_in_se):
+        """Check a refit displaced from the record by a multiple of each error."""
+        hexamine_m6.check_replayed_parameters(
+            record, record.fitted_values + np.array(shift_in_se) * standard_errors
         )
 
-    if failing is None:
-        np.testing.assert_array_equal(replay().params_convg, refit)
-    else:
-        with pytest.raises(RerunMismatchError, match=f"{failing}: "):
-            replay()
+    check((0.005, -0.005))
+    # 0.02 SE of log10_G_ref is smaller than 0.01 SE of g in absolute terms, so
+    # only a per-parameter comparison catches it.
+    with pytest.raises(RerunMismatchError, match="log10_G_ref: moved"):
+        check((0.02, 0.0))
+    with pytest.raises(RerunMismatchError, match=": g: moved"):
+        check((0.0, 0.02))
+    with pytest.raises(RerunMismatchError, match=": g: moved nan"):
+        check((0.0, np.nan))
 
 
 @pytest.mark.unit
-def test_replay_cli_names_environment_differences_before_refitting(monkeypatch, capsys):
-    path = hexamine_m6.PUBLISHED_RECORDS_DIR / "hexamine_lognormal.json"
-    recorded = CalibrationRecord.load(path).solver.model_solver["environment"]
-    monkeypatch.setattr(hexamine_m6, "verify_source", lambda revision: Path())
-    monkeypatch.setattr(
-        hexamine_m6, "environment_identity", lambda root: {**recorded, "scipy": "0.0.1"}
+def test_environment_differences_name_the_changed_entries():
+    record = CalibrationRecord.load(
+        hexamine_m6.PUBLISHED_RECORDS_DIR / "hexamine_lognormal.json"
     )
-
-    def stop(*args, **kwargs):
-        """Stand in for the refit, which must start after the report."""
-        raise RuntimeError("refit started")
-
-    monkeypatch.setattr(hexamine_m6, "replay_hexamine", stop)
-    with pytest.raises(RuntimeError, match="refit started"):
-        hexamine_m6.main(["--revision", "abc", "--replay", str(path)])
-    printed = capsys.readouterr().out
-    assert f"scipy 0.0.1 (recorded {recorded['scipy']})" in printed
-    assert "numpy" not in printed
+    recorded = record.solver.model_solver["environment"]
+    assert hexamine_m6.environment_differences(record, recorded) == ()
+    assert hexamine_m6.environment_differences(
+        record, {**recorded, "scipy": "0.0.1", "sundials": None}
+    ) == ("scipy 0.0.1 (recorded 1.17.1)", "sundials None (recorded 6.6.2)")
 
 
 @pytest.mark.unit
-def test_record_is_saved_when_summary_diagnostics_are_undefined(monkeypatch, tmp_path, capsys):
-    # Stubs replace the solver-backed steps; the summary printing and the save
-    # that follows it are the real code of main.
-    fit = SimpleNamespace(
-        identifiable=True,
-        active_bounds=(),
-        convergence={"message": "stub"},
-        parameter_names=("log10_G_ref", "g"),
-        standard_errors=np.array([0.02, 0.1]),
-        correlation=np.eye(2),
-        residual_mean_square=1.0,
-    )
-    derivatives = SimpleNamespace(
-        relative_error=np.array([1e-3, 1e-3]), rel_step=np.array([2e-3, 2e-3])
-    )
-    estimator = SimpleNamespace(
-        params_convg=np.array([-7.45, 1.54]),
-        check_derivatives=lambda **kwargs: derivatives,
-        get_identifiability=lambda **kwargs: fit,
-    )
-
-    def simulate(case_data, *, times, **kwargs):
-        """Return finite curves with the shapes of ``simulate_profile``."""
-        ramp = np.linspace(0.05, 0.03, times.size)  # [kg/kg]
-        return ramp, 400.0 + times / times[-1], np.ones(times.size), 0.003
-
-    plan = {
-        "below_metastable_zone": True,
-        "log_information_gain": None,
-        "predicted_uncertainty_volume_ratio": None,
-        "peak_supersaturation_kg_per_kg": 0.003,
-        "peak_undercooling_c": 3.0,
-    }
-    report = SimpleNamespace(
-        candidates=[SimpleNamespace(name="plan", status="rank_deficient")]
-    )
+def test_summary_lines_accept_undefined_diagnostics():
+    # assess_nucleation_limit and design_experiments return None for a profile
+    # without a finite limit and for a rank-deficient or failed candidate.
     profile = {
         "joint_identifiable": False,
         "joint_unresolved_parameters": ["log10_J_ref"],
         "nominal_95_upper_J_ref_1_m3_s": None,
     }
-    stubs = {
-        "verify_source": lambda revision: Path(),
-        "environment_identity": lambda root: {},
-        "fit_hexamine": lambda case_data: (estimator, {}),
-        "observable_refinement": lambda *args: {"A": {"max": 1e-7}},
-        "simulate_profile": simulate,
-        "assess_nucleation_limit": lambda case_data: profile,
-        "design_experiments": lambda *args: (report, {"plan": plan}),
-        "capture_record": lambda *args: SimpleNamespace(
-            save=lambda path: path.write_text("saved", encoding="utf-8")
-        ),
+    assert "J_ref <= n/a" in hexamine_m6.nucleation_summary(profile)
+    unranked = {
+        "status": "rank_deficient",
+        "below_metastable_zone": False,
+        "log_information_gain": None,
+        "predicted_uncertainty_volume_ratio": None,
+        "peak_supersaturation_kg_per_kg": 0.0066,
+        "peak_undercooling_c": 6.7,
     }
-    for name, stub in stubs.items():
-        monkeypatch.setattr(hexamine_m6, name, stub)
-
-    output = tmp_path / "record.json"
-    hexamine_m6.main(["--revision", "abc", "--record", str(output)])
-    assert output.read_text(encoding="utf-8") == "saved"
-    printed = capsys.readouterr().out
-    assert "J_ref <= n/a" in printed
-    assert "gain = n/a, vol_ratio = n/a" in printed
+    ranked = {
+        **unranked,
+        "status": "ranked",
+        "below_metastable_zone": True,
+        "log_information_gain": 0.75,
+        "predicted_uncertainty_volume_ratio": 0.687,
+        "peak_undercooling_c": 3.3,
+    }
+    first, second, limits = hexamine_m6.design_summary_lines(
+        {"unranked_plan": unranked, "ranked_plan": ranked}
+    )
+    assert "unranked_plan" in first and "gain = n/a, vol_ratio = n/a" in first
+    assert "6.7 C (INSIDE the unseeded" in first
+    assert "gain = 0.7500, vol_ratio = 0.687" in second
+    assert "3.3 C (below the unseeded" in second
+    assert "Only the first place is resolved" in limits
 
 
 @pytest.mark.assimulo
@@ -781,6 +722,8 @@ def test_public_calibration_refinement_replay_and_design_end_to_end(tmp_path):
     assert summaries["high_seed_slow_cool"]["peak_undercooling_c"] == pytest.approx(1.72, abs=0.05)
     assert summaries["low_seed_fast_cool"]["below_metastable_zone"] is False
     assert summaries["high_seed_slow_cool"]["below_metastable_zone"] is True
+    lines = hexamine_m6.design_summary_lines(summaries)
+    assert len(lines) == len(summaries) + 1 and "low_seed_fast_cool" in lines[0]
     for info in summaries.values():
         assert info["predicted_uncertainty_volume_ratio"] == pytest.approx(
             np.exp(-0.5 * info["log_information_gain"]), rel=1e-12

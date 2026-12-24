@@ -2077,54 +2077,62 @@ def environment_differences(
     )
 
 
-def _rerun_within_standard_errors(
-    record: CalibrationRecord, case_data: HexamineCase
-) -> ParameterEstimation:
-    """Refit a record and compare each parameter on its own standard error.
+def replay_tolerances(record: CalibrationRecord) -> np.ndarray:
+    """Return the largest accepted replay shift of each fitted parameter.
+
+    Parameters
+    ----------
+    record : CalibrationRecord
+        Growth calibration with a covariance.
+
+    Returns
+    -------
+    numpy.ndarray
+        ``REPLAY_SE_FRACTION`` times the recorded conditional standard errors
+        ``[log10(m/s), -]``, shape ``(2,)``.
+
+    Raises
+    ------
+    ValueError
+        If the record holds no covariance.
+    """
+    if record.covariance is None:
+        raise ValueError("The record needs a covariance to set the replay tolerance.")
+    return REPLAY_SE_FRACTION * np.sqrt(np.diag(record.covariance))
+
+
+def check_replayed_parameters(
+    record: CalibrationRecord, estimates: Sequence[float] | np.ndarray
+) -> None:
+    """Compare each refitted parameter with the record on its own standard error.
 
     Parameters
     ----------
     record : CalibrationRecord
         Growth calibration with fitted values and a covariance.
-    case_data : HexamineCase
-        Loaded dataset for the record's seed model.
-
-    Returns
-    -------
-    ParameterEstimation
-        Refitted estimator.
+    estimates : array_like
+        Refitted ``(log10_G_ref [log10(m/s)], g [-])``, shape ``(2,)``.
 
     Raises
     ------
     ValueError
         If the record holds no covariance.
     PharmaPy.Records.RerunMismatchError
-        If a parameter moved by more than ``REPLAY_SE_FRACTION`` of its
-        recorded conditional standard error.
+        If a parameter is not finite or moved by more than its entry in
+        ``replay_tolerances``.
     """
-    if record.covariance is None:
-        raise ValueError("The record needs a covariance to set the replay tolerance.")
-    # Units: [log10(m/s), -], in optimized-parameter order.
-    tolerances = REPLAY_SE_FRACTION * np.sqrt(np.diag(record.covariance))
-    # rerun takes one absolute tolerance for all parameters, so pass the widest
-    # and then hold each parameter to its own.
-    estimator = record.rerun(
-        partial(predict_run, case_data=case_data),
-        rtol=0.0,
-        atol=float(tolerances.max()),
-    )
-    shifts = np.abs(np.asarray(estimator.params_convg) - record.fitted_values)
+    tolerances = replay_tolerances(record)  # [log10(m/s), -]
+    shifts = np.abs(np.asarray(estimates, dtype=float) - record.fitted_values)
     outside = [
         f"{name}: moved {shift:.3g}, allowed {tolerance:.3g}"
         for name, shift, tolerance in zip(GROWTH_PARAMETER_UNITS, shifts, tolerances)
-        if shift > tolerance
+        if not shift <= tolerance
     ]
     if outside:
         raise RerunMismatchError(
             f"Replayed parameters moved by more than {REPLAY_SE_FRACTION} recorded "
             f"standard errors: {'; '.join(outside)}"
         )
-    return estimator
 
 
 def replay_hexamine(
@@ -2247,7 +2255,15 @@ def replay_hexamine(
 
     case_data = load_case(case, recorded_seed)
     _verify_embedded_experiments(record, case_data)
-    return _rerun_within_standard_errors(record, case_data)
+    # rerun takes one absolute tolerance for all parameters, so pass the widest
+    # and then hold each parameter to its own.
+    estimator = record.rerun(
+        partial(predict_run, case_data=case_data),
+        rtol=0.0,
+        atol=float(replay_tolerances(record).max()),
+    )
+    check_replayed_parameters(record, estimator.params_convg)
+    return estimator
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -2386,6 +2402,62 @@ def _format_optional(value: float | None, spec: str) -> str:
     return "n/a" if value is None else format(value, spec)
 
 
+def nucleation_summary(profile: Mapping[str, Any]) -> str:
+    """Summarize ``assess_nucleation_limit`` in one printable line.
+
+    Parameters
+    ----------
+    profile : mapping
+        Output of ``assess_nucleation_limit``. The upper ``J_ref`` limit
+        [1/m**3/s] is None if the profile has no finite limit on its grid.
+
+    Returns
+    -------
+    str
+        Summary line.
+    """
+    upper = _format_optional(profile["nominal_95_upper_J_ref_1_m3_s"], ".2e")
+    return (
+        f"  Joint 3-param identifiable = {profile['joint_identifiable']}, "
+        f"unresolved = {profile['joint_unresolved_parameters']}, "
+        f"nominal 95% J_ref <= {upper} 1/m^3/s"
+    )
+
+
+def design_summary_lines(design_summary: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    """Describe the ranked candidates and the limits of the ranking.
+
+    Parameters
+    ----------
+    design_summary : mapping
+        Per-plan summaries from ``design_experiments`` in ranking order. Gain
+        and volume ratio [-] are None for a candidate that was not ranked.
+
+    Returns
+    -------
+    list of str
+        One line per candidate, then one on what the ranking resolves.
+    """
+    lines = []
+    for name, info in design_summary.items():
+        zone_note = "below" if info["below_metastable_zone"] else "INSIDE"
+        volume_ratio = info["predicted_uncertainty_volume_ratio"]  # [-]
+        lines.append(
+            f"  {name:24s} [{info['status']}]: "
+            f"gain = {_format_optional(info['log_information_gain'], '.4f')}, "
+            f"vol_ratio = {_format_optional(volume_ratio, '.3f')}, "
+            f"peak dC = {info['peak_supersaturation_kg_per_kg']:.4f} kg/kg "
+            f"(observed max {OBSERVED_MAX_SUPERSATURATION}), "
+            f"undercooling = {info['peak_undercooling_c']:.1f} C ({zone_note} the "
+            f"unseeded metastable zone from {METASTABLE_ZONE_LOWER_C:.0f} C)"
+        )
+    lines.append(
+        "  Only the first place is resolved: correlated concentration errors "
+        "reorder the others, and size samples add no information on growth."
+    )
+    return lines
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     """Run hexamine calibration, profiling, design ranking, or deterministic replay.
 
@@ -2514,36 +2586,13 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     print("Assessing joint 3-parameter nucleation identifiability and profile bound.")
     nucleation_profile = assess_nucleation_limit(case_data)
-    print(
-        f"  Joint 3-param identifiable = {nucleation_profile['joint_identifiable']}, "
-        f"unresolved = {nucleation_profile['joint_unresolved_parameters']}, "
-        "nominal 95% J_ref <= "
-        f"{_format_optional(nucleation_profile['nominal_95_upper_J_ref_1_m3_s'], '.2e')} 1/m^3/s"
-    )
+    print(nucleation_summary(nucleation_profile))
 
     design_summary: dict[str, dict[str, Any]] = {}
     if fit.identifiable and not fit.active_bounds:
-        report, design_summary = design_experiments(fit, case_data)
+        _, design_summary = design_experiments(fit, case_data)
         print("D-optimal candidate ranking (2-parameter growth kinetics, independent-error forecast):")
-        for entry in report.candidates:
-            info = design_summary[entry.name]
-            zone_note = (
-                "below" if info["below_metastable_zone"] else "INSIDE"
-            )
-            print(
-                f"  {entry.name:24s} [{entry.status}]: "
-                f"gain = {_format_optional(info['log_information_gain'], '.4f')}, "
-                "vol_ratio = "
-                f"{_format_optional(info['predicted_uncertainty_volume_ratio'], '.3f')}, "
-                f"peak dC = {info['peak_supersaturation_kg_per_kg']:.4f} kg/kg "
-                f"(observed max {OBSERVED_MAX_SUPERSATURATION}), "
-                f"undercooling = {info['peak_undercooling_c']:.1f} C ({zone_note} the "
-                f"unseeded metastable zone from {METASTABLE_ZONE_LOWER_C:.0f} C)"
-            )
-        print(
-            "  Only the first place is resolved: correlated concentration errors "
-            "reorder the others, and size samples add no information on growth."
-        )
+        print("\n".join(design_summary_lines(design_summary)))
     else:
         print("Candidate experiment ranking requires an identifiable interior growth fit.")
 
