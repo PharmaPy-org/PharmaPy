@@ -15,6 +15,8 @@ from typing import Tuple
 
 import numpy as np
 from scipy.linalg import qr
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
 from scipy.optimize import Bounds, LinearConstraint, NonlinearConstraint, linprog, minimize, nnls
 
 from .base import (FluxSolution, MetabolicEnvironment, MetabolicInfeasibleError,
@@ -48,7 +50,7 @@ class _QuadraticTerms:
     target_values: np.ndarray
     target_scales: np.ndarray
     internal_positions: np.ndarray
-    internal_scale: float
+    internal_scale: np.ndarray
 
 
 @dataclass(frozen=True)
@@ -635,6 +637,39 @@ def _objective_reference(targets, network, lower, upper, *, smallest=False):
                for t in targets) or 1.
 
 
+def _objective_factors(matrix, availability, terms):
+    """Normalize each independent sum of squares without reweighting coupled fluxes.
+
+    Parameters
+    ----------
+    matrix : ndarray
+        Balance coefficients, one column per reaction [balance unit/flux unit].
+    availability : LinearInventoryAvailability or None
+        Inventory rows and any shared growth coordinate.
+    terms : _QuadraticTerms
+        Original targets and penalties in network flux units.
+
+    Returns
+    -------
+    ndarray
+        Common residual divisor per connected component, in reaction order [-].
+    """
+    # A shared constraint links its columns regardless of coefficient signs.
+    incidence = matrix != 0.
+    if availability is not None:
+        inventory = availability.matrix != 0.
+        if availability.growth_index is not None:
+            inventory[:, availability.growth_index] = True
+        incidence = np.vstack((incidence, inventory))
+    graph = csr_matrix(incidence)
+    count, labels = connected_components(graph.T @ graph, directed=False)
+    factors = np.zeros(count)  # [-] largest standardized target per component
+    magnitudes = abs(terms.target_values) / terms.target_scales  # [-]
+    np.maximum.at(factors, labels[terms.target_positions], magnitudes)
+    factors[factors == 0.] = 1.  # [-] identity for blocks without nonzero targets
+    return factors[labels]
+
+
 def _objective_slack(z, *, linear, quadratic):
     """Evaluate the exact quadratic increment about the nominal solution.
 
@@ -736,8 +771,8 @@ def _make_terms(network, internal_reaction_ids, targets, internal_scale):
         Regularized reactions.
     targets : Sequence[ReconciliationTarget]
         Targets.
-    internal_scale : float
-        Internal regularization scale.
+    internal_scale : float or ndarray
+        Common or per-internal-reaction regularization scales [network flux units].
 
     Returns
     -------
@@ -758,6 +793,7 @@ def _make_terms(network, internal_reaction_ids, targets, internal_scale):
         )
     diagonal = np.zeros(len(network.reaction_ids), dtype=float)  # [1/(declared flux unit)^2]
     internal_positions = np.asarray([index[name] for name in internal_reaction_ids], dtype=int)
+    internal_scale = np.broadcast_to(internal_scale, internal_positions.shape)  # [network flux units]
     diagonal[internal_positions] += 1.0 / internal_scale ** 2
     positions, values, scales = _index_targets(network.reaction_ids, targets)  # [positions: indices; values and scales: declared target flux units]
     diagonal[positions] += 1. / scales**2  # [1/flux unit squared] unique targets
@@ -837,8 +873,8 @@ class RateReconciledMFAClosure:
             Flux bounds in network coordinates.
         targets : tuple of ReconciliationTarget
             Kinetic targets.
-        internal_scale : float
-            Internal regularization scale in network coordinates.
+        internal_scale : float or ndarray
+            Common or per-internal-reaction regularization scales [network flux units].
         initial : ndarray, optional
             Warm-start fluxes.
         availability : LinearInventoryAvailability, optional
@@ -865,6 +901,12 @@ class RateReconciledMFAClosure:
         if availability is not None:
             availability.condition(variable_scale)
         matrix = self.network.stoichiometric_matrix
+        # A feasible origin attains the global lower bound even with internal
+        # penalties. A large capacity must not preserve a nonzero warm start.
+        if not np.any(terms.target_values) and np.all(lower <= 0.) and np.all(upper >= 0.):
+            origin = np.zeros_like(lower)  # [network flux units]
+            if availability is None or np.all(availability.residual(origin) >= 0.):
+                return _QPResult(origin, 0., True, 0, 'feasible zero targets'), terms
         # Compatible targets have a zero-error optimum. Recover it directly
         # when balances uniquely determine the remaining fluxes.
         if not len(terms.internal_positions):
@@ -1185,27 +1227,32 @@ class RateReconciledMFAClosure:
             raise ValueError("rate reconciliation requires at least one target.")
         lower, upper = self.network.bounds(environment.bound_overrides)
         initial = None if previous_solution is None else np.asarray(previous_solution.fluxes)
-        # Put the largest standardized target at unity so a common change of
-        # residual scales cannot make the optimizer accept its starting point.
         targets = tuple(targets)
+        original = _make_terms(self.network, self.internal_reaction_ids, targets, internal_scale)
         factor = _objective_reference(targets, self.network, lower, upper)  # [-]
-        # If the nominal targets dwarf the residual, SLSQP can stop on
-        # absolute changes before resolving the remaining least squares.
-        # Recenter the objective scale on the attained residual norm once.
+        factors = np.full(len(lower), factor, dtype=float)  # [-]
         for refine in (False, True):
-            scaled_targets = tuple(ReconciliationTarget(t.reaction_id, t.value, t.scale * factor)
-                                   for t in targets)
-            result, terms = self._solve_problem(lower, upper, scaled_targets, internal_scale * factor,
+            scaled_targets = tuple(
+                ReconciliationTarget(t.reaction_id, t.value, t.scale * factors[pos])
+                for t, pos in zip(targets, original.target_positions))
+            scales = internal_scale * factors[original.internal_positions]  # [network flux units]
+            result, terms = self._solve_problem(lower, upper, scaled_targets, scales,
                                                 initial, availability)
-            if (refine or not result.success or not np.isfinite(result.fun)
-                    or result.fun * self.tolerance >= _SLSQP_FTOL):
+            if refine or not result.success or not np.isfinite(result.fun):
                 break
-            # Zero bounds the least-squares minimum. A score already within
-            # tolerance on the smallest target scale needs no amplification.
             reference = _objective_reference(scaled_targets, self.network, lower, upper, smallest=True)  # [-]
             if result.fun <= self.tolerance * reference**2:
                 break
-            factor *= np.sqrt(result.fun)  # [-] residual norm on the original basis
+            if result.fun * self.tolerance < _SLSQP_FTOL:
+                # Amplify a small residual before the absolute stopping test masks it.
+                factors *= np.sqrt(result.fun)
+            elif reference**2 * self.tolerance < _SLSQP_FTOL:
+                # A large irreducible loss can hide a smaller independent objective.
+                factors = _objective_factors(self.network.stoichiometric_matrix, availability, original)
+                if np.all(factors == factor):
+                    break
+            else:
+                break
             initial = result.x
         # Certify a refined convex fit against the dual bound unless the
         # nonnegative sum of squares is already within tolerance of zero.
@@ -1215,8 +1262,8 @@ class RateReconciledMFAClosure:
                     matrix=self.network.stoichiometric_matrix, terms=terms, closure=self):
                 raise MetabolicNumericalError("Refined reconciliation objective gap exceeds tolerance.")
         objective = result.fun  # [-] retain original solver status and failures
-        if factor != 1. and result.success:
-            terms = _make_terms(self.network, self.internal_reaction_ids, targets, internal_scale)
+        if result.success:
+            terms = original
             objective = _reconciliation_objective(result.x, terms)  # [-] declared residual scales
         residual = self.network.stoichiometric_matrix @ result.x  # [stoichiometric balance units]
         violation = max(float(np.max(lower - result.x)), float(np.max(result.x - upper)), 0.0)  # [declared flux units]
@@ -1306,7 +1353,7 @@ class RateReconciledMFAClosure:
             Allowed relative objective increase [-]. Zero keeps the nominal
             penalized coordinates fixed. At an exact fit a positive fraction
             uses the tolerance times the smallest squared nonzero standardized
-            target (the capacity reference when all targets are zero).
+            target. All-zero targets retain the exact minimum face.
         availability : LinearInventoryAvailability, optional
             Inventory constraint.
 
@@ -1333,7 +1380,7 @@ class RateReconciledMFAClosure:
         nominal_fluxes = np.asarray(nominal_fluxes, dtype=float)  # [network flux units]
         penalized = terms.diagonal > 0.
         allowance = optimum * fraction  # [-]
-        if optimum == 0. and fraction > 0.:
+        if optimum == 0. and fraction > 0. and np.any(terms.target_values):
             # Respect the tightest nonzero standardized reference. Increasing
             # an unrelated weight must not widen a perfect-fit interval.
             reference = _objective_reference(targets, self.network, lower, upper, smallest=True)  # [-]

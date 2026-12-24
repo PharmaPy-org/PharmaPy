@@ -27,6 +27,7 @@ from PharmaPy.Metabolic.closures.reconciled import (
 from PharmaPy.Metabolic.pathways import (
     ConfiguredPathwayModel,
     PathwayModelDefinition,
+    _reject_booleans,
 )
 
 from .culture import (CultureModelDefinition, CultureSnapshot,
@@ -713,6 +714,7 @@ class PathwayMetabolism(Mechanism):
             definition = PathwayModelDefinition.from_mapping(definition)
         if not isinstance(definition, PathwayModelDefinition):
             raise TypeError("definition must be a PathwayModelDefinition or mapping")
+        _reject_booleans(biomass_kg, "biomass_kg")
         biomass_kg = float(biomass_kg)  # [kgDW]
         if not np.isfinite(biomass_kg) or biomass_kg < 0.0:
             raise ValueError("biomass_kg must be finite and nonnegative")
@@ -1138,6 +1140,7 @@ class RateReconciledCulture(Mechanism):
             for name, units in state_names
         )
         for name, _ in state_names:
+            _reject_booleans(initial_state[name], name)
             value = float(initial_state[name])  # [state-specific units declared in initial_state]
             if not np.isfinite(value) or value < 0.0:
                 raise ValueError(f"initial {name} must be finite and nonnegative")

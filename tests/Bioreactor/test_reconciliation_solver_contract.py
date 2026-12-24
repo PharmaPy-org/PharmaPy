@@ -7,6 +7,28 @@ from PharmaPy.Metabolic.network import MetabolicNetworkDefinition, ReactionDefin
 from .test_reconciliation_declarations import chain_network
 
 
+# Two independent balances expose numerical coupling between unrelated targets.
+def paired_closure(low, high):
+    """Build a second balanced pair alongside the regularized chain.
+
+    Parameters
+    ----------
+    low, high : float
+        Bounds for both independent fluxes [mmol/h].
+
+    Returns
+    -------
+    RateReconciledMFAClosure
+        Chain and independent pair in that order.
+    """
+    reactions = list(chain_network().reactions) + [
+        ReactionDefinition('y', {'independent': 1.}, low, high),
+        ReactionDefinition('z', {'independent': -1.}, low, high)]
+    network = MetabolicNetworkDefinition('pairs', '1', ['pool', 'independent'],
+                                          reactions, {'outlet': 1.})
+    return RateReconciledMFAClosure(network, ('outlet',))
+
+
 # The quadratic optimum is v=1; an upper bound below one moves it to that bound.
 @pytest.mark.parametrize('upper, expected', [(4., 1.), (.5, .5)])
 def test_complete_closure_preserves_independent_constrained_optimum(upper, expected):
@@ -60,12 +82,7 @@ def test_independent_pair_preserves_optimum_and_variability(fixed, weight):
     # Weights [-] span unity, the reciprocal square root of closure tolerance,
     # and its reciprocal. The fixed pair also removes an entire balance row.
     low, high = (1., 1.) if fixed else (0., 2.)  # [mmol/h] contain y=z=1
-    reactions = list(chain_network().reactions) + [
-        ReactionDefinition('y', {'independent': 1.}, low, high),
-        ReactionDefinition('z', {'independent': -1.}, low, high)]
-    network = MetabolicNetworkDefinition('pairs', '1', ['pool', 'independent'],
-                                          reactions, {'outlet': 1.})
-    closure = RateReconciledMFAClosure(network, ('outlet',))
+    closure = paired_closure(low, high)
     env = MetabolicEnvironment({})
     warm = closure.solve(env, targets=[ReconciliationTarget('inlet', 4., 1.),
                                        ReconciliationTarget('y', 1., 1.)], internal_scale=1.)
@@ -112,3 +129,38 @@ def test_balance_is_independent_of_units_and_unused_capacity(unit, row):
     # For x=y the minimum lies halfway between the two targets.
     np.testing.assert_allclose(result.fluxes / unit, [.5, .5], rtol=closure.tolerance, atol=0.)
     assert -result.primary_objective == pytest.approx(.5, rel=closure.tolerance)
+
+
+@pytest.mark.parametrize('cap', [0., .5])
+def test_blocked_pair_preserves_chain_optimum(cap):
+    """A fixed or half-attainable target adds an unavoidable cost.
+
+    Parameters
+    ----------
+    cap : float
+        Upper bound for the independent unit target [mmol/h].
+    """
+    closure = paired_closure(0., 1.)  # [mmol/h] y can reach its target until z restricts it
+    env = MetabolicEnvironment({'z': (0., cap)})  # [mmol/h] y=z
+    scale = closure.tolerance  # [mmol/h] unit target times relative solver tolerance
+    warm = closure.solve(env, targets=[ReconciliationTarget('inlet', 4., 1.)],
+                         internal_scale=1.)  # [mmol/h] chain optimum at two
+    targets = [ReconciliationTarget('inlet', 2., 1.), ReconciliationTarget('y', 1., scale)]
+    for start in (None, warm):
+        result = closure.solve(env, start, targets=targets, internal_scale=1.)
+        # Completing the square gives 2 + 2(x-1)^2 plus the independent penalty.
+        np.testing.assert_allclose(result.fluxes, [1., 1., cap, cap], rtol=closure.tolerance, atol=0.)
+        expected = 2. + ((1. - cap) / scale)**2  # [-]
+        assert -result.primary_objective == pytest.approx(expected, rel=closure.tolerance)
+
+
+def test_zero_target_face_is_independent_of_capacity():
+    closure = paired_closure(0., 1.e8)  # [mmol/h] reciprocal tolerance at unit scale
+    env = MetabolicEnvironment({})
+    warm = closure.solve(env, targets=[ReconciliationTarget('inlet', 2., 1.),
+                                       ReconciliationTarget('y', 1., 1.)], internal_scale=1.)
+    targets = [ReconciliationTarget(name, 0., 1.) for name in ('inlet', 'y')]
+    for start in (None, warm):
+        result = closure.solve(env, start, targets=targets, internal_scale=1.,
+                               fva_reactions=('inlet',), fva_fraction=.1)  # [-] 10% of zero remains zero
+        np.testing.assert_allclose(result.fva_intervals['inlet'], [0., 0.], rtol=0., atol=0.)
