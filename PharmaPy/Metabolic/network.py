@@ -260,7 +260,7 @@ class MetabolicNetworkDefinition:
         return {"stoichiometric_consistency": status,
                 "elemental_balance": "NOT_ASSESSED"}
 
-    def audit_closed_uptake(self):
+    def audit_closed_uptake(self) -> dict:
         """Test boundary production with all sign-defined boundary uptake closed.
 
         Mixed-sign boundary reactions need an explicit transport model and are
@@ -270,8 +270,12 @@ class MetabolicNetworkDefinition:
         -------
         dict
             ``status`` and, when assessed, the maximum export per boundary
-            reaction. Exports above 1e-7 in network coordinates fail.
+            reaction. Any resolved positive export fails the screen.
         """
+        # Local import avoids a network/closure cycle during package initialization.
+        from .closures.base import MetabolicNumericalError
+        from .pathways import LP_OPTIONS, _check_flux_constraints, _scaled_linprog
+
         bounds = list(zip(self.lower_bounds, self.upper_bounds))  # [declared reaction flux units]
         exports = {}
         for i, reaction in enumerate(self.reactions):
@@ -289,17 +293,25 @@ class MetabolicNetworkDefinition:
         if not exports or any(lo > hi for lo, hi in bounds):
             return {"status": "NOT_ASSESSED", "reason": "no boundary reactions or mandatory uptake"}
         maxima = {}
+        matrix = self.stoichiometric_matrix  # [balance unit/flux unit]
+        rhs = np.zeros(len(matrix))  # [balance unit]
+        lower, upper = np.asarray(bounds).T  # [network flux units]
+        # Both signs of each equality must pass the original-unit audit.
+        rows = np.vstack((matrix, -matrix))  # [balance unit/flux unit]
         for i, sign in exports.items():
             objective = np.zeros(len(self.reactions))  # [-]
             objective[i] = -sign  # [-]
-            result = linprog(objective, A_eq=self.stoichiometric_matrix,
-                             b_eq=np.zeros(len(self.internal_metabolite_ids)),
-                             bounds=bounds, method="highs")
-            if not result.success:
-                return {"status": "NOT_ASSESSED" if result.status == 2 else "UNRESOLVED",
-                        "reason": result.message}
-            maxima[self.reaction_ids[i]] = max(0., float(-result.fun))  # [declared reaction flux units]
-        return {"status": "FAIL" if max(maxima.values()) > 1e-7 else "PASS",
+            try:
+                result = _scaled_linprog(objective, A_eq=matrix, b_eq=rhs,
+                                         bounds=bounds, options=LP_OPTIONS)
+                if not result.success:
+                    return {"status": "NOT_ASSESSED" if result.status == 2 else "UNRESOLVED",
+                            "reason": result.message}
+                _check_flux_constraints(result.x, lower, upper, rows, np.zeros(len(rows)))
+            except MetabolicNumericalError as error:
+                return {"status": "UNRESOLVED", "reason": str(error)}
+            maxima[self.reaction_ids[i]] = float(sign * result.x[i])  # [network flux units]
+        return {"status": "FAIL" if max(maxima.values()) > 0. else "PASS",
                 "maximum_exports": maxima}
 
     # Applies named bound overrides to produce aligned lower and upper flux vectors.

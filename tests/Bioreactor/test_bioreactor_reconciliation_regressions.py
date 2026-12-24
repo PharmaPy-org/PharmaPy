@@ -420,13 +420,25 @@ def test_native_unweighted_product_unit_change_alters_conflicting_projection():
 
 
 @pytest.mark.parametrize('factor', [1e-6, 1., 1e6])
-@pytest.mark.parametrize('reverse', [False, True])
-def test_automatic_tie_break_preserves_units_capacity_metric_and_primary_optimum(factor, reverse):
+@pytest.mark.parametrize('reverse, capacity', [(False, 2.), (True, 2.), (True, 20.)])
+def test_automatic_tie_break_preserves_units_capacity_metric_and_primary_optimum(factor, reverse, capacity):
+    """Check the selected split against the constrained minimum.
+
+    Parameters
+    ----------
+    factor : float
+        Conversion of branch a from the common flux basis [-].
+    reverse : bool
+        Reverse the reaction declarations.
+    capacity : float
+        Nonbinding branch b capacity [model flux]. A tenfold increase
+        changes only the secondary metric on the unit-total face.
+    """
     from PharmaPy.Metabolic.network import MetabolicNetworkDefinition, ReactionDefinition
     from PharmaPy.Metabolic.closures.base import MetabolicEnvironment
     declarations = [ReactionDefinition('in', {'pool': 1.}, 0., 2.),
                     ReactionDefinition('a', {'pool': -1. / factor}, 0., factor),
-                    ReactionDefinition('b', {'pool': -1.}, 0., 2.)]
+                    ReactionDefinition('b', {'pool': -1.}, 0., capacity)]
     network = MetabolicNetworkDefinition('selection', '1', ['pool'],
         declarations[::-1] if reverse else declarations, {'in': 1.})
     closure = reconciled.RateReconciledMFAClosure(network, ())
@@ -436,11 +448,13 @@ def test_automatic_tie_break_preserves_units_capacity_metric_and_primary_optimum
             fixed_flux_solution(network, np.array([warm[name] for name in network.reaction_ids])),
             targets=[reconciled.ReconciliationTarget('in', 1., 1.)], internal_scale=1.)
         flux = dict(zip(solution.reaction_ids, solution.fluxes))
-        # Minimize a^2 + (b/2)^2 subject to a+b=1: a=1/5, b=4/5.
-        np.testing.assert_allclose([flux['in'], flux['a']/factor, flux['b']], [1., .2, .8], atol=1e-8)
-        assert solution.primary_objective == 0.
-        assert solution.secondary_objective == pytest.approx(-.2)
-        assert solution.tie_break['primary_objective_change'] == 0.
+        # d/da [a^2 + ((1-a)/capacity)^2] = 0 gives a = 1/(1+capacity^2).
+        share = 1. / (1. + capacity**2)  # [-] fraction through branch a
+        np.testing.assert_allclose([flux['in'], flux['a']/factor, flux['b']], [1., share, 1. - share], atol=1e-8)
+        assert solution.primary_objective == pytest.approx(0., abs=0.)
+        assert solution.secondary_objective == pytest.approx(-share)
+        assert solution.tie_break['policy'] == 'minimum-capacity-normalized-squared-flux'
+        assert solution.tie_break['primary_objective_change'] == pytest.approx(0., abs=0.)
 
 
 @pytest.mark.parametrize('kind', ['boundary', 'fixed', 'growth-dependent'])

@@ -13,7 +13,9 @@ from scipy.linalg import null_space, qr
 from scipy.optimize import LinearConstraint, linprog, minimize, nnls
 
 
-from .reconciled import _reconciliation_objective, _reconciliation_gradient
+from .reconciled import _flux_scales, _reconciliation_objective, _reconciliation_gradient
+
+
 # Keep certification arithmetic exact for the supplied floating coefficients.
 def _as_fraction(x):
     """Represent a floating coefficient exactly as a rational number.
@@ -167,16 +169,14 @@ def _objective_gap(matrix, lower, upper, terms, inequality, capacity, flux):
     rows with norm above 1e-12, are used to propose multipliers only.
     """
     count = len(lower)
-    scale = np.ones(count)  # [declared flux units]
-    positive = terms.diagonal > 0
-    scale[positive] = 1 / np.sqrt(terms.diagonal[positive])  # [declared flux units]
+    scale = _flux_scales(terms)  # [declared flux units]
     transform = scale[:, None] * null_space(matrix * scale)  # [declared flux units per normalized coordinate]
     C = np.vstack([np.eye(count), -np.eye(count), -inequality])  # [row-dependent constraint coefficients]
     d = np.r_[-lower, upper, capacity]  # [flux bounds and inventory-relaxation row units]
     projected = C @ transform  # [constraint row units per normalized coordinate]
     norms = np.linalg.norm(projected, axis=1)  # [constraint row units]
     keep = norms > 1e-12
-    gradient = 2 * (terms.diagonal * flux + terms.linear)  # [1/declared flux unit]
+    gradient = _reconciliation_gradient(flux, terms)  # [1/declared flux unit]
     multipliers = np.zeros(len(d))  # [1/constraint row unit]
     if transform.shape[1] and keep.any():
         active = (C @ flux + d)[keep] / norms[keep] < 1e-7
@@ -275,9 +275,7 @@ def boundary_candidate(matrix, lower, upper, terms, availability, tolerance):
     try:
         origin_exact, basis = _affine_basis(equations, rhs)
         origin = np.array(origin_exact, dtype=float)  # [declared flux units]
-        scale = np.ones(len(lower))  # [declared flux units]
-        positive = terms.diagonal > 0
-        scale[positive] = 1 / np.sqrt(terms.diagonal[positive])  # [declared flux units]
+        scale = _flux_scales(terms)  # [declared flux units]
         raw_basis = np.array(basis, dtype=float).reshape(len(lower), -1)  # [-]
         if raw_basis.shape[1]:
             scaled_basis = raw_basis / scale[:, None]  # [1/model flux unit]
@@ -341,7 +339,7 @@ def boundary_candidate(matrix, lower, upper, terms, availability, tolerance):
             hessian = 2 * transform.T @ (terms.diagonal[:, None] * transform)  # [-]
             kkt = np.block([[hessian, rows.T],  # [-]
                             [rows, np.zeros((len(rows), len(rows)))]])
-            rhs = np.r_[-2 * transform.T @ (terms.diagonal * origin + terms.linear), -projected_offsets[active]]  # [-]
+            rhs = np.r_[-transform.T @ _reconciliation_gradient(origin, terms), -projected_offsets[active]]  # [-]
             polished = np.linalg.lstsq(kkt, rhs, rcond=None)[0][:transform.shape[1]]  # [-]
             flux = origin + transform @ polished  # [declared flux units]
             gap, defect, value = _objective_gap(matrix, lower, upper, terms, inequality, capacity, flux)  # [-]
