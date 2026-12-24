@@ -23,12 +23,6 @@ from PharmaPy.jac_module import numerical_jac_central
 
 from . import hexamine_m6 as case_model
 
-# Lower end of the 5 to 10 C metastable zone width measured in the 500 mL
-# vessel of this case (Leeming et al. 2023, Sec. 3.1: unseeded solution,
-# polythermal method, cooling at 0.3 C/min). A plan is called feasible when
-# its predicted undercooling stays below it. Assumption: the unseeded limit
-# also bounds a seeded run and holds at other cooling rates; neither is tested.
-METASTABLE_ZONE_LOWER_K = 5.0  # [K]
 # Rise of the profile objective that defines a nominal 95 % limit on one
 # parameter: half the 0.95 quantile of chi-square with one degree of freedom.
 NOMINAL_95_RISE = 0.5 * float(chi2.ppf(0.95, 1))  # [-], 1.92
@@ -235,42 +229,10 @@ def limit_cost_rise(
     return float(0.5 * (difference @ weighted - absorbed))
 
 
-def saturation_temperature_c(
-    ratio: np.ndarray | float, coefficients: Sequence[float]
-) -> np.ndarray:
-    """Temperature at which a dissolved ratio equals the working solubility.
-
-    Parameters
-    ----------
-    ratio : float or array_like
-        Dissolved hexamine per ethanol [kg/kg].
-    coefficients : sequence of float
-        ``(a [kg/kg], b [kg/kg/C], c [kg/kg/C**2])`` of
-        ``C_sat = a + b * T + c * T**2`` with positive ``b`` and ``c``.
-
-    Returns
-    -------
-    numpy.ndarray
-        Saturation temperature [C] on the rising branch of the curve.
-
-    Raises
-    ------
-    ValueError
-        If ``b`` or ``c`` is not positive, or a ratio lies below the curve.
-    """
-    constant, linear, quadratic = (float(value) for value in coefficients)
-    if linear <= 0.0 or quadratic <= 0.0:
-        raise ValueError("The working solubility must rise and curve upward.")
-    discriminant = linear ** 2 - 4.0 * quadratic * (
-        constant - np.asarray(ratio, dtype=float)
-    )  # [(kg/kg/C)**2]
-    if np.any(discriminant < 0.0):
-        raise ValueError("A dissolved ratio lies below the working solubility curve.")
-    return (-linear + np.sqrt(discriminant)) / (2.0 * quadratic)
-
-
 def peak_undercooling(
-    ratio: np.ndarray, temperature_c: np.ndarray, coefficients: Sequence[float]
+    ratio: np.ndarray,
+    temperature_c: np.ndarray,
+    solubility: case_model.SolubilityRecovery,
 ) -> float:
     """Largest undercooling along a run.
 
@@ -280,17 +242,26 @@ def peak_undercooling(
         Dissolved hexamine per ethanol [kg/kg], shape ``(n_times,)``.
     temperature_c : numpy.ndarray
         Slurry temperature [C], shape ``(n_times,)``.
-    coefficients : sequence of float
-        Working solubility coefficients, as in ``saturation_temperature_c``.
+    solubility : hexamine_m6.SolubilityRecovery
+        Working solubility curve of the case.
 
     Returns
     -------
     float
         Maximum of saturation temperature minus slurry temperature [K].
+
+    Raises
+    ------
+    ValueError
+        If a ratio is not finite or lies below the working solubility curve.
     """
-    return float(
-        np.max(saturation_temperature_c(ratio, coefficients) - np.asarray(temperature_c))
-    )
+    with np.errstate(invalid="ignore"):  # a ratio below the curve gives NaN
+        saturation_c = solubility.saturation_temperature_c(ratio)  # [C]
+    if not np.all(np.isfinite(saturation_c)):
+        raise ValueError(
+            "A dissolved ratio is not finite or lies below the working solubility curve."
+        )
+    return float(np.max(saturation_c - np.asarray(temperature_c)))
 
 
 @dataclass(frozen=True)
@@ -654,7 +625,7 @@ def evaluate_plan(
         shift=at_limit - nominal,
         peak_supersaturation=float(np.max(ratio - saturation)),
         peak_undercooling_k=peak_undercooling(
-            ratio, temperature_c, case_data.solubility.coefficients
+            ratio, temperature_c, case_data.solubility
         ),
         product_um=float(size_um[-1]),
         product_at_limit_um=float(size_limit_um[-1]),
@@ -682,10 +653,16 @@ def summarize_plan(
     -------
     dict
         Controls, counts, duration [min], peak supersaturation [kg/kg], peak
-        undercooling [K], ``feasible`` (below ``METASTABLE_ZONE_LOWER_K``),
-        product size [um] without nucleation and at its limit, and three lists
-        in the order of ``correlations``: ``growth_gain`` [-],
-        ``limit_cost_rise`` [-] and ``limit_cost_rise_without_size`` [-].
+        undercooling [K], ``feasible``, product size [um] without nucleation
+        and at its limit, and three lists in the order of ``correlations``:
+        ``growth_gain`` [-], ``limit_cost_rise`` [-] and
+        ``limit_cost_rise_without_size`` [-].
+
+    Notes
+    -----
+    A plan is ``feasible`` when its peak undercooling stays below
+    ``hexamine_m6.METASTABLE_ZONE_LOWER_C``. Assumption: that limit, measured
+    unseeded at 0.3 C/min, also bounds a seeded run at other cooling rates.
     """
     count = evaluation.n_concentration
     gains, rises, rises_without_size = [], [], []
@@ -716,7 +693,9 @@ def summarize_plan(
         "duration_min": evaluation.duration_min,
         "peak_supersaturation_kg_per_kg": evaluation.peak_supersaturation,
         "peak_undercooling_k": evaluation.peak_undercooling_k,
-        "feasible": bool(evaluation.peak_undercooling_k < METASTABLE_ZONE_LOWER_K),
+        "feasible": bool(
+            evaluation.peak_undercooling_k < case_model.METASTABLE_ZONE_LOWER_C
+        ),
         "product_um": evaluation.product_um,
         "product_at_limit_um": evaluation.product_at_limit_um,
         "growth_gain": gains,
@@ -779,7 +758,8 @@ def recommend(rows: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
     feasible = [row for row in rows if row["feasible"]]
     if not feasible:
         raise ValueError(
-            f"No plan stays below {METASTABLE_ZONE_LOWER_K:g} K of undercooling."
+            f"No plan stays below {case_model.METASTABLE_ZONE_LOWER_C:g} K of "
+            "undercooling."
         )
     return max(feasible, key=lambda row: min(row["limit_cost_rise"]))
 

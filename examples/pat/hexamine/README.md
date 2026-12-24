@@ -214,8 +214,8 @@ Their `within_observed_supersaturation_envelope` entries for `repeat_d_with_mid_
 and `cool_seed_fast_ramp` are therefore `true`, where the current script gives
 `false`, and they hold no undercooling. Their fits and gains are unaffected.
 
-This section delivers the ranking and its limits. The choice of one run to carry
-out remains open on #360.
+This section delivers the ranking and its limits. The next section proposes one run
+to carry out for #360.
 
 All covariance, profile, and D-optimal forecasts are local, conditional on the
 fixed seed description, recovered working solubility, `n = 2.6`, and independent
@@ -229,16 +229,15 @@ This workflow contributes to #351, #352, #355, #358, #359, #360, and #370.
 The fit of runs A and D leaves nucleation with an upper limit only.
 `examples/pat/hexamine_design.py` asks which run would lower that limit. It reads
 the growth fit, the limit and the residual correlations from the published
-records and adds three things to the ranking above:
+records and goes beyond the ranking above in three ways:
 
 - **Correlated concentration errors.** The concentration samples of a run get a
   first-order autoregressive covariance, for the fitted runs and the candidate
   alike. Each score is given three times: for independent errors and for the
   lag-1 residual correlation of run A and of run D.
-- **A feasibility limit with a source.** The paper measured a metastable zone
-  width of 5 to 10 C in this vessel (Sec. 3.1: unseeded solution, polythermal
-  method, 0.3 C/min). A plan is feasible when its predicted peak undercooling
-  stays below 5 K. Assumption: the unseeded limit also bounds a seeded run. The
+- **The metastable zone as a limit.** A plan counts as feasible only when its
+  predicted peak undercooling stays below 5 K, the lower end of the zone in the
+  table above. Assumption: this unseeded limit also bounds a seeded run. The
   measured concentrations of runs A to E peak at 3.0 to 4.5 K of undercooling.
 - **A forecast for the nucleation limit.** The added rise of the profile
   objective at today's nominal 95 % limit on `J_ref`, if the run were made and
@@ -298,9 +297,6 @@ What the scan shows:
   recommended run adds 0.73 / 0.16 / 0.09 with the lognormal seed. The model
   predicts a product of 537 um without nucleation and 489 um at the limit, a
   difference larger than the assumed size uncertainty of 35 um.
-- Correlated errors reorder the growth ranking below its first place.
-  `high_seed_slow_cool` falls from second to last of the five candidates,
-  because its many concentration samples count for less.
 - With the measured seed the recommended run adds 0.13 to 0.28 only, so the
   limit would barely move. The forecast depends on the seed description more
   than on the plan, which is why the seed of the run has to be measured.

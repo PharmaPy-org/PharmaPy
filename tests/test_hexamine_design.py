@@ -156,31 +156,22 @@ def lognormal_case():
 
 
 @pytest.mark.unit
-def test_saturation_temperature_inverts_the_recovered_solubility(lognormal_case):
-    coefficients = lognormal_case.solubility.coefficients
-    temperature_c = np.array([7.0, 15.5, 40.0])  # [C], span of the runs
-    ratio = lognormal_case.solubility.saturated_ratio(
-        temperature_c + hexamine_m6.ZERO_CELSIUS
-    )  # [kg/kg]
-    np.testing.assert_allclose(
-        hexamine_design.saturation_temperature_c(ratio, coefficients),
-        temperature_c,
-        rtol=shared.RTOL,
-        atol=0,
-    )
-
+def test_peak_undercooling_of_a_held_solution_and_below_the_curve(lognormal_case):
+    solubility = lognormal_case.solubility
     # A solution saturated at 30 C and cooled to 24.5 C is undercooled by 5.5 K.
-    held = np.full(3, float(lognormal_case.solubility.saturated_ratio(303.15)))  # [kg/kg]
+    held = np.full(3, float(solubility.saturated_ratio(303.15)))  # [kg/kg]
+    temperature_c = np.array([30.0, 24.5, 27.0])  # [C]
     assert hexamine_design.peak_undercooling(
-        held, np.array([30.0, 27.0, 24.5]), coefficients
+        held, temperature_c, solubility
     ) == pytest.approx(5.5, rel=shared.RTOL)
 
-    constant, linear, quadratic = coefficients
+    constant, linear, quadratic = solubility.coefficients
     below_minimum = constant - linear ** 2 / (4.0 * quadratic) - 1.0e-6  # [kg/kg]
-    with pytest.raises(ValueError, match="below the working solubility curve"):
-        hexamine_design.saturation_temperature_c(below_minimum, coefficients)
-    with pytest.raises(ValueError, match="must rise and curve upward"):
-        hexamine_design.saturation_temperature_c(0.03, (constant, linear, 0.0))
+    for bad in (below_minimum, np.nan):
+        with pytest.raises(ValueError, match="below the working solubility curve"):
+            hexamine_design.peak_undercooling(
+                np.array([held[0], bad, held[2]]), temperature_c, solubility
+            )
 
 
 @pytest.mark.unit
@@ -284,7 +275,7 @@ def test_summary_scores_each_correlation_in_order_and_separates_the_size_sample(
 def test_a_plan_at_the_metastable_limit_is_not_feasible():
     fitted = {"A": (np.array([[1.0e-3, 2.0e-3], [3.0e-3, 1.0e-3], [5.0, -8.0]]), 2)}
     row = hexamine_design.summarize_plan(
-        _hand_evaluation(hexamine_design.METASTABLE_ZONE_LOWER_K), fitted, (0.0,)
+        _hand_evaluation(hexamine_m6.METASTABLE_ZONE_LOWER_C), fitted, (0.0,)
     )
     assert row["feasible"] is False
 
