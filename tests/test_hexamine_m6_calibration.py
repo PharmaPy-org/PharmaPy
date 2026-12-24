@@ -10,12 +10,16 @@ Covers core (Assimulo-free) contracts for ``examples.pat.hexamine_m6``:
   shadowing under ``PharmaPy/`` and ``examples/pat/`` (via real temp Git repos);
 - ``replay_hexamine`` rejection of tampered on-disk CSVs, tampered or reordered
   embedded ``Experiment`` observations, conflicting ``--seed`` flags, and
-  mismatched CVode settings.
+  mismatched CVode settings;
+- line-ending independent input digests, the standard-error replay tolerance, and
+  summaries of undefined diagnostics;
+- the observed supersaturation maximum against the digitized Figure 4 curves.
 
 Assimulo-marked integration tests verify native 3-parameter handoff, CVode
 ``solver_options`` sensitivity, end-to-end ``fit -> check_derivatives ->
 observable_refinement -> get_identifiability -> capture_record -> save/load ->
-replay -> design_experiments``, and the joint 3-parameter nucleation screen.
+replay -> design_experiments``, a full refit of one published record (minutes), and
+the joint 3-parameter nucleation screen.
 """
 from __future__ import annotations
 
@@ -33,6 +37,7 @@ from PharmaPy.Records import (
     DataSource,
     ModelRevision,
     ParameterRecord,
+    RerunMismatchError,
     SolverSettings,
     Transformation,
 )
@@ -453,6 +458,145 @@ def test_published_hexamine_records_match_case_sources_and_observations():
         assert design["high_seed_slow_cool"]["within_observed_supersaturation_envelope"] is True
 
 
+@pytest.mark.unit
+def test_observed_maximum_supersaturation_matches_digitized_curves():
+    peaks = {}  # [kg/kg]
+    for name in hexamine_m6.ALL_RUNS:
+        conc, sat = (
+            np.genfromtxt(
+                hexamine_m6.CASE / "digitized" / f"run_{name.lower()}_{kind}.csv",
+                delimiter=",",
+                skip_header=2,
+            )
+            for kind in ("concentration", "saturation")
+        )  # columns [s], [kg/kg]
+        overlap = (conc[:, 0] >= sat[0, 0]) & (conc[:, 0] <= sat[-1, 0])
+        sat_ratio = np.interp(conc[overlap, 0], sat[:, 0], sat[:, 1])  # [kg/kg]
+        peaks[name] = float(np.max(conc[overlap, 1] - sat_ratio))
+    assert max(peaks, key=peaks.get) == "D"
+    # 1e-4 kg/kg is the reading error of the digitized curves.
+    assert hexamine_m6.OBSERVED_MAX_SUPERSATURATION == pytest.approx(peaks["D"], abs=1.0e-4)
+
+
+@pytest.mark.unit
+def test_saturation_temperature_inverts_the_recovered_solubility():
+    solubility = hexamine_m6.load_case(hexamine_m6.CASE, "lognormal").solubility
+    # The paper states saturation of 0.0267 kg/kg at 15 C.
+    assert float(solubility.saturation_temperature_c(0.0267)) == pytest.approx(15.0, abs=0.5)
+    temps_c = np.array([7.0, 23.0, 40.0])  # [C]
+    ratios = solubility.saturated_ratio(temps_c + hexamine_m6.ZERO_CELSIUS)  # [kg/kg]
+    np.testing.assert_allclose(solubility.saturation_temperature_c(ratios), temps_c, rtol=1e-10)
+
+
+@pytest.mark.unit
+def test_input_digests_do_not_depend_on_line_endings(tmp_path):
+    case = copytree(hexamine_m6.CASE, tmp_path / "hexamine")
+    for path in [case / "compounds.json", *(case / "digitized").glob("*.csv")]:
+        text = path.read_bytes().replace(b"\r\n", b"\n")
+        path.write_bytes(text.replace(b"\n", b"\r\n"))
+    assert b"\r\n" in (case / "digitized" / "run_a_concentration.csv").read_bytes()
+
+    record = CalibrationRecord.load(
+        hexamine_m6.PUBLISHED_RECORDS_DIR / "hexamine_lognormal.json"
+    )
+    recorded = {source.name: source.sha256 for source in record.sources}
+    recorded.update(record.transformations[0].parameters["source_sha256"])
+    measurements, model_inputs = hexamine_m6.case_inputs(case)
+    assert measurements | model_inputs == recorded
+
+
+@pytest.mark.unit
+def test_replay_tolerance_is_a_fraction_of_each_standard_error():
+    record = CalibrationRecord.load(
+        hexamine_m6.PUBLISHED_RECORDS_DIR / "hexamine_lognormal.json"
+    )
+    # Published conditional standard errors [log10(m/s), -] from the README table.
+    standard_errors = np.array([0.0187, 0.140])
+
+    def check(shift_in_se):
+        """Check a refit displaced from the record by a multiple of each error."""
+        hexamine_m6.check_replayed_parameters(
+            record, record.fitted_values + np.array(shift_in_se) * standard_errors
+        )
+
+    check((0.005, -0.005))
+    # 0.02 SE of log10_G_ref is smaller than 0.01 SE of g in absolute terms, so
+    # only a per-parameter comparison catches it.
+    with pytest.raises(RerunMismatchError, match="log10_G_ref: moved"):
+        check((0.02, 0.0))
+    with pytest.raises(RerunMismatchError, match=": g: moved"):
+        check((0.0, 0.02))
+    with pytest.raises(RerunMismatchError, match=": g: moved nan"):
+        check((0.0, np.nan))
+
+
+@pytest.mark.unit
+def test_environment_differences_name_the_changed_entries():
+    record = CalibrationRecord.load(
+        hexamine_m6.PUBLISHED_RECORDS_DIR / "hexamine_lognormal.json"
+    )
+    recorded = record.solver.model_solver["environment"]
+    assert hexamine_m6.environment_differences(record, recorded) == ()
+    assert hexamine_m6.environment_differences(
+        record, {**recorded, "scipy": "0.0.1", "sundials": None}
+    ) == ("scipy 0.0.1 (recorded 1.17.1)", "sundials None (recorded 6.6.2)")
+
+
+@pytest.mark.unit
+def test_summary_lines_accept_undefined_diagnostics():
+    # assess_nucleation_limit and design_experiments return None for a profile
+    # without a finite limit and for a rank-deficient or failed candidate.
+    profile = {
+        "joint_identifiable": False,
+        "joint_unresolved_parameters": ["log10_J_ref"],
+        "nominal_95_upper_J_ref_1_m3_s": None,
+    }
+    assert "J_ref <= n/a" in hexamine_m6.nucleation_summary(profile)
+    unranked = {
+        "status": "rank_deficient",
+        "below_metastable_zone": False,
+        "log_information_gain": None,
+        "predicted_uncertainty_volume_ratio": None,
+        "peak_supersaturation_kg_per_kg": 0.0066,
+        "peak_undercooling_c": 6.7,
+    }
+    ranked = {
+        **unranked,
+        "status": "ranked",
+        "below_metastable_zone": True,
+        "log_information_gain": 0.75,
+        "predicted_uncertainty_volume_ratio": 0.687,
+        "peak_undercooling_c": 3.3,
+    }
+    first, second, limits = hexamine_m6.design_summary_lines(
+        {"unranked_plan": unranked, "ranked_plan": ranked}
+    )
+    assert "unranked_plan" in first and "gain = n/a, vol_ratio = n/a" in first
+    assert "6.7 C (INSIDE the unseeded" in first
+    assert "gain = 0.7500, vol_ratio = 0.687" in second
+    assert "3.3 C (below the unseeded" in second
+    assert "Only the first place is resolved" in limits
+
+
+@pytest.mark.assimulo
+@pytest.mark.integration
+@pytest.mark.slow
+def test_published_record_replays_with_the_current_code():
+    pytest.importorskip("assimulo")
+    record = CalibrationRecord.load(
+        hexamine_m6.PUBLISHED_RECORDS_DIR / "hexamine_lognormal.json"
+    )
+    replayed = hexamine_m6.replay_hexamine(
+        hexamine_m6.CASE,
+        record,
+        "current checkout",
+        verify_checkout=False,
+        allow_revision_change=True,
+    )
+    # A real refit moved off the starting guess to the published optimum.
+    assert replayed.params_convg[1] == pytest.approx(1.540, abs=2.0e-3)
+
+
 @pytest.mark.assimulo
 @pytest.mark.integration
 @pytest.mark.parametrize(
@@ -573,6 +717,13 @@ def test_public_calibration_refinement_replay_and_design_end_to_end(tmp_path):
     )
     assert summaries["high_seed_slow_cool"]["within_observed_supersaturation_envelope"] is True
     assert summaries["low_seed_fast_cool"]["within_observed_supersaturation_envelope"] is False
+    # Peak undercooling [C] recomputed outside the module at the published fit.
+    assert summaries["low_seed_fast_cool"]["peak_undercooling_c"] == pytest.approx(6.74, abs=0.05)
+    assert summaries["high_seed_slow_cool"]["peak_undercooling_c"] == pytest.approx(1.72, abs=0.05)
+    assert summaries["low_seed_fast_cool"]["below_metastable_zone"] is False
+    assert summaries["high_seed_slow_cool"]["below_metastable_zone"] is True
+    lines = hexamine_m6.design_summary_lines(summaries)
+    assert len(lines) == len(summaries) + 1 and "low_seed_fast_cool" in lines[0]
     for info in summaries.values():
         assert info["predicted_uncertainty_volume_ratio"] == pytest.approx(
             np.exp(-0.5 * info["log_information_gain"]), rel=1e-12
@@ -627,7 +778,7 @@ def test_public_calibration_refinement_replay_and_design_end_to_end(tmp_path):
     np.testing.assert_allclose(
         replayed.params_convg,
         estimator.params_convg,
-        rtol=hexamine_m6.REPLAY_RTOL,
+        rtol=1.0e-8,  # [-] one process and environment: far tighter than a replay
         atol=0.0,
     )
 

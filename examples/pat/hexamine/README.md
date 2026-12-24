@@ -94,6 +94,13 @@ command writes the calibration record outside the checkout; the second verifies
 the Git checkout, every digitized input SHA-256, embedded observations, and
 solver settings, and reproduces the accepted growth parameters.
 
+A replay passes if each growth parameter lands within 0.01 of its recorded
+conditional standard error (`REPLAY_SE_FRACTION`). The same source does not refit
+to identical digits under another Python, SciPy or platform build: the shifts seen
+so far reach 0.001 standard errors. The command first prints every environment
+entry that differs from the record. Input digests are computed on LF line endings,
+so a Windows checkout with CRLF files gives the same values.
+
 ```bash
 pixi run -e assimulo python -m examples.pat.hexamine_m6 \
     --seed lognormal --revision "$(git rev-parse HEAD)" --record /tmp/hexamine-lognormal.json
@@ -153,28 +160,62 @@ pixi run -e assimulo python -m examples.pat.hexamine_m6 \
 | Run `A` / `D` predicted product [`um`] (meas. `407.7` / `478.5`) | `437` / `436` | `287` / `287` |
 | Nominal 95 % profile upper `J_ref` [`1/m^3/s`] | `<= 4.09e4` | `<= 7.66e4` |
 
-### Experiment-design recommendation and validity limits
+### Experiment-design ranking and validity limits
 
-`design_experiments` evaluates five physically feasible sieved-seed candidate
-cooling, seed-mass, and sizing plans at the accepted growth fit using central
-finite differences and `ExperimentDesign.rank_experiments` (D-optimal,
-`relative_noise = True` under the fitted MSE scale):
+`design_experiments` ranks five sieved-seed candidate plans at the accepted growth
+fit, using central finite differences and `ExperimentDesign.rank_experiments`
+(D-optimal, `relative_noise = True` under the fitted MSE scale). Each cell gives the
+`lognormal` / `measured` seed result:
 
-- **`low_seed_fast_cool`** (`0.5 g` sieved seed, `40 C` seeding, `0.45 C/min`,
-  `108 min`, 21 concentration + 1 final size sample): highest D-optimal gain
-  (`+1.97` lognormal / `+1.79` measured; predicted joint uncertainty volume
-  `0.37x` / `0.41x`). **Validity caveat:** its predicted peak supersaturation
-  (`0.0066` / `0.0063 kg/kg`) exceeds the `0.005 kg/kg` upper end observed in
-  runs A–E, so executing it risks crossing into unmodeled nucleation onset or
-  metastable-zone breach (which also makes it a strong diagnostic for whether
-  nucleation activates near the profile upper limit).
-- **`high_seed_slow_cool`** (`3.0 g` sieved seed, `40 C` seeding, `0.15 C/min`,
-  `255 min`, 51 concentration + 1 final size sample): highest-ranked candidate
-  strictly **inside** the observed supersaturation envelope (`peak dC = 0.0019`
-  / `0.0020 kg/kg`; gain `+0.92` / `+0.92`, volume ratio `0.63x`).
-- **`repeat_d_with_mid_size`** (`+0.81` / `+0.80`), **`cool_seed_fast_ramp`**
-  (`+0.78` / `+0.75`), and **`baseline_repeat_a`** (`+0.75` / `+0.77`) follow
-  in both seed treatments.
+| Candidate | Seed [g], seeding [C], rate [C/min] | Duration [min] | Gain | Volume ratio | Peak supersaturation [kg/kg] | Peak undercooling [C] |
+| --- | --- | --- | --- | --- | --- | --- |
+| `low_seed_fast_cool` | 0.5, 40, 0.45 | 108 | 1.97 / 1.79 | 0.37 / 0.41 | 0.0066 / 0.0063 | 6.7 / 6.4 |
+| `high_seed_slow_cool` | 3.0, 40, 0.15 | 255 | 0.92 / 0.92 | 0.63 / 0.63 | 0.0019 / 0.0020 | 1.7 / 1.9 |
+| `repeat_d_with_mid_size` | 1.0, 40, 0.30 | 145 | 0.81 / 0.80 | 0.67 / 0.67 | 0.0042 / 0.0042 | 4.2 / 4.1 |
+| `cool_seed_fast_ramp` | 1.0, 38, 0.40 | 113 | 0.78 / 0.75 | 0.68 / 0.69 | 0.0043 / 0.0042 | 4.6 / 4.4 |
+| `baseline_repeat_a` | 1.0, 40, 0.20 | 200 | 0.75 / 0.77 | 0.69 / 0.68 | 0.0033 / 0.0034 | 3.3 / 3.3 |
+
+**Only the first place is resolved.** The ranking treats the 5-min concentration
+errors as independent, but the fitted residuals have lag-1 correlations of 0.68 to
+0.92. With an AR(1) covariance at 0.68 or 0.91, for the fitted runs and the
+candidates alike, `low_seed_fast_cool` stays first (gain 1.86 to 2.15) and the
+others change order. `high_seed_slow_cool` falls to fourth at 0.68 and to last at
+0.91 for both seed models. The table therefore does not identify a best plan among
+places two to five. AR(1) is an assumed shape, and part of the correlation may be
+model misfit.
+
+**The size samples do not affect this ranking.** With nucleation fixed at a
+negligible rate the seed sets the number of crystals, and the mass balance then sets
+the mean size. The size rows alone add less than 0.002 to the gain of every
+candidate, including the extra mid-run sample of `repeat_d_with_mid_size`. Size
+measurements matter for nucleation, which this design does not address.
+
+**Operating bounds.** What the paper states, and what is assumed here:
+
+| Quantity | Stated in the paper | Candidates |
+| --- | --- | --- |
+| Temperature | Seeding at 38 or 40 C, cooling to 7 C (Table 2, Sec. 2.6) | Same |
+| Seed mass | 1 g sieved or milled, 3 g milled (Table 2) | 0.5 g, and 3 g of sieved seed, are design assumptions |
+| Cooling rate | Runs at 0.2 and 0.3 C/min. Circulator maximum 0.6 C/min, stated for cooling from 50 to 40 C (Sec. 3.5) | 0.15, 0.40 and 0.45 C/min are design assumptions; the paper gives no maximum near 7 C |
+| Undercooling | Metastable zone of 5 to 10 C in the 500 mL vessel, unseeded, at 0.3 C/min (Secs. 2.4 and 3.1) | Compared with the lower end, 5 C |
+| Supersaturation | No numerical maximum in kg/kg | Runs A-E peak at 0.0036, 0.0034, 0.0028, 0.0039 and 0.0035 kg/kg in the digitized curves |
+
+The largest measured supersaturation is 0.0039 kg/kg, in run D (0.0037 on the 5-min
+grid). `low_seed_fast_cool` is predicted well above it and is the only candidate
+beyond 5 C of undercooling, so it risks nucleation that the fit does not describe.
+`repeat_d_with_mid_size` and `cool_seed_fast_ramp` also exceed 0.0039, but by less
+than the 0.0006 kg/kg concentration error of the model on run D, whose recipe the
+first of them repeats. The undercooling comparison is the more useful one here. It
+is an indication and not a tested limit, because the zone was measured without seed
+and at a lower cooling rate than 0.45 C/min.
+
+The published records were written with an earlier observed maximum of 0.005 kg/kg.
+Their `within_observed_supersaturation_envelope` entries for `repeat_d_with_mid_size`
+and `cool_seed_fast_ramp` are therefore `true`, where the current script gives
+`false`, and they hold no undercooling. Their fits and gains are unaffected.
+
+This section delivers the ranking and its limits. The choice of one run to carry
+out remains open on #360.
 
 All covariance, profile, and D-optimal forecasts are local, conditional on the
 fixed seed description, recovered working solubility, `n = 2.6`, and independent

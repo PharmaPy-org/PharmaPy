@@ -60,6 +60,7 @@ from PharmaPy.Records import (
     CalibrationRecord,
     DataSource,
     ModelRevision,
+    RerunMismatchError,
     Transformation,
 )
 from PharmaPy.StatsModule import IdentifiabilityReport
@@ -148,7 +149,14 @@ OUTPUT_NAMES = ("concentration", "size")
 SAMPLE_STEP_S = 300.0  # [s], 5-min averaged ATR-FTIR curves in Fig. 4
 SIGMA_CONCENTRATION = 0.0005  # [kg/kg], ATR-FTIR precision (SI Sec. 1)
 SIGMA_SIZE = 35.0  # [um], assumption: half the 70.8 um spread between runs A and D
-OBSERVED_MAX_SUPERSATURATION = 0.005  # [kg/kg], upper end of runs A-E (Sec. 6)
+# Largest measured supersaturation of runs A-E: run D peaks at 0.00391 kg/kg about
+# 62 min after seeding, digitized Fig. 4 concentration minus saturation curve
+# (reading error ~1e-4 kg/kg). On the fitted 5-min grid the same peak is 0.0037.
+OBSERVED_MAX_SUPERSATURATION = 0.0039  # [kg/kg]
+# Lower end of the 5-10 C metastable zone width measured in the 500 mL vessel
+# (Leeming et al. 2023, Sec. 3.1). It was measured unseeded at -0.3 C/min, so it
+# indicates nucleation risk for a seeded plan and is not a tested limit.
+METASTABLE_ZONE_LOWER_C = 5.0  # [C] undercooling below saturation
 
 # Working solubility and ramp recovery tolerances from digitized Fig. 4 curves.
 # Starting guess: Table 1 solubility polynomial [kg/kg, kg/kg/C, kg/kg/C**2],
@@ -240,17 +248,28 @@ CENTRAL_RELATIVE_STEP = float(CVODE_RTOL ** (1.0 / 3.0))  # [-]
 TIME_MATCH_TOLERANCE_S = 1.0e-6  # [s]
 # Relative solute and solvent mass-closure tolerance across every simulated run.
 BALANCE_RTOL = 1.0e-6  # [-]
-# Deterministic same-source replay tolerance matching SciPy's default xtol=1e-8.
-REPLAY_RTOL = 1.0e-8  # [-]
+# Replay tolerance as a fraction of each parameter's recorded conditional standard
+# error. Design choice: a shift of 0.01 SE raises the root-mean-square error of an
+# estimate by only 0.01**2 / 2 = 0.005 %, so it cannot change a conclusion drawn
+# from the fit. Refits under other interpreter, SciPy, or platform builds moved g
+# by up to 1e-3 SE (review of PR #574), ten times less than this tolerance.
+REPLAY_SE_FRACTION = 0.01  # [-]
 # Fallback cap strictly inside (0, 1) when an unidentifiable parameter's
 # finite-difference derivative disagreement is >= 1 or NaN (design assumption:
 # keeps IdentifiabilityReport construction finite while flagging the parameter
 # unresolved; raw disagreement is preserved separately in diagnostics).
 MAX_VALID_JACOBIAN_RTOL = 1.0 - 1.0e-6  # [-]
 
-# Physically feasible candidate experiments for WP2.3 (#360) using sieved seed
-# (the regime where the growth-and-nucleation model applies) within Leeming et
-# al.'s 7-40 C vessel temperature range and 0.5-3.0 g seed mass range.
+# Candidate experiments for WP2.3 (#360) using sieved seed (the regime where the
+# growth-and-nucleation model applies). Sources in Leeming et al. (2023):
+# - Seeding at 38 or 40 C, cooling to 7 C, and 1 or 3 g of seed are the settings
+#   of runs A-E (Table 2, Sec. 2.6). The 3 g run used milled, not sieved, seed.
+# - Runs A-E cooled at 0.2 or 0.3 C/min. The circulator reached at most
+#   0.6 C/min, stated for cooling from 50 to 40 C (Sec. 3.5); the paper gives no
+#   maximum rate near 7 C.
+# Design assumptions, not stated in the paper: 0.5 g of seed (half the smallest
+# charge used) and the 0.15, 0.40, and 0.45 C/min rates, which extend the tested
+# rates to either side and stay below 0.6 C/min.
 # Units: seeding_c [C], seed_mass [kg], ramp_start_min [min],
 # cooling_rate_c_min [C/min], size_schedule ('end' or 'mid_and_end').
 CANDIDATE_PLANS: dict[str, dict[str, Any]] = {
@@ -281,8 +300,8 @@ CANDIDATE_PLANS: dict[str, dict[str, Any]] = {
         "size_schedule": "end",
         "rationale": (
             "Low seed loading (0.5 g) and faster 0.45 C/min cooling to widen "
-            "the high-supersaturation lever arm on growth order g (note: peak "
-            "supersaturation exceeds the 0.005 kg/kg observed envelope)."
+            "the high-supersaturation lever arm on growth order g (note: predicted "
+            "undercooling enters the 5-10 C unseeded metastable zone)."
         ),
     },
     "cool_seed_fast_ramp": {
@@ -293,7 +312,7 @@ CANDIDATE_PLANS: dict[str, dict[str, Any]] = {
         "size_schedule": "end",
         "rationale": (
             "Cooler seeding (38 C, matching Run E) with 0.40 C/min cooling to "
-            "raise initial and mid-ramp supersaturation inside the observed range."
+            "raise mid-ramp supersaturation to the upper end of the observed range."
         ),
     },
     "repeat_d_with_mid_size": {
@@ -303,8 +322,8 @@ CANDIDATE_PLANS: dict[str, dict[str, Any]] = {
         "cooling_rate_c_min": 0.30,
         "size_schedule": "mid_and_end",
         "rationale": (
-            "Repeat of Run D (0.30 C/min) adding an extra mid-batch crystal "
-            "size sample to quantify incremental sizing value."
+            "Repeat of Run D (0.30 C/min) with an extra mid-batch crystal size "
+            "sample, which adds no information on growth at fixed nucleation."
         ),
     },
 }
@@ -357,6 +376,29 @@ class SolubilityRecovery:
         temp_c = np.asarray(temp_k, dtype=float) - ZERO_CELSIUS  # [C]
         c0, c1, c2 = self.coefficients  # [kg/kg], [kg/kg/C], [kg/kg/C**2]
         return c0 + c1 * temp_c + c2 * (temp_c ** 2)
+
+    def saturation_temperature_c(self, ratio: np.ndarray | float) -> np.ndarray:
+        """Invert the recovered solubility curve for the saturation temperature [C].
+
+        Parameters
+        ----------
+        ratio : float or array_like
+            Dissolved hexamine per ethanol [kg/kg].
+
+        Returns
+        -------
+        numpy.ndarray
+            Temperature [C] at which ``ratio`` is saturated. Subtracting the
+            slurry temperature [C] gives the undercooling [C].
+
+        Notes
+        -----
+        Takes the root of ``c2 * T**2 + c1 * T + c0 - ratio = 0`` on the branch
+        where solubility rises with temperature (``c1, c2 > 0``).
+        """
+        c0, c1, c2 = self.coefficients  # [kg/kg], [kg/kg/C], [kg/kg/C**2]
+        excess = np.asarray(ratio, dtype=float) - c0  # [kg/kg]
+        return (np.sqrt(c1 ** 2 + 4.0 * c2 * excess) - c1) / (2.0 * c2)
 
 
 @dataclass(frozen=True)
@@ -651,6 +693,27 @@ def recover_solubility_and_ramps(case: Path) -> SolubilityRecovery:
     return SolubilityRecovery(coefficients=coefficients, ramps=ramps, rmse_kg_per_kg=rmse)
 
 
+def _text_sha256(path: Path) -> str:
+    """Hash a text input independently of the checkout's line endings.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        Text file to hash.
+
+    Returns
+    -------
+    str
+        SHA-256 hex digest of the bytes with CRLF replaced by LF.
+
+    Notes
+    -----
+    Git for Windows checks text files out with CRLF by default. The published
+    records hold digests of the committed LF bytes, which this leaves unchanged.
+    """
+    return sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
+
 def case_inputs(case: Path) -> tuple[dict[str, str], dict[str, str]]:
     """Compute SHA-256 digests of every digitized data and property input file.
 
@@ -664,7 +727,7 @@ def case_inputs(case: Path) -> tuple[dict[str, str], dict[str, str]]:
     measurements : dict of str to str
         SHA-256 hex digests keyed by relative path for all digitized
         concentration, saturation, seed-distribution, and product-distribution
-        CSV files.
+        CSV files, computed on LF line endings (see ``_text_sha256``).
     model_inputs : dict of str to str
         SHA-256 hex digests keyed by relative path for property input files
         (``compounds.json``).
@@ -680,10 +743,10 @@ def case_inputs(case: Path) -> tuple[dict[str, str], dict[str, str]]:
     model_files = ("compounds.json",)
     return (
         {
-            rel: sha256((case / rel).read_bytes()).hexdigest()
+            rel: _text_sha256(case / rel)
             for rel in measurement_files
         },
-        {rel: sha256((case / rel).read_bytes()).hexdigest() for rel in model_files},
+        {rel: _text_sha256(case / rel) for rel in model_files},
     )
 
 
@@ -1526,14 +1589,24 @@ def design_experiments(
         D-optimal ranking returned by ``PharmaPy.ExperimentDesign.rank_experiments``.
     plan_summaries : dict of str to dict
         Per-plan controls, observation counts, duration [min], peak
-        supersaturation [kg/kg], envelope check, D-optimal gain [-], and
-        predicted uncertainty volume ratio ``exp(-gain / 2)`` [-].
+        supersaturation [kg/kg] and undercooling [C] with their comparisons to
+        ``OBSERVED_MAX_SUPERSATURATION`` and ``METASTABLE_ZONE_LOWER_C``,
+        D-optimal gain [-], and predicted uncertainty volume ratio
+        ``exp(-gain / 2)`` [-].
 
     Raises
     ------
     ValueError
         If ``fit`` is not an identifiable interior 2-parameter growth fit or
         ``plans`` is empty.
+
+    Notes
+    -----
+    Concentration errors are treated as independent, as in the fit. The fitted
+    residuals are correlated in time, and an AR(1) covariance reorders every
+    place below the first, so only the first place is resolved. With nucleation
+    fixed, the seed sets the crystal count and the mass balance the product
+    size, so size samples do not enter the growth ranking.
     """
     parameters = np.asarray(fit.estimates, dtype=float)  # [log10(m/s), -]
     if (
@@ -1584,7 +1657,7 @@ def design_experiments(
         nominal_theta = np.array(
             [parameters[0], parameters[1], fixed_log10_j_ref], dtype=float
         )
-        _, _, _, peak_dc = simulate_profile(
+        nominal_ratio, _, _, peak_dc = simulate_profile(
             case_data,
             seeding_c=float(plan["seeding_c"]),
             seed_mass=float(plan["seed_mass"]),
@@ -1595,6 +1668,17 @@ def design_experiments(
             seed_kind="sieved",
             label=f"plan {plan_name}",
         )
+        slurry_c = _cooling_program_c(
+            float(plan["seeding_c"]),
+            times_s / SECONDS_PER_MINUTE,
+            float(plan["ramp_start_min"]),
+            float(plan["cooling_rate_c_min"]),
+        )  # [C]
+        peak_undercooling_c = float(
+            np.max(
+                case_data.solubility.saturation_temperature_c(nominal_ratio) - slurry_c
+            )
+        )  # [C]
         jacobian = numerical_jac_central(
             eval_candidate_vector,
             parameters,
@@ -1642,6 +1726,10 @@ def design_experiments(
             "peak_supersaturation_kg_per_kg": float(peak_dc),
             "within_observed_supersaturation_envelope": bool(
                 peak_dc <= OBSERVED_MAX_SUPERSATURATION
+            ),
+            "peak_undercooling_c": peak_undercooling_c,
+            "below_metastable_zone": bool(
+                peak_undercooling_c < METASTABLE_ZONE_LOWER_C
             ),
             "rationale": str(plan.get("rationale", "")),
         }
@@ -1957,9 +2045,94 @@ def environment_identity(root: Path) -> dict[str, str | None]:
         "scipy": version("scipy"),
         "sundials": sundials,
         "pixi_lock_sha256": (
-            sha256(lock_path.read_bytes()).hexdigest() if lock_path.is_file() else None
+            _text_sha256(lock_path) if lock_path.is_file() else None
         ),
     }
+
+
+def environment_differences(
+    record: CalibrationRecord, current: Mapping[str, str | None]
+) -> tuple[str, ...]:
+    """List the environment entries that differ from those of a record.
+
+    Parameters
+    ----------
+    record : CalibrationRecord
+        Loaded calibration record.
+    current : mapping of str to str or None
+        Output of ``environment_identity`` for the running interpreter.
+
+    Returns
+    -------
+    tuple of str
+        ``"<name> <current> (recorded <recorded>)"`` per differing entry, empty
+        if the environments match.
+    """
+    settings = None if record.solver is None else record.solver.model_solver
+    recorded = (settings or {}).get("environment") or {}
+    return tuple(
+        f"{key} {current.get(key)} (recorded {recorded.get(key)})"
+        for key in sorted(recorded.keys() | current.keys())
+        if recorded.get(key) != current.get(key)
+    )
+
+
+def replay_tolerances(record: CalibrationRecord) -> np.ndarray:
+    """Return the largest accepted replay shift of each fitted parameter.
+
+    Parameters
+    ----------
+    record : CalibrationRecord
+        Growth calibration with a covariance.
+
+    Returns
+    -------
+    numpy.ndarray
+        ``REPLAY_SE_FRACTION`` times the recorded conditional standard errors
+        ``[log10(m/s), -]``, shape ``(2,)``.
+
+    Raises
+    ------
+    ValueError
+        If the record holds no covariance.
+    """
+    if record.covariance is None:
+        raise ValueError("The record needs a covariance to set the replay tolerance.")
+    return REPLAY_SE_FRACTION * np.sqrt(np.diag(record.covariance))
+
+
+def check_replayed_parameters(
+    record: CalibrationRecord, estimates: Sequence[float] | np.ndarray
+) -> None:
+    """Compare each refitted parameter with the record on its own standard error.
+
+    Parameters
+    ----------
+    record : CalibrationRecord
+        Growth calibration with fitted values and a covariance.
+    estimates : array_like
+        Refitted ``(log10_G_ref [log10(m/s)], g [-])``, shape ``(2,)``.
+
+    Raises
+    ------
+    ValueError
+        If the record holds no covariance.
+    PharmaPy.Records.RerunMismatchError
+        If a parameter is not finite or moved by more than its entry in
+        ``replay_tolerances``.
+    """
+    tolerances = replay_tolerances(record)  # [log10(m/s), -]
+    shifts = np.abs(np.asarray(estimates, dtype=float) - record.fitted_values)
+    outside = [
+        f"{name}: moved {shift:.3g}, allowed {tolerance:.3g}"
+        for name, shift, tolerance in zip(GROWTH_PARAMETER_UNITS, shifts, tolerances)
+        if not shift <= tolerance
+    ]
+    if outside:
+        raise RerunMismatchError(
+            f"Replayed parameters moved by more than {REPLAY_SE_FRACTION} recorded "
+            f"standard errors: {'; '.join(outside)}"
+        )
 
 
 def replay_hexamine(
@@ -1999,8 +2172,8 @@ def replay_hexamine(
     Returns
     -------
     ParameterEstimation
-        Replayed estimator that passed ``record.check_rerun`` within
-        ``REPLAY_RTOL``.
+        Replayed estimator whose parameters each lie within
+        ``REPLAY_SE_FRACTION`` of the recorded standard error.
 
     Raises
     ------
@@ -2010,7 +2183,8 @@ def replay_hexamine(
         settings, parameter structure, or embedded observations fail
         validation.
     PharmaPy.Records.RerunMismatchError
-        If replayed parameters deviate from recorded values beyond ``REPLAY_RTOL``.
+        If a replayed parameter deviates from its recorded value by more than
+        ``REPLAY_SE_FRACTION`` of its recorded standard error.
     """
     if verify_checkout:
         verify_source(revision, root=checkout_root)
@@ -2081,9 +2255,15 @@ def replay_hexamine(
 
     case_data = load_case(case, recorded_seed)
     _verify_embedded_experiments(record, case_data)
-    return record.rerun(
-        partial(predict_run, case_data=case_data), rtol=REPLAY_RTOL, atol=0.0
+    # rerun takes one absolute tolerance for all parameters, so pass the widest
+    # and then hold each parameter to its own.
+    estimator = record.rerun(
+        partial(predict_run, case_data=case_data),
+        rtol=0.0,
+        atol=float(replay_tolerances(record).max()),
     )
+    check_replayed_parameters(record, estimator.params_convg)
+    return estimator
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -2204,6 +2384,80 @@ def build_diagnostics(
     }
 
 
+def _format_optional(value: float | None, spec: str) -> str:
+    """Format a diagnostic that is None when it could not be computed.
+
+    Parameters
+    ----------
+    value : float or None
+        Diagnostic in any unit.
+    spec : str
+        Format specification applied to a number.
+
+    Returns
+    -------
+    str
+        Formatted number, or ``"n/a"`` for None.
+    """
+    return "n/a" if value is None else format(value, spec)
+
+
+def nucleation_summary(profile: Mapping[str, Any]) -> str:
+    """Summarize ``assess_nucleation_limit`` in one printable line.
+
+    Parameters
+    ----------
+    profile : mapping
+        Output of ``assess_nucleation_limit``. The upper ``J_ref`` limit
+        [1/m**3/s] is None if the profile has no finite limit on its grid.
+
+    Returns
+    -------
+    str
+        Summary line.
+    """
+    upper = _format_optional(profile["nominal_95_upper_J_ref_1_m3_s"], ".2e")
+    return (
+        f"  Joint 3-param identifiable = {profile['joint_identifiable']}, "
+        f"unresolved = {profile['joint_unresolved_parameters']}, "
+        f"nominal 95% J_ref <= {upper} 1/m^3/s"
+    )
+
+
+def design_summary_lines(design_summary: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    """Describe the ranked candidates and the limits of the ranking.
+
+    Parameters
+    ----------
+    design_summary : mapping
+        Per-plan summaries from ``design_experiments`` in ranking order. Gain
+        and volume ratio [-] are None for a candidate that was not ranked.
+
+    Returns
+    -------
+    list of str
+        One line per candidate, then one on what the ranking resolves.
+    """
+    lines = []
+    for name, info in design_summary.items():
+        zone_note = "below" if info["below_metastable_zone"] else "INSIDE"
+        volume_ratio = info["predicted_uncertainty_volume_ratio"]  # [-]
+        lines.append(
+            f"  {name:24s} [{info['status']}]: "
+            f"gain = {_format_optional(info['log_information_gain'], '.4f')}, "
+            f"vol_ratio = {_format_optional(volume_ratio, '.3f')}, "
+            f"peak dC = {info['peak_supersaturation_kg_per_kg']:.4f} kg/kg "
+            f"(observed max {OBSERVED_MAX_SUPERSATURATION}), "
+            f"undercooling = {info['peak_undercooling_c']:.1f} C ({zone_note} the "
+            f"unseeded metastable zone from {METASTABLE_ZONE_LOWER_C:.0f} C)"
+        )
+    lines.append(
+        "  Only the first place is resolved: correlated concentration errors "
+        "reorder the others, and size samples add no information on growth."
+    )
+    return lines
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     """Run hexamine calibration, profiling, design ranking, or deterministic replay.
 
@@ -2217,6 +2471,15 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     if options.replay is not None:
         record = CalibrationRecord.load(options.replay)
+        differences = environment_differences(record, environment_identity(root))
+        env_note = (
+            "environment differs from record" if differences
+            else "matching recorded environment"
+        )
+        print(
+            f"Replaying to within {REPLAY_SE_FRACTION} recorded standard errors; "
+            f"{env_note}{': ' if differences else ''}{', '.join(differences)}."
+        )
         replay_hexamine(
             CASE,
             record,
@@ -2224,17 +2487,6 @@ def main(argv: Sequence[str] | None = None) -> None:
             seed=options.seed,
             verify_checkout=False,
             allow_revision_change=options.allow_revision_change,
-        )
-        current_env = environment_identity(root)
-        recorded_env = (
-            record.solver.model_solver.get("environment")
-            if record.solver is not None and record.solver.model_solver is not None
-            else None
-        )
-        env_note = (
-            "matching recorded environment"
-            if recorded_env == current_env
-            else "environment metadata differs from record"
         )
         rev_note = (
             f"exact revision {options.revision[:7]}"
@@ -2334,28 +2586,13 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     print("Assessing joint 3-parameter nucleation identifiability and profile bound.")
     nucleation_profile = assess_nucleation_limit(case_data)
-    print(
-        f"  Joint 3-param identifiable = {nucleation_profile['joint_identifiable']}, "
-        f"unresolved = {nucleation_profile['joint_unresolved_parameters']}, "
-        f"nominal 95% J_ref <= {nucleation_profile['nominal_95_upper_J_ref_1_m3_s']:.2e} 1/m^3/s"
-    )
+    print(nucleation_summary(nucleation_profile))
 
     design_summary: dict[str, dict[str, Any]] = {}
     if fit.identifiable and not fit.active_bounds:
-        report, design_summary = design_experiments(fit, case_data)
+        _, design_summary = design_experiments(fit, case_data)
         print("D-optimal candidate ranking (2-parameter growth kinetics, independent-error forecast):")
-        for entry in report.candidates:
-            info = design_summary[entry.name]
-            envelope_note = (
-                "inside observed dC envelope"
-                if info["within_observed_supersaturation_envelope"]
-                else "EXCEEDS 0.005 kg/kg observed dC envelope"
-            )
-            print(
-                f"  {entry.name:24s} [{entry.status}]: gain = {info['log_information_gain']:.4f}, "
-                f"vol_ratio = {info['predicted_uncertainty_volume_ratio']:.3f}, "
-                f"peak dC = {info['peak_supersaturation_kg_per_kg']:.4f} kg/kg ({envelope_note})"
-            )
+        print("\n".join(design_summary_lines(design_summary)))
     else:
         print("Candidate experiment ranking requires an identifiable interior growth fit.")
 
