@@ -1,12 +1,12 @@
 """Independent tests for the capabilities introduced at this stack head."""
 
-from .input_helpers import canonical_input, read_input_json
+from .input_helpers import build_case, canonical_input, input_sections, read_input_json
 import json
 from copy import deepcopy
 from pathlib import Path
 import numpy as np
 import pytest
-from PharmaPy.Bioreactors import build_bioreactor
+from PharmaPy.Bioreactors import BioreactorUnitConverter, build_bioreactor
 from PharmaPy.Bioreactors.input_format import normalize_forward_inputs
 from PharmaPy.Bioreactors.construction import _apply_material_event
 ROOT = Path(__file__).parents[2]
@@ -16,6 +16,10 @@ EXAMPLES = ROOT / "examples/bioreactors"
 
 
 NAMES = ("generic_batch", "generic_fed_batch")
+INPUTS = tuple(EXAMPLES / folder / 'mechanism.json' for folder in (
+    'generic_batch/inputs', 'generic_fed_batch/inputs',
+    'generic_chemostat/inputs', 'generic_chemostat/inputs/kinetics',
+))
 
 
 def _load(name):
@@ -42,7 +46,7 @@ def test_standard_inputs_preserve_ownership_and_reject_compiled_reentry(name):
     before = deepcopy((case, definition))
     legacy_case, legacy_definition = normalize_forward_inputs(canonical_input(case, definition))
     thermo = (Path(__file__).parent / 'fixtures' if name == 'synthetic_culture' else EXAMPLES) / name / "inputs/thermo.json"
-    current = build_bioreactor(canonical_input(case, definition), thermo_path=thermo)
+    current = build_case((case, definition, thermo))
     with pytest.raises(ValueError, match='alone'):
         build_bioreactor(legacy_case, legacy_definition, thermo)
     assert (case, definition) == before
@@ -78,7 +82,7 @@ def test_species_pathway_and_parameter_names_remain_user_defined(tmp_path):
     thermo["user_substrate"] = thermo.pop("nutrient")
     path = tmp_path / "thermo.json"
     path.write_text(json.dumps(thermo))
-    assembly = build_bioreactor(canonical_input(case, definition), thermo_path=path)
+    assembly = build_case((case, definition, path))
     result = assembly.solve(verbose=False)[-1]
     expected = 0.0001 * np.exp(2.0 / 10.0 * 6.0)
     assert result.biomass_kg_liquid0[-1] == pytest.approx(expected, rel=1e-6)
@@ -95,7 +99,7 @@ def test_feed_completeness_and_strict_mode(status, values, complete):
     event['composition'] = status
     event['concentrations']['values'] = values
     case['recipe']['require_complete_inputs'] = True
-    assembly = build_bioreactor(canonical_input(case, definition), thermo_path=EXAMPLES / 'generic_fed_batch/inputs/thermo.json')
+    assembly = build_case((case, definition, EXAMPLES / 'generic_fed_batch/inputs/thermo.json'))
     assert (assembly.input_audit()['feed_composition'] == 'COMPLETE') is complete
     if not complete:
         before = assembly.phase.mass_j.copy()
@@ -112,12 +116,12 @@ def test_inconsistent_feed_declarations_rejected(status, values):
     event = next(iter(definition['recipes'].values()))[0]
     event.update(composition=status, concentrations_mmol_l=values)
     with pytest.raises(ValueError):
-        build_bioreactor(canonical_input(case, definition), thermo_path=EXAMPLES / 'generic_fed_batch/inputs/thermo.json')
+        build_case((case, definition, EXAMPLES / 'generic_fed_batch/inputs/thermo.json'))
 
 
 def test_legacy_unknown_feed_preserves_exact_material_increment():
     case, definition, _ = _load('generic_fed_batch')
-    assembly = build_bioreactor(canonical_input(case, definition), thermo_path=EXAMPLES / 'generic_fed_batch/inputs/thermo.json')
+    assembly = build_case((case, definition, EXAMPLES / 'generic_fed_batch/inputs/thermo.json'))
     event = deepcopy(assembly.events[0])
     event.pop('composition', None)
     initial = assembly.phase.mass_j.copy()
@@ -157,16 +161,15 @@ def test_strict_completeness_rejects_additions_after_the_simulation():
     event = next(iter(definition['recipes'].values()))[0]
     event.update(time=100., composition='unknown')
     with pytest.raises(ValueError, match='runtime|horizon'):
-        build_bioreactor(canonical_input(case, definition),
-                        thermo_path=EXAMPLES / 'generic_fed_batch/inputs/thermo.json')
+        build_case((case, definition, EXAMPLES / 'generic_fed_batch/inputs/thermo.json'))
 
 
 def test_strict_supplied_feed_preserves_forward_solution():
     case, definition, _ = _load('generic_fed_batch')
     thermo = EXAMPLES / 'generic_fed_batch/inputs/thermo.json'
-    expected = build_bioreactor(canonical_input(case, definition), thermo_path=thermo).solve(verbose=False)
+    expected = build_case((case, definition, thermo)).solve(verbose=False)
     case['recipe']['require_complete_inputs'] = True
-    actual = build_bioreactor(canonical_input(case, definition), thermo_path=thermo).solve(verbose=False)
+    actual = build_case((case, definition, thermo)).solve(verbose=False)
     for reference, result in zip(expected, actual):
         np.testing.assert_array_equal(result.mass_j_liquid0, reference.mass_j_liquid0)
         np.testing.assert_array_equal(result.biomass_kg_liquid0, reference.biomass_kg_liquid0)
@@ -188,7 +191,7 @@ def test_compiled_pathway_provider_preserves_parameters_without_public_reentry()
         "type": "rule-graph", "identifier": "constant-capacity",
         "output_units": {"capacity": "mol/(kgDW h)"}}
     original = deepcopy((case, definition))
-    baseline = build_bioreactor(canonical_input(case, definition), thermo_path=thermo)
+    baseline = build_case((case, definition, thermo))
     normalized_case, normalized_definition = normalize_forward_inputs(canonical_input(case, definition))
     assert "parameters" not in normalized_definition
     assert normalized_definition["model"]["parameters"]["rates.maximum_uptake"] == 2.0
@@ -199,3 +202,65 @@ def test_compiled_pathway_provider_preserves_parameters_without_public_reentry()
     assert histories
     assert (case, definition) == original
     assert (normalized_case, normalized_definition) == normalized_original
+
+
+# Compare reordered and recombined declarations through the public builder.
+@pytest.mark.parametrize('path', INPUTS, ids=[str(path.relative_to(EXAMPLES)) for path in INPUTS])
+def test_reordered_sections_build_identical_native_objects(path):
+    """Preserve native construction and input ownership in both input layouts.
+
+    Parameters
+    ----------
+    path : Path
+        Existing combined process input, including its declared physical units.
+    """
+    document = json.loads(path.read_text())
+    original = deepcopy(document)
+    case, definition = input_sections(document)
+    assert normalize_forward_inputs(document) == normalize_forward_inputs(canonical_input(case, definition))
+    # Variants intentionally share the nearest parent thermodynamic definition.
+    thermo = next(candidate for parent in path.parents
+                  for candidate in (parent/'thermo.json', parent/'inputs/thermo.json')
+                  if candidate.exists())
+    combined = build_bioreactor(canonical_input(document), thermo_path=thermo)
+    separate = build_case((case, definition, thermo))
+    assert type(combined.unit) is type(separate.unit)
+    np.testing.assert_array_equal(combined.phase.mass_j, separate.phase.mass_j)
+    np.testing.assert_array_equal(combined.time_grid, separate.time_grid)
+    assert combined.events == separate.events
+    assert document == original
+    BioreactorUnitConverter.from_inputs(path)
+
+
+@pytest.mark.parametrize('name', ['generic_batch', 'generic_fed_batch', 'generic_chemostat'])
+def test_recombined_sections_preserve_histories(name):
+    folder = EXAMPLES/name/'inputs'
+    document = json.loads((folder/'mechanism.json').read_text())
+    case, definition = input_sections(document)
+    combined = build_bioreactor(canonical_input(document), thermo_path=folder/'thermo.json').solve()
+    separate = build_case((case, definition, folder/'thermo.json')).solve()
+    assert len(combined) == len(separate)
+    for actual, expected in zip(combined, separate):
+        for field in ('time', 'mass_j_liquid0', 'vessel_vol'):
+            np.testing.assert_array_equal(getattr(actual, field), getattr(expected, field))
+
+
+@pytest.mark.parametrize('field', ['operation', 'numerical'])
+def test_missing_combined_sections_are_rejected(field):
+    document = json.loads((EXAMPLES/'generic_batch/inputs/mechanism.json').read_text())
+    del document[field]
+    with pytest.raises(ValueError, match='combined input'):
+        normalize_forward_inputs(document)
+
+
+def test_combined_configuration_has_no_silent_precedence():
+    document = json.loads((EXAMPLES/'generic_batch/inputs/mechanism.json').read_text())
+    case, _ = input_sections(document)
+    with pytest.raises(ValueError, match='alone'):
+        normalize_forward_inputs(case, document)
+    for key, value in [('numerics', {}), ('biology', {})]:
+        invalid = dict(document, **{key: value})
+        with pytest.raises(ValueError, match='unsupported'):
+            normalize_forward_inputs(invalid)
+    shuffled = dict(reversed(list(document.items())))
+    assert normalize_forward_inputs(shuffled) == normalize_forward_inputs(document)
