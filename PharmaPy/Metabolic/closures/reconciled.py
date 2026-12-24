@@ -583,6 +583,19 @@ def _reconciliation_optimize(
     # Restore declared bounds only within tolerance, then audit all balances.
     z = _restore_flux_bounds(z, low, high, closure.tolerance)
     flux = expand(z)  # [declared network flux units]
+    # A small balance can lose relative accuracy beside much larger fluxes.
+    # Refine only those rows in scaled coordinates before full qualification.
+    matrix = closure.network.stoichiometric_matrix  # [balance unit/flux]
+    residual = matrix @ flux  # [balance unit]
+    inaccurate = abs(residual) > closure.tolerance * (abs(matrix) @ abs(flux))
+    if result.success and inaccurate.any() and qualified(flux):
+        rows = matrix[inaccurate][:, free] * variable_scale[free]  # [balance unit]
+        correction = np.linalg.lstsq(rows, -residual[inaccurate], rcond=None)[0]  # [-]
+        refined = z + correction  # [-]
+        candidate = expand(refined)  # [declared network flux units]
+        if (np.max(abs(correction)) <= closure.tolerance * np.max(abs(z))
+                and np.all((low <= refined) & (refined <= high)) and qualified(candidate)):
+            flux = candidate
     return _QPResult(flux, _reconciliation_objective(flux, terms), result.success,
                      result.status, result.message)
 
@@ -948,6 +961,11 @@ class RateReconciledMFAClosure:
         equality = matrix[:, free] * variable_scale[free]  # [stoichiometric balance units]
         rhs = -matrix @ offset  # [stoichiometric balance units]
         row_scale = np.maximum(np.max(abs(equality), axis=1), abs(rhs))  # [stoichiometric balance units]
+        # Dividing a fixed row by its own cancellation residual turns even
+        # roundoff into 0 = 1. Use the original balance magnitude instead.
+        fixed_rows = ~np.any(matrix[:, free], axis=1)
+        if fixed_rows.any():
+            row_scale[fixed_rows] = abs(matrix[fixed_rows]) @ abs(offset)
         row_scale[row_scale == 0.] = 1.  # [same row scale; zero row uses a unit denominator]
         equality = equality / row_scale[:, None]  # [-]
         rhs = rhs / row_scale  # [-]

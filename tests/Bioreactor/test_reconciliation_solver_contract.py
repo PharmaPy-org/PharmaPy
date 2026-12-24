@@ -5,7 +5,7 @@ from scipy.optimize import brentq
 
 from PharmaPy.Bioreactors.inventory import InventoryAvailability
 from PharmaPy.Metabolic.closures._recovery import _objective_gap
-from PharmaPy.Metabolic.closures.base import MetabolicEnvironment
+from PharmaPy.Metabolic.closures.base import MetabolicEnvironment, MetabolicInfeasibleError
 from PharmaPy.Metabolic.closures.reconciled import RateReconciledMFAClosure, ReconciliationTarget, _make_terms
 from PharmaPy.Metabolic.network import MetabolicNetworkDefinition, ReactionDefinition
 
@@ -232,6 +232,36 @@ def test_blocked_pair_preserves_chain_optimum(cap):
         np.testing.assert_allclose(result.fluxes, [1., 1., cap, cap], rtol=closure.tolerance, atol=0.)
         expected = 2. + ((1. - cap) / scale)**2  # [-]
         assert -result.primary_objective == pytest.approx(expected, rel=closure.tolerance)
+
+
+def test_fixed_balance_distinguishes_roundoff_from_infeasibility():
+    """An independent pair remains solvable when frozen fluxes differ by one float."""
+    closure = paired_closure(0., 1.)  # [mmol/h] independent unit-capacity pair
+    inlet = 2.  # [mmol/h] chain optimum for the warm start above
+    outlet = np.nextafter(inlet, 0.)  # [mmol/h] adjacent representable flux
+    bounds = {'inlet': (inlet, inlet), 'outlet': (outlet, outlet)}
+    targets = [ReconciliationTarget('y', 1., 1.)]  # [mmol/h] attainable unit target and scale
+    result = closure.solve(MetabolicEnvironment(bounds), targets=targets, internal_scale=1.)
+    np.testing.assert_array_equal(result.fluxes[:2], [inlet, outlet])
+    np.testing.assert_allclose(result.fluxes[2:], [1., 1.], rtol=closure.tolerance, atol=0.)
+
+    # A blocked outlet with positive fixed inflow cannot satisfy the balance.
+    bounds['outlet'] = (0., 0.)  # [mmol/h]
+    with pytest.raises(MetabolicInfeasibleError, match='infeasible'):
+        closure.solve(MetabolicEnvironment(bounds), targets=targets, internal_scale=1.)
+
+
+def test_small_balance_retains_relative_accuracy():
+    """An independent unit-scale optimum must not mask a small balance."""
+    closure = paired_closure(0., 2.)  # [mmol/h] twice the chain optimum
+    small = np.finfo(float).eps  # [mmol/h] one spacing at the unit optimum
+    env = MetabolicEnvironment({'y': (small, small)})
+    targets = [ReconciliationTarget('inlet', 2., 1.),
+               ReconciliationTarget('y', small, 1.)]  # [mmol/h] targets and scales
+    result = closure.solve(env, targets=targets, internal_scale=1.)
+    # The regularized chain minimizes (x-2)^2+x^2. Independently, z=y.
+    np.testing.assert_allclose(result.fluxes, [1., 1., small, small],
+                               rtol=closure.tolerance, atol=0.)
 
 
 def test_zero_target_face_is_independent_of_capacity():
