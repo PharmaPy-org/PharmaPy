@@ -1,13 +1,12 @@
 """Physical unit equivalence of the opt-in reconciliation residual metric."""
 
-from .input_helpers import canonical_input
+from .input_helpers import build_case
 
 from copy import deepcopy
 
 import numpy as np
 import pytest
 
-from PharmaPy.Bioreactors import build_bioreactor
 from PharmaPy.Bioreactors.inventory import LinearInventoryAvailability
 from .test_bioreactor_qualification import network_load as load, network_observed as observed
 
@@ -120,7 +119,7 @@ def test_primary_projection_preserves_physical_units_and_inventory_limits(varian
     changed, factors = convert_coordinates(config, variant)
     solutions = []
     for definition, conversion in [(config, dict.fromkeys(factors, 1.)), (changed, factors)]:
-        mechanism = build_bioreactor(canonical_input(case, definition), thermo_path=thermo).mechanism
+        mechanism = build_case((case, definition, thermo)).mechanism
         ids = mechanism.network.reaction_ids
         matrix = np.array([[-1./conversion[name] if name == 'ua' else 0. for name in ids]])
         availability = LinearInventoryAvailability.boundary([0.], matrix, [.6]) if limited else None
@@ -138,7 +137,7 @@ def test_primary_projection_preserves_physical_units_and_inventory_limits(varian
 def test_native_growth_product_and_feed_trajectories_preserve_units(variant):
     case, config, thermo = configured('growth')
     changed, _ = convert_coordinates(config, variant)
-    assemblies = [build_bioreactor(canonical_input(case, definition), thermo_path=thermo) for definition in (config, changed)]
+    assemblies = [build_case((case, definition, thermo)) for definition in (config, changed)]
     histories = [assembly.solve() for assembly in assemblies]
     assert len(histories[0]) == len(histories[1])
     for left, right in zip(*histories):
@@ -149,10 +148,10 @@ def test_native_growth_product_and_feed_trajectories_preserve_units(variant):
 
 def test_unit_scaled_reference_preserves_legacy_optimum_and_copy():
     case, config, thermo = configured()
-    selected = build_bioreactor(canonical_input(case, config), thermo_path=thermo).mechanism
+    selected = build_case((case, config, thermo)).mechanism
     legacy = deepcopy(config)
     legacy['model']['reconciliation'].update(reconciliation_policy='unweighted', reconciliation_scaling=None)
-    old = build_bioreactor(canonical_input(case, legacy), thermo_path=thermo).mechanism
+    old = build_case((case, legacy, thermo)).mechanism
     expected = old._solve(targets(config))
     for mechanism in (selected, deepcopy(selected)):
         np.testing.assert_allclose(mechanism._solve(targets(config)).fluxes, expected.fluxes, atol=1e-9)
@@ -177,7 +176,7 @@ def test_unit_scaled_policy_rejects_ambiguous_or_invalid_reference_metrics(bad):
     else:
         config['model']['kinetics']['flux_basis'] = {}
     with pytest.raises(ValueError):
-        build_bioreactor(canonical_input(case, config), thermo_path=thermo)
+        build_case((case, config, thermo))
 
 
 def test_specific_growth_reference_scale_converts_hours_without_inventing_cell_mass():
@@ -196,7 +195,7 @@ def test_specific_growth_reference_scale_converts_hours_without_inventing_cell_m
     changed['rate_provider']['output_units']['g'] = '1/h'
     solutions = []
     for definition, multiplier in ((config, 1.), (changed, 24.)):
-        mechanism = build_bioreactor(canonical_input(case, definition), thermo_path=thermo).mechanism
+        mechanism = build_case((case, definition, thermo)).mechanism
         solution = mechanism._solve(targets(definition))
         solutions.append(solution.fluxes * multiplier)
         assert mechanism.target_scales['g'] * multiplier == pytest.approx(.5)
@@ -210,8 +209,8 @@ def test_reference_weights_are_preserved_and_untargeted_rates_are_excluded():
     policy['reconciliation_scaling']['target_scales'].pop('q')
     policy['reconciliation_scaling']['target_scales']['p']['value'] = .2  # [declared product flux units]
     converted, factors = convert_coordinates(config, 'product-mg')
-    baseline = build_bioreactor(canonical_input(case, config), thermo_path=thermo).mechanism
-    other = build_bioreactor(canonical_input(case, converted), thermo_path=thermo).mechanism
+    baseline = build_case((case, config, thermo)).mechanism
+    other = build_case((case, converted, thermo)).mechanism
     assert other.target_scales['p'] == pytest.approx(20.)
     first = baseline._solve(targets(config))
     changed_targets = dict(targets(converted), q=123456.)
@@ -227,7 +226,7 @@ def test_primary_metric_preserves_growth_dependent_inventory_limits(variant):
     changed, factors = convert_coordinates(config, variant)
     answers = []
     for definition, conversion in ((config, dict.fromkeys(factors, 1.)), (changed, factors)):
-        mechanism = build_bioreactor(canonical_input(case, definition), thermo_path=thermo).mechanism
+        mechanism = build_case((case, definition, thermo)).mechanism
         ids = mechanism.network.reaction_ids
         matrix = np.array([[-1./conversion[name] if name == 'ua' else 0. for name in ids]])
         availability = InventoryAvailability([.1], matrix, [0.], viable=1., step_day=.25,

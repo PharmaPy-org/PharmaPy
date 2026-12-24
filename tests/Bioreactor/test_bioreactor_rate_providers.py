@@ -1,6 +1,6 @@
 """Rule-graph rate contracts, reconciliation policies and registration."""
 
-from .input_helpers import canonical_input, read_input_json
+from .input_helpers import build_case, read_input_json
 
 from dataclasses import replace
 import json
@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 
-from PharmaPy.Bioreactors import (RateProviderResult, build_bioreactor,
+from PharmaPy.Bioreactors import (RateProviderResult,
                                   build_rate_provider, register_rate_provider)
 from PharmaPy.Bioreactors.culture import CultureModelDefinition, CultureSnapshot
 
@@ -122,6 +122,22 @@ def _rule_provider(identifier="mechanistic"):
                              "uptake": "model flux/day"}}
 
 
+def untargeted_inputs():
+    """Prepare independent sections with only the growth exchange targeted.
+
+    Returns
+    -------
+    tuple
+        Case, mechanism declaration in fixture units and thermodynamic input path.
+    """
+    folder = Path(__file__).parent / "fixtures/synthetic_culture/inputs"
+    case = read_input_json(folder / "case.json")
+    declaration = read_input_json(folder / "mechanism.json")
+    declaration["model"]["reconciliation"]["untargeted_exchanges"] = ["uptake", "secretion"]
+    declaration["model"]["reconciliation"].update(
+        reconciliation_policy="relative-regularized", reconciliation_relative_bound=0.5,
+        reconciliation_bound_increment=0.1)  # [-], explicit target half-width and search step
+    return case, declaration, folder / "thermo.json"
 
 
 # Public-path regressions, independent balances, and failure qualification.
@@ -193,14 +209,8 @@ def test_untargeted_rates_do_not_change_penalties_bounds_or_normalization():
     per day; a numeric scale of one denotes one native unit in each coordinate.
     The solver tolerance is the existing closure tolerance, not a new allowance.
     """
-    folder = Path(__file__).parents[2] / "tests/Bioreactor/fixtures/synthetic_culture"
-    case = read_input_json(folder / "inputs/case.json")
-    declaration = read_input_json(folder / "inputs/mechanism.json")
-    declaration["model"]["reconciliation"]["untargeted_exchanges"] = ["uptake", "secretion"]
-    declaration["model"]["reconciliation"].update(
-        reconciliation_policy="relative-regularized", reconciliation_relative_bound=0.5,
-        reconciliation_bound_increment=0.1)  # [-], explicit target half-width and search step
-    mechanism = build_bioreactor(canonical_input(case, declaration), thermo_path=folder / "inputs/thermo.json").mechanism
+    case, declaration, thermo = untargeted_inputs()
+    mechanism = build_case((case, declaration, thermo)).mechanism
     native_lower, native_upper = mechanism.network.bounds({})  # [network flux coordinates]
     positions = {name: index for index, name in enumerate(mechanism.network.reaction_ids)}
     target_position = positions["growth_sink"]
@@ -238,15 +248,9 @@ def test_untargeted_rates_do_not_change_penalties_bounds_or_normalization():
 
 
 def test_native_untargeted_exchange_run_is_independent_of_omitted_target_values():
-    folder = Path(__file__).parents[2] / "tests/Bioreactor/fixtures/synthetic_culture"
-    case = read_input_json(folder / "inputs/case.json")
-    declaration = read_input_json(folder / "inputs/mechanism.json")
+    case, declaration, thermo = untargeted_inputs()
     case["operation"]["runtime"] = {"unit": "day", "value": 0.1}
-    declaration["model"]["reconciliation"]["untargeted_exchanges"] = ["uptake", "secretion"]
-    declaration["model"]["reconciliation"].update(
-        reconciliation_policy="relative-regularized", reconciliation_relative_bound=0.5,
-        reconciliation_bound_increment=0.1)  # [-], explicit target half-width and search step
-    first = build_bioreactor(canonical_input(case, declaration), thermo_path=folder / "inputs/thermo.json")
+    first = build_case((case, declaration, thermo))
     first.solve(verbose=False)
     for name in declaration["model"]["reconciliation"]["parameter_corrections"]:
         target = declaration['parameters']
@@ -256,7 +260,7 @@ def test_native_untargeted_exchange_run_is_independent_of_omitted_target_values(
         target[keys[-1]] = 100.0
         declaration["model"]["reconciliation"]["parameter_corrections"][name].update(
             choice="supplied", source="Target-independence test scenario")
-    second = build_bioreactor(canonical_input(case, declaration), thermo_path=folder / "inputs/thermo.json")
+    second = build_case((case, declaration, thermo))
     second.solve(verbose=False)
     np.testing.assert_allclose(first.unit.result.mass_j_liquid0,
                                second.unit.result.mass_j_liquid0, rtol=1e-10, atol=1e-12)
