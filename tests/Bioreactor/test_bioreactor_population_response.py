@@ -1,13 +1,12 @@
 """Optional accepted-flux responses preserve the native population balances."""
 
-from .input_helpers import canonical_input
+from .input_helpers import build_case
 
 from copy import deepcopy
 
 import numpy as np
 import pytest
 
-from PharmaPy.Bioreactors import build_bioreactor
 from .test_bioreactor_qualification import network_load as load
 from .test_bioreactor_rate_providers import _definition, _snapshot, _rule_provider
 from PharmaPy.Bioreactors.rate_providers import build_rate_provider
@@ -63,7 +62,7 @@ def response():
 @pytest.mark.parametrize('mode',['batch','fed-batch'])
 def test_accepted_flux_survival_has_known_population_balance(backend,mode):
     case, config, thermo = configured(backend,mode,response())
-    assembly = build_bioreactor(canonical_input(case, config), thermo_path=thermo)
+    assembly = build_case((case, config, thermo))
     history = assembly.solve()[-1]
     # Accepted ua=1.5, growth=.3/2=.15, basal death=.05, increment=.1.
     np.testing.assert_allclose(history.viable_cells_million_liquid0,1.,atol=2e-7)
@@ -87,7 +86,7 @@ def test_absent_and_zero_response_preserve_results(backend):
     del old['model']['kinetics']['kinetic_outputs']['death_increment']
     results = []
     for declaration in [old,config]:
-        h = build_bioreactor(canonical_input(case, declaration), thermo_path=thermo).solve()[-1]
+        h = build_case((case, declaration, thermo)).solve()[-1]
         results.append(np.column_stack((h.mass_j_liquid0,h.viable_cells_million_liquid0,
                                        h.dead_cells_million_liquid0,h.product_g_liquid0)))
     np.testing.assert_array_equal(*results)
@@ -96,7 +95,7 @@ def test_absent_and_zero_response_preserve_results(backend):
 def test_response_uses_reconciled_uptake_not_target():
     case, config, thermo = configured(expression=response())
     next(r for r in config['network']['reactions'] if r['identifier']=='ua')['upper']=.25
-    a=build_bioreactor(canonical_input(case, config), thermo_path=thermo)
+    a=build_case((case, config, thermo))
     a.solve()
     flux=dict(zip(a.mechanism.last_solution.reaction_ids,a.mechanism.last_solution.fluxes))
     assert flux['ua']<=.250001
@@ -108,16 +107,16 @@ def test_response_uses_reconciled_uptake_not_target():
 def test_invalid_death_response_is_rejected(expression):
     case, config, thermo = configured(expression=expression)
     with pytest.raises(ValueError,match='death_increment'):
-        build_bioreactor(canonical_input(case, config), thermo_path=thermo).solve()
+        build_case((case, config, thermo)).solve()
 
 
 def test_unknown_accepted_flux_and_preclosure_feedback_are_rejected():
     case, config, thermo = configured(expression={'accepted_flux':'missing'})
     with pytest.raises(ValueError,match='undeclared exchange'):
-        build_bioreactor(canonical_input(case, config), thermo_path=thermo)
+        build_case((case, config, thermo))
     config['model']['kinetics']['rule_graph'][0]['expression']={'accepted_flux':'ua'}
     with pytest.raises(ValueError,match='after reconciliation'):
-        build_bioreactor(canonical_input(case, config), thermo_path=thermo)
+        build_case((case, config, thermo))
 
 
 @pytest.mark.parametrize('variant',['exchange-umol','product-umol','product-mg','growth-umol','hours','cells'])
@@ -131,7 +130,7 @@ def test_population_response_is_invariant_to_flux_units(variant):
     changed,unused=convert_coordinates(config,variant)
     results=[]
     for definition in [config,changed]:
-        a=build_bioreactor(canonical_input(case, definition), thermo_path=thermo)
+        a=build_case((case, definition, thermo))
         h=a.solve()[-1]
         results.append([h.viable_cells_million_liquid0[-1],h.dead_cells_million_liquid0[-1],
                         a.mechanism.last_population_rates['death_increment']])
@@ -169,14 +168,14 @@ def test_response_declaration_is_explicit(change):
     elif change=='basis':k['flux_basis']=None
     else:k['kinetic_outputs']['death_increment']['expression']={'ref':'not_assigned'}
     with pytest.raises(ValueError,match='death_increment'):
-        build_bioreactor(canonical_input(case, config), thermo_path=thermo)
+        build_case((case, config, thermo))
 
 
 def test_post_reconciliation_conditional_remains_lazy():
     guarded={'op':'greater-select','threshold':0.,'args':[
         {'accepted_flux':'ua'},0.,{'op':'divide','args':[1.,0.]}]}
     case, config, thermo=configured(expression=guarded)
-    a=build_bioreactor(canonical_input(case, config), thermo_path=thermo)
+    a=build_case((case, config, thermo))
     a.solve()
     assert a.mechanism.last_population_rates['death_increment']==0.
     a.mechanism.reset()
@@ -196,4 +195,4 @@ def test_fixed_step_rechecks_required_production_after_extra_death():
     # Basal exposure produces enough byproduct to offset a .8 mmol loss;
     # the added mortality cuts that source. Never silently accept depletion.
     with pytest.raises(MetabolicNumericalError,match='post-reconciliation death'):
-        build_bioreactor(canonical_input(case, config), thermo_path=thermo).solve()
+        build_case((case, config, thermo)).solve()
