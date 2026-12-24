@@ -18,7 +18,7 @@ from PharmaPy.Mechanisms import Mechanism
 from PharmaPy.MultiPhaseVessel import MultiPhaseVessel
 from PharmaPy.Phases_Refactored import LiquidPhase
 from PharmaPy.Utilities import CoolingWater
-from .culture import _evaluate, _references
+from .culture import _evaluate, _validate_references
 from .BioreactorUnitConverter import BioreactorUnitConverter
 
 
@@ -287,17 +287,13 @@ def thermal_options(operation: Mapping, definition: Mapping, phase: LiquidPhase,
     if (not isinstance(expression, (int, float, Mapping)) or isinstance(expression, bool)
             or (isinstance(expression, (int, float)) and not np.isfinite(expression))):
         raise ValueError("thermal.heat_generation_w requires a finite power or expression [W]")
-    unknown = _references(expression, "source_rate") - set(phase.name_species)
-    states = _references(expression, "state") - {"temperature_k", "time_s"}
-    if (unknown or states or _references(expression) or _references(expression, "accepted_flux")
-            or _references(expression, "concentration")):
-        raise ValueError("thermal heat references must use known source_rate species, temperature_k or time_s")
     model = definition["model"]
     parameters = definition.get("parameters", model.get("parameters", {}))
     constants = model.get("constants") or {}
-    if (_references(expression, "parameter") - set(parameters)
-            or _references(expression, "constant") - set(constants)):
-        raise ValueError("thermal heat references unknown parameters or constants")
+    _validate_references(
+        expression, "operation.thermal.heat_generation_w", source_rate=phase.name_species,
+        state={"temperature_k", "time_s"}, condition=mechanism.conditions,
+        parameter=parameters, constant=constants)
     mechanism.thermal_expression = deepcopy(expression)
     mechanism.thermal_definition = SimpleNamespace(parameters=parameters, constants=constants)
     options = {"isothermal": False, "adiabatic": mode == "adiabatic"}

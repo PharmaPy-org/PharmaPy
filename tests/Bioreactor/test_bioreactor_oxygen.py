@@ -124,6 +124,15 @@ def test_reported_rate_units_and_unknown_rule_fail_explicitly():
         build_bioreactor(canonical_input(case, mechanism), thermo_path=thermo)
 
 
+def test_inactive_rule_branch_still_requires_declared_inputs():
+    case, mechanism, thermo = _inputs()
+    rule = mechanism['model']['kinetics']['rule_graph'][0]
+    rule['expression'] = {'op': 'greater-select', 'threshold': 0., 'args': [
+        1., rule['expression'], {'condition': 'missing'}]}
+    with pytest.raises(ValueError, match='unknown condition.*missing'):
+        build_bioreactor(canonical_input(case, mechanism), thermo_path=thermo)
+
+
 def test_oxygen_replay_uses_both_sides_of_a_dilution_event():
     """Well-mixed dilution changes volumetric demand without a stale live phase."""
     case, mechanism, thermo = _inputs()
@@ -267,11 +276,13 @@ def test_accepted_flux_report_obeys_active_bound_and_preserves_states(backend):
         np.testing.assert_array_equal(getattr(history, field), getattr(baseline, field))
 
 
-def test_accepted_flux_report_rejects_unknown_reaction():
+@pytest.mark.parametrize('leaf', ['accepted_flux', 'state', 'condition', 'parameter',
+                                  'constant', 'concentration', 'source_rate'])
+def test_report_rejects_unavailable_reference(leaf):
     config = json.loads((THERMO.parent.parent/'reconciliation/inputs/mechanism.json').read_text())
     config['model']['kinetics']['kinetic_outputs']['reported_rates']['invalid_flux'] = {
-        'expression': {'accepted_flux': 'absent'}, 'unit': '1/h', 'basis': 'Growth'}
-    with pytest.raises(ValueError, match='unknown accepted flux'):
+        'expression': {leaf: 'absent'}, 'unit': '1/h', 'basis': 'Growth'}
+    with pytest.raises(ValueError, match='reported_rates.invalid_flux: unknown .*absent'):
         build_bioreactor(config, thermo_path=THERMO)
 
 

@@ -120,6 +120,15 @@ def test_missing_samples_singletons_and_reordered_replicates_retain_original_ide
     assert len(restored.measurements['biomass'].values) > 1
 
 
+@pytest.mark.parametrize('content', ['{"different": true}', '{'])
+def test_replay_preserves_conflicting_or_invalid_input(tmp_path, content):
+    path = tmp_path / 'thermo.json'
+    path.write_text(content)
+    with pytest.raises(ValueError, match='thermo.json'):
+        replay_forward(source_record(short=True), tmp_path, predict=False)
+    assert path.read_text() == content
+
+
 @pytest.mark.parametrize('run', ['F10', 'F11'])
 def test_source_cases_relocate_and_replay_actual_native_fields(run, tmp_path):
     record = source_record(run, short=True)
@@ -130,7 +139,19 @@ def test_source_cases_relocate_and_replay_actual_native_fields(run, tmp_path):
         fields=fields)
     archived.save(tmp_path/'forward.json')
     restored = CalibrationRecord.load(tmp_path/'forward.json')
-    replay, repeated, _ = replay_forward(restored, tmp_path/'relocated', predict=False)
+    # A relocated, equivalent input belongs to the caller, including its formatting.
+    destination = tmp_path / 'relocated'
+    destination.mkdir()
+    path = destination / 'thermo.json'
+    thermo = json.loads((tmp_path / 'first/thermo.json').read_text())
+    path.write_text(json.dumps(dict(reversed(thermo.items()))))
+    with pytest.raises(ValueError, match='species order'):
+        replay_forward(restored, destination, predict=False)
+    properties = {name: dict(reversed(props.items())) for name, props in thermo.items()}
+    formatted = json.dumps(properties, indent=2)
+    path.write_text(formatted)
+    replay, repeated, _ = replay_forward(restored, destination, predict=False)
+    assert path.read_text() == formatted
     actual = native_fields(replay.unit, repeated, run)
     assert [field.to_dict() for field in actual] == [field.to_dict() for field in restored.fields]
     by_name = {field.name: field for field in actual}

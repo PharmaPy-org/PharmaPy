@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import platform
 import subprocess
+from typing import Optional
 import time
 
 import matplotlib
@@ -25,6 +26,32 @@ from PharmaPy.Bioreactors import build_bioreactor
 
 HERE = Path(__file__).resolve().parent
 SPECIES = ('biomass', 'substrate', 'product')
+
+
+def _source_revision(repo: Path) -> Optional[str]:
+    """Identify the package checkout without inheriting a parent repository.
+
+    Parameters
+    ----------
+    repo : Path
+        Root of the loaded PharmaPy distribution.
+
+    Returns
+    -------
+    str or None
+        Commit SHA, or None for an archive or unavailable Git executable.
+
+    Raises
+    ------
+    subprocess.CalledProcessError
+        Git cannot read the revision of a declared checkout.
+    """
+    if not (repo / '.git').exists():
+        return None
+    try:
+        return subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo, text=True).strip()
+    except FileNotFoundError:
+        return None
 
 
 def reference_rates(time_h, state, dilution_h, parameters, substrate_feed,
@@ -277,7 +304,7 @@ def main():
     repo = Path(PharmaPy.__file__).resolve().parent.parent
     report = dict(source=specification['source'], acceptance=specification['acceptance'],
         environment=dict(python=platform.python_version(), numpy=np.__version__, scipy=scipy.__version__,
-                         pharmapy=str(repo), commit=subprocess.check_output(['git','rev-parse','HEAD'], cwd=repo, text=True).strip()),
+                         pharmapy=str(repo), commit=_source_revision(repo)),
         input_sha256={str(p.relative_to(HERE)): hashlib.sha256(p.read_bytes()).hexdigest()
                       for p in [HERE/'benchmark.json', HERE/'run_benchmarks.py', *sorted((HERE/'inputs').glob('*.json'))]},
         cases=[])
