@@ -24,6 +24,7 @@ from scipy.optimize import brentq, minimize_scalar
 
 from PharmaPy.Bioreactors import build_bioreactor
 from PharmaPy.Bioreactors.culture import CultureSnapshot
+from PharmaPy.Bioreactors.inventory import LinearInventoryAvailability
 from PharmaPy.Metabolic.closures.base import MetabolicInfeasibleError, MetabolicNumericalError
 from .reconciliation_reference import (
     compare, CASES as COUPLED_CASES, Reference, load as coupled_load,
@@ -92,6 +93,25 @@ def _check_operation_budget(elapsed):
         raise TimeoutError('Operating-transition small-system run exceeded the 60-second campaign guard')
 
 
+def _largest_violation(residual, scale):
+    """Return the largest positive relative violation across individual rows.
+
+    Parameters
+    ----------
+    residual, scale : ndarray
+        Signed excess and absolute contributions in matching physical row units.
+
+    Returns
+    -------
+    float
+        Worst relative excess [-]. A zero-scale row must hold exactly.
+    """
+    assert np.isfinite(residual).all() and np.isfinite(scale).all()
+    violated = residual > 0.
+    assert np.all(scale[violated] > 0.)
+    return np.max(residual[violated] / scale[violated], initial=0.)
+
+
 class _ClosureObserver:
     """Observe real solver returns without altering the solver or its inputs.
 
@@ -142,11 +162,18 @@ class _ClosureObserver:
         if frame.f_locals.get('self') is not self.closure:
             return
         self.report['closure_calls'] += 1
-        scale = max(1., max(abs(result.fluxes)))  # [model flux unit], existing normalization
-        error = max(result.mass_balance_residual_inf, result.bound_violation_inf) / scale  # [-]
+        flux = result.fluxes  # [network flux units]
+        lower, upper = result.lower_bounds, result.upper_bounds  # [network flux units]
+        terms = self.closure.network.stoichiometric_matrix * flux  # [balance units]
+        error = max(  # [-] audit each balance and bound on its own basis
+            _largest_violation(abs(terms.sum(axis=1)), abs(terms).sum(axis=1)),
+            _largest_violation(lower - flux, np.maximum(abs(lower), abs(flux))),
+            _largest_violation(flux - upper, np.maximum(abs(upper), abs(flux))),
+        )
         availability = frame.f_locals.get('availability')
         if availability is not None:
-            error = max(error, -np.min(availability.residual(result.fluxes)))  # [-]
+            margin, contributions = availability.physical_terms(flux)  # [amount or amount/time]
+            error = max(error, _largest_violation(-margin, contributions))
         self.report['max_scaled_feasibility'] = max(self.report['max_scaled_feasibility'], float(error))
         assert error <= OPERATION_FEASIBILITY_TOLERANCE
 
@@ -1331,6 +1358,16 @@ def test_population_adaptive_trajectories(variant):
             assert after[5] == pytest.approx(before[5], abs=1e-14)
 
 
+def test_negative_basal_death_is_rejected_before_inventory_checks():
+    case, config, thermo = population_load('growth_death')
+    # A nonempty dead pool would otherwise hide an invalid reverse transfer.
+    config['state']['dead_cells_million'] = 1.  # [10^6 cells]
+    config['parameters']['rates']['death'] *= -1.  # [1/day] reverse the valid fixture
+    assembly = build_case((case, config, thermo))
+    with pytest.raises(ValueError, match="basal death"):
+        assembly.solve()
+
+
 @pytest.mark.parametrize('variant, expected', [('growth', [.96, .8, .16, .8]),
                                               ('constrained_growth', [.6, .5, .1, .5])])
 def test_population_growth_flux_projection(variant, expected):
@@ -1825,16 +1862,45 @@ def test_null_space_roundoff_restores_declared_bounds():
     assert result.fun == pytest.approx(1.)
 
 
-def test_flux_variability_retains_analytical_intervals():
+# Change only the flux unit across twelve orders of magnitude in either direction.
+@pytest.mark.parametrize("unit", [1.e-12, 1.e-9, 1.e-6, 1., 1.e3, 1.e6, 1.e9, 1.e12])
+def test_flux_variability_retains_analytical_intervals(unit):
     from PharmaPy.Metabolic.closures.base import MetabolicEnvironment
     from PharmaPy.Metabolic.closures.reconciled import ReconciliationTarget
-    closure = constraint_small_closure([[1., -1.]], [0., 0.], [3., 3.], internal=('r0',))
+    closure = constraint_small_closure([[1., -1.]], [0., 0.], [3.*unit, 3.*unit], internal=('r0',))
     result = closure.solve(MetabolicEnvironment({}, {}),
-                           targets=(ReconciliationTarget('r0', 2., 1.),), internal_scale=1.,
+                           targets=(ReconciliationTarget('r0', 2.*unit, unit),), internal_scale=unit,
                            fva_reactions=('r0',), fva_fraction=.1)
     # J=x^2+(x-2)^2=2+2(x-1)^2; the 10% ceiling is 2.2.
-    np.testing.assert_allclose(result.fva_intervals['r0'],
+    np.testing.assert_allclose(np.asarray(result.fva_intervals['r0']) / unit,
                                [1.-np.sqrt(.1), 1.+np.sqrt(.1)], atol=1e-7)
+
+
+def test_perfect_fit_variability_retains_unpenalized_coordinate():
+    from PharmaPy.Metabolic.closures import MetabolicEnvironment, ReconciliationTarget
+    # Both coordinates coincide, even with an outer bound far above the target.
+    cap = 1.e6  # [model flux] six orders above the unit target
+    closure = constraint_small_closure([[1., -1.]], [0., 0.], [cap, cap])
+    result = closure.solve(MetabolicEnvironment({}), targets=[ReconciliationTarget('r0', 1., 1.)],
+                           internal_scale=1., fva_reactions=('r0', 'r1'))
+    # At a perfect fit the numerical allowance gives (x-1)^2 <= tolerance.
+    expected = 1. + np.array([-1., 1.]) * np.sqrt(closure.tolerance)  # [model flux]
+    for name in ('r0', 'r1'):
+        np.testing.assert_allclose(result.fva_intervals[name], expected, rtol=closure.tolerance, atol=0.)
+
+
+def test_variability_respects_inventory_with_loose_bounds():
+    from PharmaPy.Metabolic.closures import MetabolicEnvironment, ReconciliationTarget
+    # A deliberately loose outer box leaves inventory as the only active upper limit.
+    cap = 1.e6  # [model flux] six orders above the unit optimum
+    closure = constraint_small_closure([[1., -1.]], [0., 0.], [cap, cap], internal=('r0',))
+    inventory = LinearInventoryAvailability([1.1], [[-1., 0.]], [0.])  # [amount] one unit per flux
+    result = closure.solve(MetabolicEnvironment({}), targets=[ReconciliationTarget('r0', 2., 1.)],
+                           internal_scale=1., fva_reactions=('r0',), fva_fraction=.1,
+                           availability=inventory)
+    # Intersect the analytical 10% sublevel set above with x <= 1.1.
+    np.testing.assert_allclose(result.fva_intervals['r0'], [1. - np.sqrt(.1), 1.1],
+                               atol=0., rtol=closure.tolerance)
 
 
 @pytest.mark.parametrize('name',OPERATION_CASES)
@@ -1913,10 +1979,21 @@ def test_operation_off_grid_transition_brackets(backend):
 def test_operation_reset_rebuild(name,backend):
     case,config,thermo=operation_load(name,backend)
     a,h,_=operation_run(case,config,thermo)
+    mechanism = a.mechanism
+    assert mechanism.last_rates is not None and mechanism.closure.last_diagnostics is not None
     a.reset()
+    assert mechanism.last_rates is None
+    assert mechanism.last_provider_result is None
+    assert mechanism.last_solution is None and mechanism.previous_solution is None
+    assert mechanism.last_population_rates is None
+    assert mechanism.last_reconciliation_relative_bound is None
+    assert mechanism.closure.last_diagnostics is None
     repeated=a.solve()
     b,fresh,_=operation_run(case,config,thermo)
+    assert len(h) == len(repeated) == len(fresh) > 0
     for x,y,z in zip(h,repeated,fresh):
+        np.testing.assert_array_equal(x.time, y.time)
+        np.testing.assert_array_equal(x.time, z.time)
         np.testing.assert_allclose(network_observed(a,x),network_observed(a,y),atol=1e-12,rtol=1e-9)
         np.testing.assert_allclose(network_observed(a,x),network_observed(b,z),atol=1e-12,rtol=1e-9)
 
