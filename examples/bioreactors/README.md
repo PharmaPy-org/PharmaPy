@@ -16,34 +16,24 @@ The yeast-extract workbooks use one mechanism per run and share the property fil
 See the [configuration guide](../../doc/online_docs/bioreactors/USER_GUIDE.md)
 and [input templates](../../doc/online_docs/bioreactors/templates/README.md).
 
-## Three runnable input templates
+## Choose an example
 
-Use the example itself rather than maintaining another copy of its inputs:
+| Example | What it demonstrates |
+| --- | --- |
+| [Generic batch](generic_batch/README.md) | Configurable batch kinetics with analytical checks. |
+| [Generic fed-batch](generic_fed_batch/README.md) | Feed events, dilution and material accounting. |
+| [Generic chemostat](generic_chemostat/README.md) | Monod equilibrium, dilution and washout with interchangeable kinetics. |
+| [Doyle Exercise 4.15](Doyle_Exercise_4_15/README.md#input-field-guide-direct-kinetics-template) | Direct kinetics and textbook balances in [workbook.ipynb](Doyle_Exercise_4_15/workbook.ipynb). |
+| [E. coli batch](batch_ecoli_dfba/README.md#input-field-guide-reduced-pathway-template) | Reduced-pathway optimization for a published model of diauxic growth. |
+| [E. Coli Yeast-Extract Fed-Batch Process](ecoli_ye_fed_batch/reconciliation/README.md#input-field-guide-rate-reconciliation-template) | Rate reconciliation with source-calibrated kinetics and reduced yield balances. [Runs F10 and F11](ecoli_ye_fed_batch/README.md) include continuous feed and sampling. |
 
-| Formulation | Starting example and field guide | Evidence basis |
-| --- | --- | --- |
-| Direct kinetics | [Doyle Exercise 4.15](Doyle_Exercise_4_15/README.md#input-field-guide-direct-kinetics-template) | Textbook numerical reference, not experimental data. |
-| Reduced-pathway optimization | [E. coli batch](batch_ecoli_dfba/README.md#input-field-guide-reduced-pathway-template) | Published-model reconstruction with explicit limitations. |
-| Rate reconciliation | [E. Coli Yeast-Extract Fed-Batch Process](ecoli_ye_fed_batch/reconciliation/README.md#input-field-guide-rate-reconciliation-template) | Experimental reproduction using source-calibrated kinetics and reduced yield balances. |
-
+The last three examples double as runnable templates.
 Each guide labels inputs **required for this model**, **optional**, **numerical**,
 or **descriptive**. Optional means inactive or conditional, not necessarily that
 the schema permits deleting the key. Preserve required blank slots and intentional
 zeros. Prefer measured inputs and applicable literature parameters, and document
 assumptions; example values are not universal defaults. Objective coefficients,
 reconciliation scales and constraints belong to the model, not the solver controls.
-
-The three templates above are the selected demonstrators. The generic cases below
-remain small supporting examples and regression coverage from their introducing configured, pathway and reconciliation slices.
-
-| Example | Purpose |
-| --- | --- |
-| [Doyle Exercise 4.15](Doyle_Exercise_4_15/README.md) | Textbook direct-kinetics reference; `workbook.ipynb` exposes the same six forward-simulation steps. |
-| [Generic chemostat](generic_chemostat/README.md) | Synthetic Monod equilibrium, dilution and washout, with interchangeable kinetic routes. |
-| [Generic batch](generic_batch/README.md) | Small configurable batch with analytical checks. |
-| [Generic fed-batch](generic_fed_batch/README.md) | Feed events, dilution and material accounting. Synthetic reconciliation benchmarks are maintained separately in the test fixtures. |
-| [Batch E. coli](batch_ecoli_dfba/README.md) | Reduced-pathway optimization and qualitative diauxic growth reproduction. |
-| [E. Coli Yeast-Extract Fed-Batch Process](ecoli_ye_fed_batch/reconciliation/README.md) | Source-calibrated F10/F11 reproduction with continuous feed and sampling; shared source records and limitations remain in the parent folder. |
 
 `operation.volume_policy` selects native mass/density volume or the declared
 working-volume basis. Pathway/reconciled auxiliary population models require
@@ -72,7 +62,7 @@ python -m pytest tests/ -m "not assimulo"
 Runtime dependencies are declared in `pyproject.toml`. The provisioned qualification
 environment uses Python 3.11; this is not a clean-installation qualification.
 
-For interactive execution, open an example's `workflow.ipynb` in a notebook
+For interactive execution, open the example notebook in an
 editor and select this environment as its Python kernel. If you do not already
 have an editor/kernel integration, install the optional notebook tools:
 
@@ -81,7 +71,7 @@ python -m pip install jupyterlab ipykernel
 python -m jupyter lab examples/bioreactors
 ```
 
-Run the notebook cells in order. Notebook tools are optional, unpinned interface
+Notebook tools are optional, unpinned interface
 dependencies, not required by the simulator or test suite. The supplied
 SciPy and fixed-step demonstrations do not require Assimulo; using the optional
 IDA backend requires a compatible Assimulo installation separately.
