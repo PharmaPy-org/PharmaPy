@@ -727,38 +727,6 @@ def _balance_basis(matrix):
     return np.sort(pivots[:rank]), orthogonal[:, rank:], singular
 
 
-def _index_targets(reaction_ids, targets):
-    """Return target positions, values and scales in reaction order.
-
-    Parameters
-    ----------
-    reaction_ids : Sequence[str]
-        Network reaction order.
-    targets : Sequence[ReconciliationTarget]
-        Targets.
-
-    Returns
-    -------
-    tuple of ndarray
-        ``(positions, values, scales)``.
-
-    Raises
-    ------
-    ValueError
-        Targets repeat a reaction or reference an unknown reaction.
-    """
-    index = {name: position for position, name in enumerate(reaction_ids)}
-    if len({target.reaction_id for target in targets}) != len(targets):
-        raise ValueError("reconciliation target reaction IDs must be unique.")
-    unknown = sorted(target.reaction_id for target in targets if target.reaction_id not in index)
-    if unknown:
-        raise ValueError(f"reconciliation targets reference unknown reactions {unknown}.")
-    positions = np.asarray([index[target.reaction_id] for target in targets], dtype=int)
-    values = np.asarray([target.value for target in targets], dtype=float)  # [declared target flux units]
-    scales = np.asarray([target.scale for target in targets], dtype=float)  # [declared target flux units]
-    return positions, values, scales
-
-
 # Build objective weights only from the explicitly supplied target scales.
 def _make_terms(network, internal_reaction_ids, targets, internal_scale):
     """Precompute the diagonal quadratic reconciliation objective.
@@ -782,7 +750,7 @@ def _make_terms(network, internal_reaction_ids, targets, internal_scale):
     Raises
     ------
     ValueError
-        An internal reaction or target is unknown.
+        An internal reaction or target is unknown, or a target is repeated.
     """
     index = {name: position for position, name in enumerate(network.reaction_ids)}
     unknown = set(internal_reaction_ids) - set(index)
@@ -795,7 +763,15 @@ def _make_terms(network, internal_reaction_ids, targets, internal_scale):
     internal_positions = np.asarray([index[name] for name in internal_reaction_ids], dtype=int)
     internal_scale = np.broadcast_to(internal_scale, internal_positions.shape)  # [network flux units]
     diagonal[internal_positions] += 1.0 / internal_scale ** 2
-    positions, values, scales = _index_targets(network.reaction_ids, targets)  # [positions: indices; values and scales: declared target flux units]
+
+    if len({target.reaction_id for target in targets}) != len(targets):
+        raise ValueError("reconciliation target reaction IDs must be unique.")
+    unknown = sorted(target.reaction_id for target in targets if target.reaction_id not in index)
+    if unknown:
+        raise ValueError(f"reconciliation targets reference unknown reactions {unknown}.")
+    positions = np.asarray([index[target.reaction_id] for target in targets], dtype=int)
+    values = np.asarray([target.value for target in targets], dtype=float)  # [declared target flux units]
+    scales = np.asarray([target.scale for target in targets], dtype=float)  # [declared target flux units]
     diagonal[positions] += 1. / scales**2  # [1/flux unit squared] unique targets
     return _QuadraticTerms(
         diagonal, positions, values, scales, internal_positions, internal_scale
