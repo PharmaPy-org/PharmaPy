@@ -199,66 +199,36 @@ def _reject_booleans(values, name: str) -> None:
         raise ValueError(f"{name} must contain numbers, not booleans.")
 
 
-def _readonly_vector(values, name, length=None):
-    """Return one finite immutable vector with an optional required length.
+def _readonly_array(values, name: str, shape: tuple) -> np.ndarray:
+    """Validate and freeze a vector or matrix in its declared coordinates.
 
     Parameters
     ----------
     values : array_like
-        One-dimensional values.
+        Numeric values in the field's declared units.
     name : str
-        Label for error messages.
-    length : int, optional
-        Required length.
+        Field label for validation errors.
+    shape : tuple of int
+        Required vector length or matrix dimensions in declaration order.
 
     Returns
     -------
     ndarray
-        Read-only float copy.
+        Independent, read-only float array of the requested shape and units.
 
     Raises
     ------
     ValueError
-        The array contains booleans, is not one-dimensional, is nonfinite, or has the wrong length.
+        Values are boolean, nonfinite or inconsistent with the declared shape.
     """
     _reject_booleans(values, name)
-    result = np.asarray(values, dtype=float)  # [units of the named coefficient vector]
-    if result.ndim != 1 or not np.all(np.isfinite(result)):
-        raise ValueError(f"{name} must be a finite one-dimensional sequence.")
-    if length is not None and len(result) != length:
-        raise ValueError(f"{name} must contain {length} values; got {len(result)}.")
-    result = result.copy()
-    result.setflags(write=False)
-    return result
-
-
-def _readonly_matrix(values, name, shape=None):
-    """Return one finite immutable matrix with an optional required shape.
-
-    Parameters
-    ----------
-    values : array_like
-        Two-dimensional values.
-    name : str
-        Label for error messages.
-    shape : tuple of int, optional
-        Required shape.
-
-    Returns
-    -------
-    ndarray
-        Read-only float copy.
-
-    Raises
-    ------
-    ValueError
-        The array contains booleans, is not two-dimensional, is nonfinite, or has the wrong shape.
-    """
-    _reject_booleans(values, name)
-    result = np.asarray(values, dtype=float)  # [units of the named coefficient matrix]
-    if result.ndim != 2 or not np.all(np.isfinite(result)):
-        raise ValueError(f"{name} must be a finite two-dimensional array.")
-    if shape is not None and result.shape != shape:
+    result = np.asarray(values, dtype=float)  # [field-specific units, unchanged]
+    if result.ndim != len(shape) or not np.all(np.isfinite(result)):
+        kind = "one-dimensional sequence" if len(shape) == 1 else "two-dimensional array"
+        raise ValueError(f"{name} must be a finite {kind}.")
+    if result.shape != shape:
+        if len(shape) == 1:
+            raise ValueError(f"{name} must contain {shape[0]} values; got {len(result)}.")
         raise ValueError(f"{name} must have shape {shape}; got {result.shape}.")
     result = result.copy()
     result.setflags(write=False)
@@ -346,14 +316,14 @@ class PathwayModelDefinition:
             or any(not item for item in pathways)
         ):
             raise ValueError("pathway_ids must be unique nonempty identifiers.")
-        matrix = _readonly_matrix(
+        matrix = _readonly_array(  # [state source unit/pathway flux unit]
             self.exchange_matrix, "exchange_matrix", (len(states), len(pathways))
         )
-        growth = _readonly_vector(  # [growth units per pathway flux unit]
-            self.growth_coefficients, "growth_coefficients", len(pathways)
+        growth = _readonly_array(  # [growth units per pathway flux unit]
+            self.growth_coefficients, "growth_coefficients", (len(pathways),)
         )
-        objective = _readonly_vector(  # [-]
-            self.objective_coefficients, "objective_coefficients", len(pathways)
+        objective = _readonly_array(  # [-]
+            self.objective_coefficients, "objective_coefficients", (len(pathways),)
         )
         _reject_booleans(list(self.parameters.values()), "parameters")
         _reject_booleans(self.depletion_tolerance, "depletion_tolerance")
@@ -730,8 +700,8 @@ class ConfiguredPathwayModel:
             _reject_booleans(list(concentrations.values()), "concentrations")
             state = {name: float(concentrations[name]) for name in self.state_names}  # [mol/m3]
         else:
-            values = _readonly_vector(
-                concentrations, "concentrations", len(self.state_names)
+            values = _readonly_array(  # [declared state concentration units]
+                concentrations, "concentrations", (len(self.state_names),)
             )
             state = dict(zip(self.state_names, values))
         if not np.isfinite(list(state.values())).all():
@@ -838,13 +808,13 @@ class ConfiguredPathwayModel:
             fixed = float(deterministic_result.x[index])  # [declared pathway flux units]
             deterministic_bounds[index] = (fixed, fixed)  # [declared pathway flux units]
 
-        fluxes = _readonly_vector(  # [declared pathway flux units]
-            deterministic_result.x, "optimized fluxes", len(self.pathway_ids)
+        fluxes = _readonly_array(  # [declared pathway flux units]
+            deterministic_result.x, "optimized fluxes", (len(self.pathway_ids),)
         )
         self._check_primary_face(fluxes, objective_row, normalized_optimum)
         _check_flux_constraints(fluxes, lower, upper, a_ub, b_ub)
-        rates = _readonly_vector(  # [declared flux units]
-            self.source_matrix @ fluxes, "extracellular rates", len(self.state_names)
+        rates = _readonly_array(  # [declared flux units]
+            self.source_matrix @ fluxes, "extracellular rates", (len(self.state_names),)
         )
         lower.setflags(write=False)
         upper.setflags(write=False)
