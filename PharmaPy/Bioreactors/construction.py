@@ -27,6 +27,8 @@ from PharmaPy.Streams_Refactored import LiquidStream
 from .mechanisms import ConfiguredRates, PathwayMetabolism, RateReconciledCulture, WorkingVolume, DeclaredStreamDensity
 from .input_format import _finite_number, _numeric_vector, normalize_forward_inputs
 from .numerical import inventory_limits
+from .culture import _validate_references
+from .rate_providers import RuleGraphRateProvider
 from .construction_checks import consistent_quantity, density_contract, reaction_contract
 from .BioreactorUnitConverter import BioreactorUnitConverter
 from .thermal import thermal_options, attach_utility, positive_temperature, mixed_temperature
@@ -1017,6 +1019,7 @@ class NativeBioreactorAssembly:
         else:
             _apply_material_event(self.phase, event, self.carrier_density_kg_l,
                                   self.carrier_species, nonisothermal=self.unit.has_energy_balance)
+            self.mechanism.thermal_temperature(self.phase)
 
     def diagnostics(self, histories, *, depletion_tolerance_mmol=1e-9):
         """Inspect saved inventories; no additional reactor solves or rate changes.
@@ -1145,7 +1148,7 @@ class NativeBioreactorAssembly:
             Complete inputs are required and an addition has unknown
             composition, an operation is infeasible, or report times are invalid.
         RuntimeError
-            A previous scheduled solve failed. Call ``reset()`` before retrying.
+            A previous solve failed. Call ``reset()`` before retrying.
 
         Notes
         -----
@@ -1157,7 +1160,7 @@ class NativeBioreactorAssembly:
         share the already applied endpoint. Call reset before replaying.
         """
         if self._reset_required:
-            raise RuntimeError("Incomplete scheduled solve. Call reset() before retrying.")
+            raise RuntimeError("Incomplete solve. Call reset() before retrying.")
         audit = self.input_audit()
         if self.require_complete_inputs and audit["incomplete_additions"]:
             raise ValueError("complete feed compositions are required; unknown or unspecified additions remain")
@@ -1175,9 +1178,6 @@ class NativeBioreactorAssembly:
             # The previous window already applied its terminal events.
             scheduled = [(time, event) for time, event in scheduled if time > initial_time]
         final_time = float(time_grid[-1])  # [s]
-        if not scheduled:
-            self.unit.solve_unit(time_grid=time_grid, verbose=verbose)
-            return (self.unit.result,)
         boundaries = sorted({initial_time, final_time,  # [s]
                              *(time for time, _ in scheduled)})
         # A snapshot or partial event sequence can update native state before
@@ -1193,6 +1193,8 @@ class NativeBioreactorAssembly:
             grid = np.r_[start, time_grid[  # [s]
                 (time_grid > start) & (time_grid < end)], end]
             self.unit.solve_unit(time_grid=grid, verbose=verbose)
+            # A final integration step has no subsequent RHS evaluation.
+            self.mechanism.thermal_temperature(self.phase)
             histories.append(self.unit.result)
         terminal = [event for time, event in scheduled if time == final_time]
         if terminal:
@@ -1321,6 +1323,20 @@ def build_bioreactor(case: Mapping, definition: Optional[Mapping] = None,
                                     rate_provider=definition.get('rate_provider'))
     else:
         mechanism = _reconciled_mechanism(definition, conditions)
+    # Only native rule graphs use these liquid snapshot fields. Other
+    # providers own their input contracts, including any extra state.
+    if not isinstance(mechanism, RateReconciledCulture):
+        pathway = isinstance(mechanism, PathwayMetabolism)
+        provider = mechanism.uptake_provider if pathway else mechanism.rate_provider
+        if isinstance(provider, RuleGraphRateProvider):
+            graph = provider.definition
+            states = {"volume_l", "temperature_k"}
+            if pathway:
+                states.add("biomass_kg")
+            for rule in graph.rule_graph:
+                _validate_references(rule["expression"], rule["identifier"], ref=None,
+                                     state=states, condition=conditions, parameter=graph.parameters,
+                                     constant=graph.constants, concentration=phase.name_species)
     policy = operation.get("volume_policy", "native")
     if policy not in {"native", "working-volume"}:
         raise ValueError("volume_policy must be native or working-volume")

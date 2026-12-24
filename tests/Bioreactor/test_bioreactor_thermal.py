@@ -268,6 +268,9 @@ def test_bolus_mixing_and_temperature_observation_event_sides(thermal_case):
 
 @pytest.mark.parametrize("thermal,match", [
     ({"mode": "unknown"}, "thermal.mode"),
+    ({"mode": "adiabatic", "heat_generation_w": {
+        "op": "greater-select", "threshold": 0., "args": [1., 0., {"condition": "missing"}]}},
+     "unknown condition.*missing"),
     ({"mode": "adiabatic"}, "requires exactly"),
     ({"mode": "adiabatic", "heat_generation_w": {"source_rate": "missing"}}, "known source_rate"),
     ({"mode": "isothermal", "heat_generation_w": 0.0}, "only mode"),
@@ -634,14 +637,68 @@ def test_stock_addition_with_unequal_species_cp_and_sampling_conserves_sensible_
                                rtol=RTOL, atol=ATOL)
 
 
-def test_nonpositive_live_heat_capacity_is_rejected_by_native_public_rhs(thermal_case):
-    document, path = thermal_case
+def _set_boundary_capacity(path):
+    """Write a synthetic liquid with a heat-capacity zero at 301 K.
+
+    Parameters
+    ----------
+    path : Path
+        Temporary native thermodynamic input.
+    """
     properties = json.loads(path.read_text())
     for entry in properties.values():
         # Cp(T)=301-T J/(kg K): positive at 300 K, negative at 302 K.
         # This deliberately invalid extrapolation tests the thermal boundary.
         entry["cp_liq"] = [301.0 * entry["mw"] / 1000.0, -entry["mw"] / 1000.0]  # [J/(mol K)], [J/(mol K2)]
     path.write_text(json.dumps(properties))
+
+
+@pytest.mark.parametrize("capacity", [False, True])
+def test_fixed_step_rejects_invalid_terminal_state(thermal_case, capacity):
+    """The last Euler update has no subsequent RHS call to catch an invalid state."""
+    document, path = thermal_case
+    step = 5.0  # [s] one existing fixture step
+    document["operation"]["runtime"]["value"] = step
+    document["numerical"].update(backend="fixed-step", relative_tolerance=None,
+                                 absolute_tolerance=None, maximum_step=None,
+                                 jacobian_relative_step=None, jacobian_state_scale=None)
+    # Unit mass [kg]. Reach zero K or cross the Cp zero by heating 2 K.
+    power = -INITIAL_TEMPERATURE * CP / step  # [W]
+    if capacity:
+        _set_boundary_capacity(path)
+        power = 2.0 / step  # [W] initial heat capacity 1 J/K
+    document["operation"]["thermal"]["heat_generation_w"] = power
+    assembly = build_bioreactor(canonical_input(document), thermo_path=path)
+    with pytest.raises(ValueError, match="heat capacity" if capacity else "temperature_k"):
+        assembly.solve()
+
+
+def test_terminal_addition_rechecks_mixture_capacity(thermal_case):
+    """A deliberately invalid carrier correlation becomes visible after dilution."""
+    document, path = thermal_case
+    properties = json.loads(path.read_text())
+    # 10 g solutes and 990 g water initially give +0.11 J/K. An extra 0.5 kg
+    # of water makes the total negative without changing temperature.
+    for name, entry in properties.items():
+        capacity = -1.0 if name == "water" else 110.0  # [J/(kg K)] synthetic sign change
+        entry["cp_liq"] = [capacity * entry["mw"] / 1000.0]  # [J/(mol K)] g to kg
+    path.write_text(json.dumps(properties))
+    document["operation"].update(mode="fed-batch")
+    document["operation"]["thermal"]["heat_generation_w"] = 0.0  # [W]
+    document["recipes"]["continuous"] = [{
+        "time": document["operation"]["runtime"]["value"], "event_type": "feed",
+        "volume": {"unit": "L", "value": 0.5}, "composition": "nutrient-free",
+        "concentrations": {"unit": "mmol/L", "values": {}}}]
+    assembly = build_bioreactor(canonical_input(document), thermo_path=path)
+    with pytest.raises(ValueError, match="heat capacity"):
+        assembly.solve()
+
+
+
+
+def test_nonpositive_live_heat_capacity_is_rejected_by_native_public_rhs(thermal_case):
+    document, path = thermal_case
+    _set_boundary_capacity(path)
     assembly = build_bioreactor(canonical_input(document), thermo_path=path)
     assembly.unit.compile_integrator(verbose=False)
     states = assembly.unit.create_solver_init_states()

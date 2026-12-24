@@ -333,7 +333,8 @@ replay, histories, prediction = replay_forward(loaded, output_dir / "replay")
 
 The record stores canonical process, thermo, declaration and original observation
 snapshots in native experiment callback inputs. Replay reconstructs the existing
-thermo input at the new destination, verifies SHA-256 content identities, and
+thermo input at the new destination. It reuses an existing file only if the
+content and species order agree. It verifies SHA-256 content identities and
 calls the public builder. Hashes detect changed content; they are not
 authentication. Native `CalibrationRecord.load()` alone validates its own record
 contract; the example replay boundary additionally checks snapshot hashes,
