@@ -1,6 +1,6 @@
 """Independent regressions for depletion geometry and optimality qualification."""
 
-from .input_helpers import canonical_input
+from .input_helpers import build_case
 import json
 from pathlib import Path
 from .warm_start import fixed_flux_solution
@@ -8,7 +8,6 @@ from .warm_start import fixed_flux_solution
 import numpy as np
 import pytest
 
-from PharmaPy.Bioreactors import build_bioreactor
 from PharmaPy.Bioreactors.inventory import InventoryAvailability, LinearInventoryAvailability
 import PharmaPy.Metabolic.closures.reconciled as reconciled
 from .reconciliation_reference import diagnose_failure
@@ -148,7 +147,7 @@ def test_reconciled_flux_precision_leaves_trajectory_error_budget(name,time,segm
     if reverse:
         config['network']['reactions'].reverse()
         config['network']['internal_metabolites'].reverse()
-    assembly=build_bioreactor(canonical_input(case, config), thermo_path=thermo)
+    assembly=build_case((case, config, thermo))
     ids=list(assembly.mechanism.network.reaction_ids)
     mapping=np.zeros((reference.n+1,len(ids)))
     for i,reaction in enumerate(reference.exchanges[:reference.n]):
@@ -220,7 +219,7 @@ def test_depleted_branch_rejects_nonoptimal_candidate(reverse,remaining):
     if reverse:
         config['network']['reactions'].reverse()
         config['network']['internal_metabolites'].reverse()
-    assembly=build_bioreactor(canonical_input(case, config), thermo_path=thermo)
+    assembly=build_case((case, config, thermo))
     ids=assembly.mechanism.network.reaction_ids
     matrix=np.zeros((3,len(ids)))
     matrix[0,ids.index('ua')]=-1.
@@ -249,7 +248,7 @@ def test_frozen_failed_closure_matches_independent_optimum(name,backend,variant)
     report=STATES['/'.join((name,backend,variant))]
     data=report['failed_closure']
     case,config,thermo=load(name)
-    assembly=build_bioreactor(canonical_input(case, config), thermo_path=thermo)
+    assembly=build_case((case, config, thermo))
     saved=data['availability']
     availability=object.__new__(InventoryAvailability if saved['type']=='InventoryAvailability' else LinearInventoryAvailability)
     for key,value in saved['attributes'].items():
@@ -389,7 +388,7 @@ def test_native_unweighted_product_unit_change_alters_conflicting_projection():
     from copy import deepcopy
     from PharmaPy.Metabolic.closures.base import MetabolicEnvironment
     case, config, thermo = load_small('conflicting')
-    baseline = build_bioreactor(canonical_input(case, config), thermo_path=thermo).mechanism
+    baseline = build_case((case, config, thermo)).mechanism
     targets = {name: config['parameters']['rates'][name]
                for name in config['model']['kinetics']['kinetic_outputs']['exchange_fluxes']}
     expected = baseline._solve(targets).fluxes
@@ -404,7 +403,7 @@ def test_native_unweighted_product_unit_change_alters_conflicting_projection():
             reaction['lower'] *= 1000.
             reaction['upper'] *= 1000.
     changed['network']['objective']['p'] /= 1000.
-    mechanism = build_bioreactor(canonical_input(case, changed), thermo_path=thermo).mechanism
+    mechanism = build_case((case, changed, thermo)).mechanism
     converted = dict(targets, p=targets['p'] * 1000.)
     coordinate_scale = np.array([1000. if name == 'p' else 1. for name in mechanism.network.reaction_ids])
     actual = mechanism._solve(converted).fluxes / coordinate_scale
@@ -506,7 +505,7 @@ def test_automatic_tie_break_handles_reversible_and_zero_fluxes(target):
 
 def test_native_diagnostics_distinguish_internal_selection_from_reactor_changes():
     case, config, thermo = load_small('nonunique')
-    assembly = build_bioreactor(canonical_input(case, config), thermo_path=thermo)
+    assembly = build_case((case, config, thermo))
     targets = {name: config['parameters']['rates'][name]
                for name in config['model']['kinetics']['kinetic_outputs']['exchange_fluxes']}
     assembly.mechanism.last_solution = assembly.mechanism._solve(targets)
