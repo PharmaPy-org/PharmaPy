@@ -496,6 +496,16 @@ def test_population_adaptive_trajectories(variant):
             assert after[5] == pytest.approx(before[5], abs=1e-14)
 
 
+def test_negative_basal_death_is_rejected_before_inventory_checks():
+    case, config, thermo = population_load('growth_death')
+    # A nonempty dead pool would otherwise hide an invalid reverse transfer.
+    config['state']['dead_cells_million'] = 1.  # [10^6 cells]
+    config['parameters']['rates']['death'] *= -1.  # [1/day] reverse the valid fixture
+    assembly = build_case((case, config, thermo))
+    with pytest.raises(ValueError, match="basal death"):
+        assembly.solve()
+
+
 @pytest.mark.parametrize('variant, expected', [('growth', [.96, .8, .16, .8]),
                                               ('constrained_growth', [.6, .5, .1, .5])])
 def test_population_growth_flux_projection(variant, expected):

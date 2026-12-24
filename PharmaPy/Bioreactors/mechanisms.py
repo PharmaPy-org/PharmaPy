@@ -1112,12 +1112,7 @@ class RateReconciledCulture(Mechanism):
             self.target_floors, self.target_floor, self.internal_scale = (
                 self.unit_converter.reconciliation_scales(
                     definition.reconciliation_scaling, groups, target_floor))
-        self.previous_solution = None
-        self.last_rates = None  # [declared provider output units; None before evaluation]
-        self.last_solution = None
-        self.last_provider_result = None
-        self.last_population_rates = None  # [1/day for rate fields; None before evaluation]
-        self._step_s = None  # [s; None selects instantaneous rates]
+        self.reset()
 
         state_names = (
             ("viable_cells_million", "10^6 cell"),
@@ -1227,10 +1222,14 @@ class RateReconciledCulture(Mechanism):
         duplicate._timers = {}
         return duplicate
 
-    def reset(self):
-        """Clear the warm start, last solution, population rates and fixed step."""
+    def reset(self) -> None:
+        """Clear the warm start, step, provider results and reconciliation diagnostics."""
+        self.closure.last_diagnostics = None
+        self.last_reconciliation_relative_bound = None  # [-]
         self.previous_solution = None
+        self.last_rates = None  # [declared provider output units; None before evaluation]
         self.last_solution = None
+        self.last_provider_result = None
         self.last_population_rates = None  # [1/day for rate fields; None before evaluation]
         self._step_s = None  # [s; None selects instantaneous rates]
 
@@ -1443,7 +1442,7 @@ class RateReconciledCulture(Mechanism):
         ------
         ValueError
             WorkingVolume is absent, provider units disagree with the flux
-            basis, or a death increment, dead-cell removal or product rate
+            basis, or a basal death rate, death increment, dead-cell removal or product rate
             is negative.
         MetabolicNumericalError
             A post-reconciliation death increment invalidates fixed-step
@@ -1484,9 +1483,12 @@ class RateReconciledCulture(Mechanism):
         snapshot = CultureSnapshot(concentrations, volume_l, **snapshot_values)
         provider_result = self.rate_provider.evaluate(snapshot, self.conditions)
         self.unit_converter.validate_rate_units(provider_result.units)
-        self.last_provider_result = provider_result
         rules = provider_result.rates
         outputs = self.definition.kinetic_outputs
+        death = rules[outputs["death"]]  # [1/day]
+        if not np.isfinite(death) or death < 0.:
+            raise ValueError("basal death must be finite and nonnegative")
+        self.last_provider_result = provider_result
         exchange_fluxes = {  # [declared network flux units]
             reaction: rules[rule]
             for reaction, rule in dict(outputs["exchange_fluxes"]).items()
@@ -1524,7 +1526,6 @@ class RateReconciledCulture(Mechanism):
         if outputs.get("growth_reaction") is not None:
             growth = (fluxes[outputs["growth_reaction"]]  # [1/day]
                       * self.unit_converter.growth_scale)
-        death = rules[outputs["death"]]  # [1/day]
         extra_death = 0.0  # [1/day]
         if self.death_increment is not None:
             accepted = {name: fluxes[name] * self.unit_converter.exchange_scale  # [mmol/(population day)]
