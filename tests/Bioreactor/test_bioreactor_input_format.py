@@ -114,7 +114,10 @@ def test_all_examples_use_the_same_ordered_forward_template():
         configured_case, configured_model, properties = _load(name)
         assert list(configured_case) == list(case)
         for field in ("biology", "numerics", "operation", "recipe"):
-            assert list(configured_case[field]) == list(case[field])
+            expected = list(case[field])
+            if field == "numerics" and "method" in configured_case[field]:
+                expected.append("method")
+            assert list(configured_case[field]) == expected
         expected_order = list(model)
         assert list(configured_model) == expected_order
         for field in ("model", "state"):
@@ -155,6 +158,8 @@ def test_standard_inputs_preserve_ownership_and_reject_compiled_reentry(name):
         build_bioreactor(legacy_case, legacy_definition, thermo)
     assert (case, definition) == before
     assert current.mechanism is not None
+    if "method" in case["numerics"]:
+        assert current.unit.integrator.method == case["numerics"]["method"]
 
 
 
