@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import pytest
+from PharmaPy.Bioreactors import build_bioreactor
 from PharmaPy.Bioreactors.input_format import normalize_forward_inputs
 from PharmaPy.Bioreactors.culture import CultureModelDefinition, CultureSnapshot, evaluate_rule_graph
 
@@ -20,3 +21,10 @@ def test_population_model_preserves_declared_graph_and_initial_inventory():
     snapshot = CultureSnapshot({'nutrient': 10.}, 1., 1., 0., 0., 0.)  # [mmol/L], [L], [10^6 cell], [10^6 cell], [g], [10^6 cell day/mL]
     result = evaluate_rule_graph(model, snapshot, {})
     assert result[model.kinetic_outputs['growth']] == model.parameters['rates.growth']  # [1/day], declared constant-rate fixture
+
+
+def test_boolean_initial_population_is_rejected():
+    case = json.loads(FIXTURE.read_text())
+    case['state']['dead_cells_million'] = False
+    with pytest.raises(ValueError, match='dead_cells_million'):
+        build_bioreactor(case, thermo_path=FIXTURE.with_name('thermo.json'))

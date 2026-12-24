@@ -365,3 +365,11 @@ def test_pathway_reset_clears_both_results_and_replays():
     assert assembly.mechanism.last_provider_result is None
     assert assembly.mechanism.last_solution is None
     np.testing.assert_array_equal(assembly.solve()[-1].biomass_kg_liquid0, initial)
+
+
+def test_boolean_initial_biomass_is_rejected():
+    inputs = EXAMPLES / 'generic_batch/inputs'
+    case = json.loads((inputs / 'mechanism.json').read_text())
+    case['state']['biomass_kg'] = True
+    with pytest.raises(ValueError, match='biomass_kg'):
+        build_bioreactor(case, thermo_path=inputs / 'thermo.json')

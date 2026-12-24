@@ -51,3 +51,15 @@ def test_declaration_rejects_boolean_quantities(field, value):
     fields[field] = value
     with pytest.raises(ValueError, match=field):
         PathwayModelDefinition(('A',), ('p', 'q'), **fields)
+
+
+@pytest.mark.parametrize('field', ['state_ids', 'pathway_ids', 'pathways'])
+def test_identifier_collection_rejects_scalar_text(field):
+    # The identity matrix makes splitting either two-character string dimensionally valid.
+    rule = dict(type='disable-at-depletion', species='A', pathways=['x', 'y'])
+    fields = dict(state_ids=['A', 'B'], pathway_ids=['x', 'y'], pathway_bound_rules=[rule])
+    container = rule if field == 'pathways' else fields
+    container[field] = ''.join(container[field])
+    with pytest.raises(ValueError, match=field):
+        PathwayModelDefinition(**fields, exchange_matrix=np.eye(2),
+                               growth_coefficients=[1., 1.], objective_coefficients=[1., 1.])
