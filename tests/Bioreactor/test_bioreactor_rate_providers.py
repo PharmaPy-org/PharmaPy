@@ -3,7 +3,6 @@
 from .input_helpers import build_case, read_input_json
 
 from dataclasses import replace
-import json
 from pathlib import Path
 
 import numpy as np
@@ -15,6 +14,24 @@ from PharmaPy.Bioreactors import (RateProviderResult,
 from PharmaPy.Bioreactors.culture import CultureModelDefinition, CultureSnapshot
 
 
+# A constant inverse-time graph isolates configuration from biological assumptions.
+def constant_rate_definition():
+    """Return a native culture definition with one declared constant rate.
+
+    Returns
+    -------
+    CultureModelDefinition
+        Growth output in [1/day]; no extracellular conversion is represented.
+    """
+    return CultureModelDefinition.from_mapping({
+        'extracellular_species': ['A'], 'internal_reactions': ['uptake'],
+        'rule_graph': [{'identifier': 'growth', 'expression': 1.0}],
+        'kinetic_outputs': {'growth': 'growth', 'death': 'growth', 'exchange_fluxes': {'uptake': 'growth'}},
+        'exchange_mappings': [], 'degradation_mappings': [], 'product_mapping': {},
+        'constants': {}, 'parameters': {},
+        'reconciliation_relative_bound': 0.5,  # [-], initial search half-width
+        'reconciliation_bound_increment': 0.1,  # [-], declared search increment
+    })
 
 
 # Real fixture construction and independent qualification helpers.
@@ -138,6 +155,21 @@ def untargeted_inputs():
         reconciliation_policy="relative-regularized", reconciliation_relative_bound=0.5,
         reconciliation_bound_increment=0.1)  # [-], explicit target half-width and search step
     return case, declaration, folder / "thermo.json"
+
+
+# Unknown fields must never disable a declared scientific validity constraint.
+@pytest.mark.parametrize('key', ['validity_domian', 'extrapolaton', 'output_unit'])
+def test_provider_rejects_unknown_fields(key):
+    declaration = {'type': 'rule-graph', 'output_units': {'growth': '1/day'}, key: {}}
+    with pytest.raises(ValueError, match='unsupported rule-graph provider fields'):
+        build_rate_provider(declaration, constant_rate_definition(), ('growth',))
+
+
+def test_provider_rejects_unknown_extrapolation_without_domain():
+    declaration = {'type': 'rule-graph', 'output_units': {'growth': '1/day'},
+                   'extrapolation': 'ignore'}
+    with pytest.raises(ValueError, match='extrapolation must be error or allow'):
+        build_rate_provider(declaration, constant_rate_definition(), ('growth',))
 
 
 # Public-path regressions, independent balances, and failure qualification.

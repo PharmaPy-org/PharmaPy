@@ -5,7 +5,7 @@ sterile feed=10 mmol/L. No maintenance, death, gas transfer or retention.
 Core uses SciPy; generated thermo inputs and records stay in tmp_path.
 """
 
-from .input_helpers import canonical_input, read_input_json
+from .input_helpers import build_case, read_input_json
 
 import json
 from pathlib import Path
@@ -13,7 +13,6 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from PharmaPy.Bioreactors import build_bioreactor
 from PharmaPy.Reactors_Refactored import ContinuousReactor
 from .test_bioreactor_mechanism_interchange import _configured, _trajectory
 
@@ -90,7 +89,7 @@ def test_continuous_sterile_feed_washes_out_biomass(tmp_path, closure):
     """
     case, model, path = continuous_inputs(tmp_path, closure=closure, growth=False)
     model['state']['species']['amounts']['nutrient'] = 0.002  # [mol]; asymmetric inlet/charge
-    assembly = build_bioreactor(canonical_input(case, model), thermo_path=path)
+    assembly = build_case((case, model, path))
     assert isinstance(assembly.unit, ContinuousReactor)
     histories = assembly.solve()
     time, nutrient, biomass = _trajectory(histories, assembly.phase, closure=='configured-kinetics')
@@ -119,7 +118,7 @@ def test_monod_continuous_equilibrium_and_mass_yield(tmp_path, closure):
     if closure == 'configured-kinetics':
         folder = folder/'kinetics'
     case, model = [read_input_json((folder/f'{name}.json')) for name in ('case', 'mechanism')]
-    assembly = build_bioreactor(canonical_input(case, model), thermo_path=folder/'thermo.json')
+    assembly = build_case((case, model, folder/'thermo.json'))
     time, nutrient, biomass = _trajectory(assembly.solve(), assembly.phase, closure=='configured-kinetics')
     # S*=Ks D/(mu_max-D)=1/3 mmol/L; X*=Y(Sin-S*)=0.9667 g/L.
     assert nutrient[-1] == pytest.approx(1e-3/3., rel=2e-3)
@@ -141,7 +140,7 @@ def test_monod_washout_above_growth_threshold(tmp_path, closure):
         Biological implementation.
     """
     case, model, path = continuous_inputs(tmp_path, dilution=0.6, closure=closure)
-    assembly = build_bioreactor(canonical_input(case, model), thermo_path=path)
+    assembly = build_case((case, model, path))
     time, nutrient, biomass = _trajectory(assembly.solve(), assembly.phase, closure=='configured-kinetics')
     assert biomass[-1] < 1e-10  # [kgDW]; six orders below initial inoculum
     assert nutrient[-1] == pytest.approx(0.01, abs=2e-9)  # [mol]
@@ -160,7 +159,7 @@ def test_pathway_sterile_initial_state_has_no_spontaneous_growth(tmp_path):
     case, model, path = continuous_inputs(tmp_path)
     model['state']['biomass_kg'] = 0.  # [kgDW]
     case['operation']['runtime']['value'] = 1.  # [h]
-    assembly = build_bioreactor(canonical_input(case, model), thermo_path=path)
+    assembly = build_case((case, model, path))
     history = assembly.solve()[0]
     np.testing.assert_array_equal(history.biomass_kg_liquid0, 0.)
     assert assembly.mechanism.last_solution is None
@@ -180,7 +179,7 @@ def test_fixed_step_reserves_substrate_for_outlet_before_pathway_uptake(tmp_path
     case['numerics'].update(backend='fixed-step', step={'unit': 'h', 'value': 1.})
     model['state']['species']['amounts']['nutrient'] = 1e-4  # [mol]
     model['parameters']['rates']['uptake']['nutrient'] = 100.  # [mol/(kgDW h)]; availability binds
-    assembly = build_bioreactor(canonical_input(case, model), thermo_path=path)
+    assembly = build_case((case, model, path))
     history = assembly.solve()[0]
     nutrient_index = assembly.phase.name_species.index('nutrient')
     np.testing.assert_allclose(history.vessel_vol, .001, atol=1e-14, rtol=1e-9)
@@ -205,7 +204,7 @@ def test_flow_changes_stop_and_multiple_inlets_follow_native_volume_balance(tmp_
     events.extend([dict(events[0], time=1., inlet='b', volume_l_h=.2),
                    {'event_type': 'flow', 'time': 3., 'inlet': 'a', 'volume_l_h': 0.},
                    {'event_type': 'flow', 'time': 3., 'inlet': 'b', 'volume_l_h': 0.}])
-    assembly = build_bioreactor(canonical_input(case, model), thermo_path=path)
+    assembly = build_case((case, model, path))
     histories = assembly.solve()
     time, _, biomass = _trajectory(histories, assembly.phase, False)
     exposure = .1*np.minimum(time,1.)+.3*np.clip(time-1.,0.,2.)  # [-]; integral D dt
@@ -224,7 +223,7 @@ def test_native_rhs_callback_does_not_alias_previous_derivative(tmp_path):
     """
     from PharmaPy.IntegratorBackends import _inventory_rates
     case, model, path = continuous_inputs(tmp_path, growth=False)
-    assembly = build_bioreactor(canonical_input(case, model), thermo_path=path)
+    assembly = build_case((case, model, path))
     assembly._set_inlet(assembly.events[0])
     unit = assembly.unit
     unit.compile_structure()
@@ -261,7 +260,7 @@ def test_reconciliation_outlet_advects_material_states_but_not_exposure(basis):
     case['operation']['runtime'] = {'unit': 'h', 'value': 1.}
     model['recipes'][case['recipe']['name']] = []
     model['state']['product_g'] = 0.2  # [g]; nonzero withdrawal sentinel
-    a = build_bioreactor(canonical_input(case, model), thermo_path=thermo)
+    a = build_case((case, model, thermo))
     # Feed exactly matches phase species; it contains no mechanism-owned biomass/product.
     concentrations = dict(zip(a.phase.name_species,a.phase.mole_conc*1000.))  # [mmol/L]
     concentrations.pop(a.carrier_species)
@@ -296,7 +295,7 @@ def test_continuous_native_assimulo_preserves_dilution(tmp_path):
     from PharmaPy.IntegratorBackends import AssimuloBackend
     case,model,path=continuous_inputs(tmp_path,growth=False)
     case['operation']['runtime']['value']=2.  # [h]
-    a=build_bioreactor(canonical_input(case, model), thermo_path=path)
+    a=build_case((case, model, path))
     a.unit.integrator=AssimuloBackend({'rtol':1e-9,'atol':1e-12})
     history=a.solve()[0]
     np.testing.assert_allclose(np.asarray(history.biomass_kg_liquid0).reshape(-1),
@@ -313,7 +312,7 @@ def test_native_volume_continuous_mode_keeps_native_density_policy(tmp_path):
     """
     case,model,path=continuous_inputs(tmp_path,closure='configured-kinetics',growth=False)
     case['operation'].update(volume_policy='native',runtime={'unit':'h','value':2.})
-    a=build_bioreactor(canonical_input(case, model), thermo_path=path)
+    a=build_case((case, model, path))
     history=a.solve()[0]
     np.testing.assert_allclose(history.vessel_vol,.001,rtol=1e-9,atol=1e-14)
     np.testing.assert_allclose(history.mass_j_liquid0[:, list(a.phase.name_species).index('biomass')],
@@ -334,7 +333,7 @@ def test_declared_feed_density_preserves_volume_and_mass_balance(tmp_path, densi
     case, model, path = continuous_inputs(tmp_path, growth=False)
     case['operation']['runtime']['value'] = 2.  # [h]
     model['recipes']['batch'][0]['density_kg_l'] = density
-    a = build_bioreactor(canonical_input(case, model), thermo_path=path)
+    a = build_case((case, model, path))
     history = a.solve()[0]
     expected_mass = density+(1.-density)*np.exp(-.1*history.time/3600.)  # [kg]
     np.testing.assert_allclose(history.mass_j_liquid0.sum(axis=1), expected_mass,
@@ -351,12 +350,12 @@ def test_continuous_tolerance_and_maximum_step_refinement(tmp_path):
         Temporary inputs.
     """
     case, model, path = continuous_inputs(tmp_path)
-    baseline = build_bioreactor(canonical_input(case, model), thermo_path=path)
+    baseline = build_case((case, model, path))
     _, nutrient, biomass = _trajectory(baseline.solve(), baseline.phase, False)
     case['numerics']['relative_tolerance'] = 1e-10  # [-]; tenfold refinement
     case['numerics']['absolute_tolerance'] = 1e-13  # [native solver units]
     case['numerics']['maximum_step']['value'] = 150.  # [s]; half the original maximum
-    refined = build_bioreactor(canonical_input(case, model), thermo_path=path)
+    refined = build_case((case, model, path))
     _, other_nutrient, other_biomass = _trajectory(refined.solve(), refined.phase, False)
     np.testing.assert_allclose(other_nutrient, nutrient, rtol=2e-6, atol=1e-10)
     np.testing.assert_allclose(other_biomass, biomass, rtol=2e-6, atol=1e-12)
@@ -374,7 +373,7 @@ def test_fixed_step_overdraw_reports_infeasibility(tmp_path):
     case['operation']['runtime']['value'] = 1.  # [h]; D dt=2 exceeds the available cells
     case['numerics'] = dict.fromkeys(case['numerics'])
     case['numerics'].update(backend='fixed-step', step={'unit': 'h', 'value': 1.})
-    a = build_bioreactor(canonical_input(case, model), thermo_path=path)
+    a = build_case((case, model, path))
     with pytest.raises(RuntimeError, match='fixed-step propagation violated a nonnegative inventory constraint'):
         a.solve()
 
@@ -391,7 +390,7 @@ def test_washout_threshold_uses_growth_at_feed_concentration(tmp_path, closure):
         Biological implementation.
     """
     case, model, path = continuous_inputs(tmp_path, dilution=.38, closure=closure)
-    a = build_bioreactor(canonical_input(case, model), thermo_path=path)
+    a = build_case((case, model, path))
     a._set_inlet(a.events[0])
     a.unit.compile_structure()
     states = a.unit.create_solver_init_states()
@@ -421,7 +420,7 @@ def test_fixed_step_dilution_converges_with_step_refinement(tmp_path):
         case['operation']['runtime']['value'] = 4.  # [h]
         case['numerics'] = dict.fromkeys(case['numerics'])
         case['numerics'].update(backend='fixed-step', step={'unit': 'h', 'value': step})
-        a = build_bioreactor(canonical_input(case, model), thermo_path=path)
+        a = build_case((case, model, path))
         final = np.asarray(a.solve()[0].biomass_kg_liquid0[-1]).item()  # [kgDW]
         assert final == pytest.approx(1e-4*(1.-.1*step)**round(4./step), rel=1e-9)
         errors.append(abs(final-1e-4*np.exp(-.4)))
@@ -442,7 +441,7 @@ def test_reconciliation_reserves_outlet_before_inventory_projection():
     model['recipes']['benchmark'] = [{'event_type':'flow','time':{'unit':'day','value':0.},
         'volume_flow':{'unit':'L/day','value':100.}, 'concentrations':{'unit':'mmol/L','values':{}},
         'density':{'unit':'kg/L','value':1.}, 'composition':'nutrient-free'}]
-    a = build_bioreactor(canonical_input(case, model), thermo_path=folder/'thermo.json')
+    a = build_case((case, model, folder/'thermo.json'))
     a._set_inlet(a.events[0])
     a.unit.compile_structure()
     states = a.unit.create_solver_init_states()
@@ -473,7 +472,7 @@ def test_reconciliation_continuous_inventory_and_product_solution():
     model['recipes']['benchmark'] = [{'event_type':'flow','time':{'unit':'h','value':0.},
         'volume_flow':{'unit':'L/h','value':.1}, 'concentrations':{'unit':'mmol/L','values':{}},
         'density':{'unit':'kg/L','value':1.}, 'composition':'nutrient-free'}]
-    a = build_bioreactor(canonical_input(case, model), thermo_path=folder/'thermo.json')
+    a = build_case((case, model, folder/'thermo.json'))
     history = a.solve()[0]
     time = history.time/86400.  # [day]
     decay = np.exp(-2.4*time)  # [-]

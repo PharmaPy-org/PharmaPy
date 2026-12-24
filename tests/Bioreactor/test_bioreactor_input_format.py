@@ -1,6 +1,6 @@
 """The shared forward template preserves native model inputs and behavior."""
 
-from .input_helpers import canonical_input, read_input_json
+from .input_helpers import build_case, canonical_input, input_sections, read_input_json
 
 
 import json
@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from PharmaPy.Bioreactors import build_bioreactor
+from PharmaPy.Bioreactors import BioreactorUnitConverter, build_bioreactor
 from PharmaPy.Bioreactors.input_format import normalize_forward_inputs
 from PharmaPy.Bioreactors.construction import _apply_material_event
 
@@ -18,6 +18,15 @@ from PharmaPy.Bioreactors.construction import _apply_material_event
 ROOT = Path(__file__).parents[2]
 EXAMPLES = ROOT / "examples/bioreactors"
 NAMES = ("batch_ecoli_dfba", "synthetic_culture", "generic_batch", "generic_fed_batch")
+CULTURE_THERMO = Path(__file__).parent / 'fixtures/synthetic_culture/inputs/thermo.json'
+INPUTS = tuple(EXAMPLES / folder / 'mechanism.json' for folder in (
+    'generic_batch/inputs', 'generic_fed_batch/inputs',
+    'generic_chemostat/inputs', 'generic_chemostat/inputs/kinetics',
+    'batch_ecoli_dfba/inputs',
+    'ecoli_ye_fed_batch/reconciliation/inputs',
+    'ecoli_ye_fed_batch/reconciliation/inputs/F11',
+    'Doyle_Exercise_4_15/inputs',
+))
 
 
 
@@ -70,7 +79,7 @@ def _explicit_culture_inputs():
 # Public-path regressions, independent balances, and failure qualification.
 def test_reported_temperature_and_stock_feed_material_balance():
     case, definition, thermo = _load("synthetic_culture")
-    assembly = build_bioreactor(canonical_input(case, definition), thermo_path=Path(__file__).parent / "fixtures/synthetic_culture/inputs/thermo.json")
+    assembly = build_case((case, definition, CULTURE_THERMO))
     phase = assembly.phase
     assert phase.temp == 298.15
     event = next(e for e in assembly.events if e["event_type"] == "stock_to_target")
@@ -95,7 +104,7 @@ def test_reported_temperature_and_stock_feed_material_balance():
 @pytest.mark.parametrize("stock", [0., 1., -1., float("nan"), 1e9])
 def test_invalid_stock_is_rejected_without_changing_inventory(stock):
     case, definition, _ = _load("synthetic_culture")
-    assembly = build_bioreactor(canonical_input(case, definition), thermo_path=Path(__file__).parent / "fixtures/synthetic_culture/inputs/thermo.json")
+    assembly = build_case((case, definition, CULTURE_THERMO))
     event = deepcopy(next(e for e in assembly.events if e["event_type"] == "stock_to_target"))
     event["concentrations_mmol_l"]["nutrient"] = stock
     before = np.asarray(assembly.phase.mass_j).copy()
@@ -152,7 +161,7 @@ def test_standard_inputs_preserve_ownership_and_reject_compiled_reentry(name):
     before = deepcopy((case, definition))
     legacy_case, legacy_definition = normalize_forward_inputs(canonical_input(case, definition))
     thermo = (Path(__file__).parent / 'fixtures' if name == 'synthetic_culture' else EXAMPLES) / name / "inputs/thermo.json"
-    current = build_bioreactor(canonical_input(case, definition), thermo_path=thermo)
+    current = build_case((case, definition, thermo))
     with pytest.raises(ValueError, match='alone'):
         build_bioreactor(legacy_case, legacy_definition, thermo)
     assert (case, definition) == before
@@ -202,7 +211,7 @@ def test_species_pathway_and_parameter_names_remain_user_defined(tmp_path):
     thermo["user_substrate"] = thermo.pop("nutrient")
     path = tmp_path / "thermo.json"
     path.write_text(json.dumps(thermo))
-    assembly = build_bioreactor(canonical_input(case, definition), thermo_path=path)
+    assembly = build_case((case, definition, path))
     result = assembly.solve(verbose=False)[-1]
     # [kgDW]: initial 1e-4 kgDW, capacity 2 mol/(kgDW h), 10 mol/kgDW and 6 h.
     expected = 0.0001 * np.exp(2.0 / 10.0 * 6.0)
@@ -224,7 +233,7 @@ def test_feed_completeness_and_strict_mode(status, values, complete):
     event['composition'] = status
     event['concentrations']['values'] = values
     case['recipe']['require_complete_inputs'] = True
-    assembly = build_bioreactor(canonical_input(case, definition), thermo_path=EXAMPLES / 'generic_fed_batch/inputs/thermo.json')
+    assembly = build_case((case, definition, EXAMPLES / 'generic_fed_batch/inputs/thermo.json'))
     assert (assembly.input_audit()['feed_composition'] == 'COMPLETE') is complete
     if not complete:
         before = assembly.phase.mass_j.copy()
@@ -241,12 +250,12 @@ def test_inconsistent_feed_declarations_rejected(status, values):
     event = next(iter(definition['recipes'].values()))[0]
     event.update(composition=status, concentrations_mmol_l=values)
     with pytest.raises(ValueError):
-        build_bioreactor(canonical_input(case, definition), thermo_path=EXAMPLES / 'generic_fed_batch/inputs/thermo.json')
+        build_case((case, definition, EXAMPLES / 'generic_fed_batch/inputs/thermo.json'))
 
 
 def test_legacy_unknown_feed_preserves_exact_material_increment():
     case, definition, _ = _load('generic_fed_batch')
-    assembly = build_bioreactor(canonical_input(case, definition), thermo_path=EXAMPLES / 'generic_fed_batch/inputs/thermo.json')
+    assembly = build_case((case, definition, EXAMPLES / 'generic_fed_batch/inputs/thermo.json'))
     event = deepcopy(assembly.events[0])
     event.pop('composition', None)
     initial = assembly.phase.mass_j.copy()
@@ -286,23 +295,21 @@ def test_strict_completeness_rejects_additions_after_the_simulation():
     event = next(iter(definition['recipes'].values()))[0]
     event.update(time=100., composition='unknown')
     with pytest.raises(ValueError, match='runtime|horizon'):
-        build_bioreactor(canonical_input(case, definition),
-                        thermo_path=EXAMPLES / 'generic_fed_batch/inputs/thermo.json')
+        build_case((case, definition, EXAMPLES / 'generic_fed_batch/inputs/thermo.json'))
 
 
 def test_strict_supplied_feed_preserves_forward_solution():
     case, definition, _ = _load('generic_fed_batch')
     thermo = EXAMPLES / 'generic_fed_batch/inputs/thermo.json'
-    expected = build_bioreactor(canonical_input(case, definition), thermo_path=thermo).solve(verbose=False)
+    expected = build_case((case, definition, thermo)).solve(verbose=False)
     case['recipe']['require_complete_inputs'] = True
-    actual = build_bioreactor(canonical_input(case, definition), thermo_path=thermo).solve(verbose=False)
+    actual = build_case((case, definition, thermo)).solve(verbose=False)
     for reference, result in zip(expected, actual):
         np.testing.assert_array_equal(result.mass_j_liquid0, reference.mass_j_liquid0)
         np.testing.assert_array_equal(result.biomass_kg_liquid0, reference.biomass_kg_liquid0)
 
 
 def test_explicit_flux_basis_preserves_equivalent_legacy_sources():
-    from PharmaPy.Bioreactors import BioreactorUnitConverter
     case, explicit, _ = _load('synthetic_culture')
     case['operation']['runtime']['value'] = .025
     explicit['recipes'] = {case['recipe']['name']: []}
@@ -314,9 +321,9 @@ def test_explicit_flux_basis_preserves_equivalent_legacy_sources():
         cell_flux_to_mmol=units.exchange_scale, growth_flux_to_per_day=units.growth_scale,
         cell_product_scale=units.product_scale)
     legacy['model']['kinetics']['product_mapping']['molecular_weight_g_mol'] = units.product_mass
-    thermo = Path(__file__).parent / 'fixtures/synthetic_culture/inputs/thermo.json'
-    old = build_bioreactor(canonical_input(case, legacy), thermo_path=thermo).solve(verbose=False)[0]
-    assembly = build_bioreactor(canonical_input(case, explicit), thermo_path=thermo)
+    thermo = CULTURE_THERMO
+    old = build_case((case, legacy, thermo)).solve(verbose=False)[0]
+    assembly = build_case((case, explicit, thermo))
     new = assembly.solve(verbose=False)[0]
     for name in ('mass_j_liquid0', 'viable_cells_million_liquid0', 'product_g_liquid0'):
         np.testing.assert_allclose(getattr(new, name), getattr(old, name), rtol=1e-8, atol=1e-12)
@@ -328,11 +335,11 @@ def test_explicit_flux_basis_preserves_equivalent_legacy_sources():
     ('pmol', .1), ('pmol-C', .025), ('pg', .001)])
 def test_product_basis_changes_only_the_declared_mass_conversion(amount, mass_factor):
     case, definition = _explicit_culture_inputs()
-    thermo = Path(__file__).parent / 'fixtures/synthetic_culture/inputs/thermo.json'
-    reference = build_bioreactor(canonical_input(case, definition), thermo_path=thermo).solve(verbose=False)[0]
+    thermo = CULTURE_THERMO
+    reference = build_case((case, definition, thermo)).solve(verbose=False)[0]
     definition['model']['kinetics']['flux_basis']['product']['amount_unit'] = amount
     definition['rate_provider']['output_units']['product'] = f'{amount}/(10^6 cell day)'
-    assembly = build_bioreactor(canonical_input(case, definition), thermo_path=thermo)
+    assembly = build_case((case, definition, thermo))
     result = assembly.solve(verbose=False)[0]
     np.testing.assert_array_equal(result.mass_j_liquid0, reference.mass_j_liquid0)
     np.testing.assert_allclose(result.product_g_liquid0, reference.product_g_liquid0 * mass_factor / 100., rtol=1e-12)
@@ -357,11 +364,10 @@ def test_invalid_flux_basis_is_rejected(change):
     else:
         kinetics['flux_basis']['product']['normalization'] = 'cell'
     with pytest.raises(ValueError):
-        build_bioreactor(canonical_input(case, definition), thermo_path=Path(__file__).parent / 'fixtures/synthetic_culture/inputs/thermo.json').solve(verbose=False)
+        build_case((case, definition, CULTURE_THERMO)).solve(verbose=False)
 
 
 def test_rate_basis_normalization_and_growth_content():
-    from PharmaPy.Bioreactors import BioreactorUnitConverter
     _rate_basis = BioreactorUnitConverter.rate_basis
     # 1 unit/(gDW h) with 0.2 gDW per million cells = 4.8 units/(million cells day).
     declaration = dict(amount_unit='mmol', normalization='gDW', time_unit='h', biomass_g_per_million_cells=.2)
@@ -389,7 +395,7 @@ def test_compiled_pathway_provider_preserves_parameters_without_public_reentry()
         "type": "rule-graph", "identifier": "constant-capacity",
         "output_units": {"capacity": "mol/(kgDW h)"}}
     original = deepcopy((case, definition))
-    baseline = build_bioreactor(canonical_input(case, definition), thermo_path=thermo)
+    baseline = build_case((case, definition, thermo))
     normalized_case, normalized_definition = normalize_forward_inputs(canonical_input(case, definition))
     assert "parameters" not in normalized_definition
     assert normalized_definition["model"]["parameters"]["rates.maximum_uptake"] == 2.0
@@ -400,3 +406,66 @@ def test_compiled_pathway_provider_preserves_parameters_without_public_reentry()
     assert histories
     assert (case, definition) == original
     assert (normalized_case, normalized_definition) == normalized_original
+
+
+# Compare reordered and recombined declarations through the public builder.
+@pytest.mark.parametrize('path', INPUTS, ids=[str(path.relative_to(EXAMPLES)) for path in INPUTS])
+def test_reordered_sections_build_identical_native_objects(path):
+    """Preserve native construction and input ownership in both input layouts.
+
+    Parameters
+    ----------
+    path : Path
+        Existing combined process input, including its declared physical units.
+    """
+    document = json.loads(path.read_text())
+    original = deepcopy(document)
+    case, definition = input_sections(document)
+    assert normalize_forward_inputs(document) == normalize_forward_inputs(canonical_input(case, definition))
+    # Variants intentionally share the nearest parent thermodynamic definition.
+    thermo = next(candidate for parent in path.parents
+                  for candidate in (parent/'thermo.json', parent/'inputs/thermo.json')
+                  if candidate.exists())
+    combined = build_bioreactor(canonical_input(document), thermo_path=thermo)
+    separate = build_case((case, definition, thermo))
+    assert type(combined.unit) is type(separate.unit)
+    np.testing.assert_array_equal(combined.phase.mass_j, separate.phase.mass_j)
+    np.testing.assert_array_equal(combined.time_grid, separate.time_grid)
+    assert combined.events == separate.events
+    assert document == original
+    BioreactorUnitConverter.from_inputs(path)
+
+
+@pytest.mark.parametrize('name', ['generic_batch', 'generic_fed_batch', 'generic_chemostat'])
+def test_recombined_sections_preserve_histories(name):
+    folder = EXAMPLES/name/'inputs'
+    document = json.loads((folder/'mechanism.json').read_text())
+    case, definition = input_sections(document)
+    combined = build_bioreactor(canonical_input(document), thermo_path=folder/'thermo.json').solve()
+    separate = build_case((case, definition, folder/'thermo.json')).solve()
+    assert len(combined) == len(separate)
+    for actual, expected in zip(combined, separate):
+        for field in ('time', 'mass_j_liquid0', 'vessel_vol'):
+            np.testing.assert_array_equal(getattr(actual, field), getattr(expected, field))
+
+
+@pytest.mark.parametrize('field', ['operation', 'numerical'])
+def test_missing_combined_sections_are_rejected(field):
+    document = json.loads((EXAMPLES/'generic_batch/inputs/mechanism.json').read_text())
+    del document[field]
+    with pytest.raises(ValueError, match='combined input'):
+        normalize_forward_inputs(document)
+
+
+def test_combined_configuration_has_no_silent_precedence():
+    """Reject competing input forms and preserve order-independent declarations."""
+    document = json.loads((EXAMPLES/'generic_batch/inputs/mechanism.json').read_text())
+    case, _ = input_sections(document)
+    with pytest.raises(ValueError, match='alone'):
+        normalize_forward_inputs(case, document)
+    for key, value in [('numerics', {}), ('biology', {})]:
+        invalid = dict(document, **{key: value})
+        with pytest.raises(ValueError, match='unsupported'):
+            normalize_forward_inputs(invalid)
+    shuffled = dict(reversed(list(document.items())))
+    assert normalize_forward_inputs(shuffled) == normalize_forward_inputs(document)
