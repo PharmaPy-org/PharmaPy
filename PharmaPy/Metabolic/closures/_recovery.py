@@ -192,8 +192,8 @@ def _objective_gap(matrix, lower, upper, terms, inequality, capacity, flux):
     quadratic = [Fraction(0) for _ in lower]  # [1/(declared flux unit)^2]
     linear = quadratic.copy()  # [1/declared flux unit]
     constant = Fraction(0)  # [-]
-    for i in terms.internal_positions:
-        quadratic[i] += 1 / F(terms.internal_scale)**2
+    for i, scale_i in zip(terms.internal_positions, terms.internal_scale):
+        quadratic[i] += 1 / F(scale_i)**2
     for i, value, scale_i in zip(terms.target_positions, terms.target_values, terms.target_scales):
         weight = 1 / F(scale_i)**2  # [1/(declared target flux unit)^2]
         quadratic[i] += weight
