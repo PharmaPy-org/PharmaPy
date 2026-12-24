@@ -1,8 +1,10 @@
-"""Optional accepted-flux responses preserve the native population balances."""
+"""Population declarations, initial inventories and accepted-flux responses."""
 
 from .input_helpers import build_case
 
 from copy import deepcopy
+import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -10,6 +12,11 @@ import pytest
 from .test_bioreactor_qualification import network_load as load
 from .test_bioreactor_rate_providers import _definition, _snapshot, _rule_provider
 from PharmaPy.Bioreactors.rate_providers import build_rate_provider
+from PharmaPy.Bioreactors import build_bioreactor
+from PharmaPy.Bioreactors.input_format import normalize_forward_inputs
+from PharmaPy.Bioreactors.culture import CultureModelDefinition, CultureSnapshot, evaluate_rule_graph
+
+FIXTURE = Path(__file__).parent / 'fixtures/synthetic_culture/inputs/mechanism.json'
 
 
 # Real fixture construction and independent qualification helpers.
@@ -55,6 +62,27 @@ def response():
     """
     return {'op':'multiply','args':[.2,{'op':'maximum','args':[0.,
         {'op':'subtract','args':[2.,{'accepted_flux':'ua'}]}]}]}
+
+
+# The supplied synthetic fixture defines constant growth and death coefficients.
+def test_population_model_preserves_declared_graph_and_initial_inventory():
+    declaration = json.loads(FIXTURE.read_text())
+    _, normalized = normalize_forward_inputs(declaration)
+    mapping = dict(normalized['model'], parameters=normalized['parameters'])
+    model = CultureModelDefinition.from_mapping(mapping)
+    assert model.extracellular_species == tuple(mapping['extracellular_species'])
+    assert dict(model.parameters) == normalized['parameters']
+    assert normalized['state']['viable_cells_million'] == 1.  # [10^6 cell], fixture initial viable population
+    snapshot = CultureSnapshot({'nutrient': 10.}, 1., 1., 0., 0., 0.)  # [mmol/L], [L], [10^6 cell], [10^6 cell], [g], [10^6 cell day/mL]
+    result = evaluate_rule_graph(model, snapshot, {})
+    assert result[model.kinetic_outputs['growth']] == model.parameters['rates.growth']  # [1/day], declared constant-rate fixture
+
+
+def test_boolean_initial_population_is_rejected():
+    case = json.loads(FIXTURE.read_text())
+    case['state']['dead_cells_million'] = False
+    with pytest.raises(ValueError, match='dead_cells_million'):
+        build_bioreactor(case, thermo_path=FIXTURE.with_name('thermo.json'))
 
 
 # Public-path regressions, independent balances, and failure qualification.
