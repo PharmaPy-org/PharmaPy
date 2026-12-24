@@ -214,8 +214,8 @@ Their `within_observed_supersaturation_envelope` entries for `repeat_d_with_mid_
 and `cool_seed_fast_ramp` are therefore `true`, where the current script gives
 `false`, and they hold no undercooling. Their fits and gains are unaffected.
 
-This section delivers the ranking and its limits. The choice of one run to carry
-out remains open on #360.
+This section delivers the ranking and its limits. The next section proposes one run
+to carry out for #360.
 
 All covariance, profile, and D-optimal forecasts are local, conditional on the
 fixed seed description, recovered working solubility, `n = 2.6`, and independent
@@ -223,3 +223,88 @@ error weights; strong lag-1 autocorrelation (`0.68–0.92`) in the 5-min average
 concentration residuals means true intervals are wider and experimental
 confirmation is required before treating predicted gains as realized precision.
 This workflow contributes to #351, #352, #355, #358, #359, #360, and #370.
+
+### Next run for the nucleation limit
+
+The fit of runs A and D leaves nucleation with an upper limit only.
+`examples/pat/hexamine_design.py` asks which run would lower that limit. It reads
+the growth fit, the limit and the residual correlations from the published
+records and goes beyond the ranking above in three ways:
+
+- **Correlated concentration errors.** The concentration samples of a run get a
+  first-order autoregressive covariance, for the fitted runs and the candidate
+  alike. Each score is given three times: for independent errors and for the
+  lag-1 residual correlation of run A and of run D.
+- **The metastable zone as a limit.** A plan counts as feasible only when its
+  predicted peak undercooling stays below 5 K, the lower end of the zone in the
+  table above. Assumption: this unseeded limit also bounds a seeded run. The
+  measured concentrations of runs A to E peak at 3.0 to 4.5 K of undercooling.
+- **A forecast for the nucleation limit.** The added rise of the profile
+  objective at today's nominal 95 % limit on `J_ref`, if the run were made and
+  nucleation were in fact negligible. The objective rises 1.92 there today, so a
+  plan that adds about 1 would move the limit down, and a plan that adds 0.05
+  would leave it where it is.
+
+```bash
+pixi run -e assimulo python -m examples.pat.hexamine_design --seed lognormal --scan
+```
+
+`--scan` adds 20 sieved-seed plans to the five candidates: 0.5, 1, 2 and 3 g of
+seed at 0.15 to 0.45 C/min, seeded at 40 C, with one product size sample. A scan
+takes about 5 min. The scores below are for independent errors / the correlation
+of run A / the correlation of run D.
+
+`--seed lognormal` (correlations 0.68 and 0.91):
+
+| Plan | Seed [g] | Cooling [C/min] | Peak undercooling [K] | Growth gain [-] | Added rise at the limit [-] |
+| --- | --- | --- | --- | --- | --- |
+| `seed_0.5g_cool_0.15` | 0.5 | 0.15 | 3.7 | 1.08 / 0.98 / 0.78 | 1.24 / 0.91 / 0.87 |
+| `seed_0.5g_cool_0.2` | 0.5 | 0.20 | 4.3 | 1.16 / 1.09 / 0.95 | 1.67 / 1.10 / 1.03 |
+| `seed_0.5g_cool_0.3` | 0.5 | 0.30 | 5.4, not feasible | 1.50 / 1.46 / 1.44 | 2.24 / 1.39 / 1.32 |
+| `low_seed_fast_cool` | 0.5 | 0.45 | 6.7, not feasible | 1.96 / 1.99 / 2.14 | 2.42 / 1.59 / 1.63 |
+| `cool_seed_fast_ramp` (seeded at 38 C) | 1.0 | 0.40 | 4.6 | 0.78 / 0.86 / 1.01 | 0.15 / 0.08 / 0.09 |
+| `repeat_d_with_mid_size` | 1.0 | 0.30 | 4.2 | 0.80 / 0.85 / 0.92 | 0.09 / 0.06 / 0.06 |
+| `baseline_repeat_a` | 1.0 | 0.20 | 3.3 | 0.75 / 0.72 / 0.66 | 0.05 / 0.04 / 0.04 |
+| `high_seed_slow_cool` | 3.0 | 0.15 | 1.7 | 0.92 / 0.77 / 0.52 | 0.06 / 0.01 / 0.01 |
+
+`--seed measured` (correlations 0.73 and 0.92):
+
+| Plan | Seed [g] | Cooling [C/min] | Peak undercooling [K] | Growth gain [-] | Added rise at the limit [-] |
+| --- | --- | --- | --- | --- | --- |
+| `seed_0.5g_cool_0.15` | 0.5 | 0.15 | 3.6 | 1.08 / 0.95 / 0.75 | 0.20 / 0.11 / 0.10 |
+| `seed_0.5g_cool_0.2` | 0.5 | 0.20 | 4.2 | 1.13 / 1.04 / 0.92 | 0.28 / 0.14 / 0.13 |
+| `seed_0.5g_cool_0.3` | 0.5 | 0.30 | 5.2, not feasible | 1.39 / 1.37 / 1.40 | 0.39 / 0.18 / 0.17 |
+| `low_seed_fast_cool` | 0.5 | 0.45 | 6.4, not feasible | 1.78 / 1.88 / 2.10 | 0.44 / 0.22 / 0.24 |
+| `cool_seed_fast_ramp` (seeded at 38 C) | 1.0 | 0.40 | 4.4 | 0.75 / 0.84 / 0.99 | 0.04 / 0.01 / 0.02 |
+| `repeat_d_with_mid_size` | 1.0 | 0.30 | 4.1 | 0.79 / 0.85 / 0.93 | 0.02 / 0.01 / 0.01 |
+| `baseline_repeat_a` | 1.0 | 0.20 | 3.3 | 0.76 / 0.72 / 0.66 | 0.01 / 0.01 / 0.01 |
+| `high_seed_slow_cool` | 3.0 | 0.15 | 1.9 | 0.92 / 0.73 / 0.51 | 0.02 / 0.00 / 0.00 |
+
+**Recommended run:** 0.5 g of sieved seed added at 40 C, a 35 min hold, cooling
+at 0.20 C/min to 7 C (the program of run A with half the seed), concentration
+every 5 min, and the size distributions of the seed and of the product measured.
+It is the feasible plan with the largest added rise for both seed descriptions.
+
+What the scan shows:
+
+- The nucleation information comes from the low seed mass, not from the fast
+  cooling. Every plan with 1 g of seed or more adds 0.15 or less (0.04 or less
+  with the measured seed), at any cooling rate.
+- With 0.5 g of seed, cooling faster than 0.20 C/min adds more but takes the
+  predicted undercooling past 5 K. `low_seed_fast_cool`, first in the growth
+  ranking, is one of those plans.
+- The product size carries most of the forecast. Without the size sample the
+  recommended run adds 0.73 / 0.16 / 0.09 with the lognormal seed. The model
+  predicts a product of 537 um without nucleation and 489 um at the limit, a
+  difference larger than the assumed size uncertainty of 35 um.
+- With the measured seed the recommended run adds 0.13 to 0.28 only, so the
+  limit would barely move. The forecast depends on the seed description more
+  than on the plan, which is why the seed of the run has to be measured.
+
+Limits: these are forecasts, local to the fit and not confirmed by an
+experiment. Today's limit and its rise of 1.92 are those of the published
+profile, which assumes independent errors; only the added rise is recomputed
+with correlated errors. 0.5 g is half the smallest seed mass of the paper's
+runs (1 and 3 g). The first-order autoregressive errors rest on the residuals of two runs,
+and the 5 K limit on unseeded turbidity tests at one cooling rate. The size
+uncertainty of 35 um and `n = 2.6` are those of the fit.
