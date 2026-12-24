@@ -5,6 +5,7 @@ import copy
 import json
 from pathlib import Path
 
+import pytest
 import numpy as np
 
 from PharmaPy.Bioreactors import PathwayMetabolism, build_bioreactor
@@ -343,22 +344,45 @@ def test_inventory_constraint_couples_growth_to_resource_exposure():
     np.testing.assert_allclose(availability.jacobian(flux), numerical, rtol=1e-8)
 
 
-def test_closed_uptake_audit_detects_resource_free_production():
-    from PharmaPy.Metabolic import MetabolicNetworkDefinition, ReactionDefinition
-    feed = ReactionDefinition('feed', {'A': 1.}, 0., 10.)
-    export = ReactionDefinition('export', {'B': -1.}, 0., 10.)
-    balanced = ReactionDefinition('convert', {'A': -1., 'B': 1.}, 0., 10.)
-    source = ReactionDefinition('source', {'B': 1.}, 0., 10.)
+# Change one balance row or the common flux basis without changing feasibility.
+@pytest.mark.parametrize("row, cap", [(1., 10.), (1.e-12, 10.), (1., 1.e-8)])
+def test_closed_uptake_audit_detects_resource_free_production(row, cap):
+    from PharmaPy.Metabolic import ReactionDefinition
+    # row [-] rescales the A balance, cap [network flux] bounds every coordinate.
+    feed = ReactionDefinition('feed', {'A': row}, 0., cap)
+    export = ReactionDefinition('export', {'B': -1.}, 0., cap)
+    balanced = ReactionDefinition('convert', {'A': -row, 'B': 1.}, 0., cap)
+    source = ReactionDefinition('source', {'B': 1.}, 0., cap)
     network = _closed_uptake_network
-    assert network([feed, export, balanced]).audit_closed_uptake()['status'] == 'PASS'
+    closed = network([feed, export, balanced]).audit_closed_uptake()
+    assert closed['status'] == 'PASS'
+    assert closed['maximum_exports']['export'] == pytest.approx(0., abs=0.)
     audit = network([feed, export, balanced, source]).audit_closed_uptake()
     assert audit['status'] == 'FAIL'
-    assert audit['maximum_exports']['export'] == 10.
+    assert audit['maximum_exports']['export'] == pytest.approx(cap, abs=0.)
     for roles in ({'missing': 'tracked'}, {'feed': 'invented'}):
         with np.testing.assert_raises(ValueError):
             network([feed, export, balanced], exchange_roles=roles)
     with np.testing.assert_raises(ValueError):
         network([feed, export, balanced], representation='invented')
+
+
+def test_closed_uptake_never_accepts_a_dropped_balance_coefficient():
+    from PharmaPy.Metabolic import ReactionDefinition
+    # Below the LP solver's small-coefficient cutoff, the original A balance
+    # still requires zero export. A solver that retains it can prove zero.
+    small = 1.e-12  # [-] deliberately below HiGHS' default 1e-9 threshold
+    network = _closed_uptake_network([
+        ReactionDefinition('feed', {'A': 1.}, 0., 1.),
+        ReactionDefinition('convert', {'A': -small, 'B': 1.}, 0., 1.),
+        ReactionDefinition('export', {'B': -1.}, 0., 1.),
+    ])  # [network flux] unit capacities
+    report = network.audit_closed_uptake()
+    if report['status'] == 'PASS':
+        assert report['maximum_exports']['export'] == pytest.approx(0., abs=0.)
+    else:
+        assert report['status'] == 'UNRESOLVED'
+        assert 'original-unit constraints' in report['reason']
 
 
 def test_exchange_role_must_agree_with_inventory_mapping():
