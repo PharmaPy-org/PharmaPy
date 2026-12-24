@@ -153,6 +153,31 @@ def _check_flux_constraints(flux, lower, upper, matrix, capacity):
 
 
 # Validate and freeze input arrays before constructing model declarations.
+def _identifier_tuple(values, name: str) -> tuple:
+    """Freeze an ordered collection without splitting a single identifier.
+
+    Parameters
+    ----------
+    values : iterable
+        State or pathway identifiers.
+    name : str
+        Declaration field.
+
+    Returns
+    -------
+    tuple
+        Identifiers in the supplied order.
+
+    Raises
+    ------
+    ValueError
+        The field is scalar or unordered.
+    """
+    if isinstance(values, (str, bytes, Mapping, set, frozenset)) or not hasattr(values, '__iter__'):
+        raise ValueError(f"{name} must be an ordered collection of identifiers.")
+    return tuple(values)
+
+
 def _reject_booleans(values, name: str) -> None:
     """Reject logical values before numeric conversion loses their type.
 
@@ -307,8 +332,8 @@ class PathwayModelDefinition:
             parameters, tolerance or problem name are invalid; the secondary policy
             is malformed; or a rule references unknown names.
         """
-        states = tuple(str(item) for item in self.state_ids)
-        pathways = tuple(str(item) for item in self.pathway_ids)
+        states = tuple(map(str, _identifier_tuple(self.state_ids, "state_ids")))
+        pathways = tuple(map(str, _identifier_tuple(self.pathway_ids, "pathway_ids")))
         if (
             not states
             or len(states) != len(set(states))
@@ -352,7 +377,7 @@ class PathwayModelDefinition:
             MappingProxyType(dict(item)) for item in self.uptake_constraints
         ))
         object.__setattr__(self, "pathway_bound_rules", tuple(
-            MappingProxyType(dict(item, pathways=tuple(item.get("pathways", ()))))
+            MappingProxyType(dict(item, pathways=_identifier_tuple(item.get("pathways", ()), "pathways")))
             for item in self.pathway_bound_rules
         ))
         secondary = self.secondary_optimization
@@ -431,7 +456,7 @@ class PathwayModelDefinition:
                 raise ValueError(f"unknown pathway bound rule {rule.get('type')!r}.")
             if rule.get("species") not in state_set:
                 raise ValueError("pathway bound rule references an unknown state.")
-            selected = tuple(rule.get("pathways", ()))
+            selected = rule["pathways"]
             if not selected or not set(selected) <= pathway_set:
                 raise ValueError("pathway bound rule references unknown pathways.")
 

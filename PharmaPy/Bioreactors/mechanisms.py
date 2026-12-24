@@ -18,6 +18,7 @@ from PharmaPy.Phases_Refactored import LiquidPhase
 from PharmaPy.Metabolic.pathways import (
     ConfiguredPathwayModel,
     PathwayModelDefinition,
+    _reject_booleans,
 )
 
 from .culture import _validate_graph
@@ -703,6 +704,7 @@ class PathwayMetabolism(Mechanism):
             definition = PathwayModelDefinition.from_mapping(definition)
         if not isinstance(definition, PathwayModelDefinition):
             raise TypeError("definition must be a PathwayModelDefinition or mapping")
+        _reject_booleans(biomass_kg, "biomass_kg")
         biomass_kg = float(biomass_kg)  # [kgDW]
         if not np.isfinite(biomass_kg) or biomass_kg < 0.0:
             raise ValueError("biomass_kg must be finite and nonnegative")
