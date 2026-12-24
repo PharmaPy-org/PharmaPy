@@ -1,11 +1,20 @@
 # Native bioreactor forward examples
 
-Each example uses one combined schema-3 process declaration; separate legacy
-case/mechanism inputs are not accepted. Each core example supplies `inputs/mechanism.json`,
-`inputs/thermo.json`, a forward `workflow.ipynb`. Running a notebook generates local CSV/PNG/SVG outputs; generated files are not distributed.
-The shared path is `build_bioreactor -> native BatchReactor/SemiBatchReactor/ContinuousReactor -> solve_unit`.
+Start with the [generic batch workbook](generic_batch/workflow.ipynb).
+Run its six steps in order. Choose the folders, load the inputs, build and
+solve the reactor, inspect the trajectory table, plot it and optionally export.
+Export replaces matching CSV, PNG and SVG files in `outputs/`.
 
-See the concise [configuration and provider guide](../../doc/online_docs/bioreactors/USER_GUIDE.md).
+Each forward run uses two files. The generic batch keeps both in `inputs/`.
+
+- [mechanism.json](generic_batch/inputs/mechanism.json) defines the initial state, operation, model and solver settings.
+- [thermo.json](generic_batch/inputs/thermo.json) supplies species properties in native phase order.
+
+`build_bioreactor` constructs a native batch, semi-batch or continuous reactor.
+`assembly.solve()` runs it through `solve_unit`. No calibration file is required.
+The yeast-extract workbooks use one mechanism per run and share the property file.
+See the [configuration guide](../../doc/online_docs/bioreactors/USER_GUIDE.md)
+and [input templates](../../doc/online_docs/bioreactors/templates/README.md).
 
 ## Three runnable input templates
 
@@ -35,12 +44,6 @@ remain small supporting examples and regression coverage from their introducing 
 | [Generic fed-batch](generic_fed_batch/README.md) | Feed events, dilution and material accounting. Synthetic reconciliation benchmarks are maintained separately in the test fixtures. |
 | [Batch E. coli](batch_ecoli_dfba/README.md) | Reduced-pathway optimization and qualitative diauxic growth reproduction. |
 | [E. Coli Yeast-Extract Fed-Batch Process](ecoli_ye_fed_batch/reconciliation/README.md) | Source-calibrated F10/F11 reproduction with continuous feed and sampling; shared source records and limitations remain in the parent folder. |
-
-Run the notebook cells in order: select folders, load/edit inputs, construct and
-solve, extract trajectories, plot, export. Change the input values using the
-[shared templates](../../doc/online_docs/bioreactors/templates/README.md).
-Core forward notebooks need no runner or verification scripts. They do not fit biological parameters or
-select experiments. Their exports overwrite the configured output paths.
 
 `operation.volume_policy` selects native mass/density volume or the declared
 working-volume basis. Pathway/reconciled auxiliary population models require
@@ -83,13 +86,8 @@ dependencies, not required by the simulator or test suite. The supplied
 SciPy and fixed-step demonstrations do not require Assimulo; using the optional
 IDA backend requires a compatible Assimulo installation separately.
 
-Retired CHO, hybridoma and duplicate demonstration folders, old campaign outputs,
-and installation/regression-refresh helpers have been removed. Generic tests use derived synthetic fixtures; captured numerical failure states
-remain under `tests/Bioreactor/fixtures` where active tests need them. Removed
-organism-specific inputs are not evidence of biological validation. Synthetic benchmark inputs and mathematical references are maintained in
-[reconciliation test fixtures](../../tests/Bioreactor/fixtures/reconciliation/README.md). The [validation ladder](../../doc/online_docs/bioreactors/USER_GUIDE.md#7-verify-before-scientific-use)
-records the qualification scope; numerical correctness does not establish general
-biological predictivity. Published figures and historical generated evidence are excluded; source citations remain.
+[Reconciliation fixtures](../../tests/Bioreactor/fixtures/reconciliation/README.md)
+provide synthetic benchmarks and their mathematical references.
 
 ## Empty optional input slots
 
@@ -102,11 +100,7 @@ without supplying invented heat-capacity or vapor-pressure coefficients.
 
 These blanks mean **not supplied**, not zero. Repopulate the corresponding
 properties before requesting energy balances, vapor-liquid calculations, or other
-property calculations that need them. No native thermodynamic functionality was
-removed. The supplied forward trajectories are unchanged by this input cleanup.
-Populated case/model values, intentional zero rates, required mappings and
-construction/validation fields remain; unused optional model sections already
-use empty objects or `null`.
+property calculations that need them.
 
 - [Direct kinetics: independently derived native mass-balance examples.](direct_kinetics/README.md)
 
