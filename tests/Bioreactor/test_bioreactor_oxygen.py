@@ -277,7 +277,7 @@ def test_accepted_flux_report_obeys_active_bound_and_preserves_states(backend):
 
 
 @pytest.mark.parametrize('leaf', ['accepted_flux', 'state', 'condition', 'parameter',
-                                  'constant', 'concentration'])
+                                  'constant', 'concentration', 'source_rate'])
 def test_report_rejects_unavailable_reference(leaf):
     config = json.loads((THERMO.parent.parent/'reconciliation/inputs/mechanism.json').read_text())
     config['model']['kinetics']['kinetic_outputs']['reported_rates']['invalid_flux'] = {

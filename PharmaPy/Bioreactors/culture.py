@@ -13,7 +13,8 @@ from .input_format import _finite_number
 _OPERANDS = {'negate': 1, 'exp': 1, 'subtract': 2, 'divide': 2, 'monod': 2,
              'greater-select': 3, 'quadratic': 4}
 _REDUCTIONS = {'add', 'multiply', 'minimum', 'maximum'}
-_LEAVES = {'ref', 'parameter', 'constant', 'concentration', 'state', 'condition', 'accepted_flux'}
+_LEAVES = {'ref', 'parameter', 'constant', 'concentration', 'state', 'condition', 'accepted_flux',
+           'source_rate'}
 
 
 # Flatten configured parameter groups without changing their values.
@@ -246,6 +247,9 @@ class CultureSnapshot:
         Integral of viable cell density [10^6 cell day/mL].
     biomass_kg : float, optional
         Dry biomass [kgDW] for biomass-basis cultures. Default 0.0.
+    temperature_k : float, optional
+        Live liquid temperature [K]. Default 298.15 K preserves standalone
+        snapshots made before thermal support.
     """
 
     concentrations_mmol_l: dict
@@ -255,6 +259,7 @@ class CultureSnapshot:
     product_g: float
     ivcd_million_cell_day_per_ml: float
     biomass_kg: float = 0.0  # [kgDW]
+    temperature_k: float = 298.15  # [K]; established native phase default
 
     @property
     def viable_cell_density_million_ml(self):
@@ -369,6 +374,8 @@ def _validate_graph(definition, outputs=None):
     for rule in definition.rule_graph:
         if not isinstance(rule, Mapping) or set(rule) != {"identifier", "expression"}:
             raise ValueError("rules require only identifier and expression")
+        if _references(rule['expression'], 'source_rate'):
+            raise ValueError('source_rate requires the thermal source mapping')
         if _references(rule['expression'], 'accepted_flux'):
             raise ValueError('accepted fluxes are only available after reconciliation')
         unknown = _references(rule["expression"]) - available
@@ -390,7 +397,8 @@ def _evaluate(expr, values, definition, state, conditions, accepted_fluxes=None)
     ----------
     expr : float or Mapping
         Literal, reference node (``ref``, ``parameter``, ``constant``,
-        ``concentration``, ``state``, ``condition``, ``accepted_flux``) or
+        ``concentration``, ``state``, ``condition``, ``accepted_flux``,
+        ``source_rate``) or
         operator node.
     values : Mapping[str, float]
         Previously evaluated rules.
@@ -398,7 +406,8 @@ def _evaluate(expr, values, definition, state, conditions, accepted_fluxes=None)
         Object exposing ``parameters`` and ``constants``.
     state : object
         Reactor snapshot; ``concentration`` nodes read
-        ``concentrations_mmol_l`` [mmol/L].
+        ``concentrations_mmol_l`` [mmol/L]. Thermal expressions additionally
+        accept ``source_rate`` leaves from ``source_rates_kg_s`` [kg/s].
     conditions : Mapping[str, float]
         Declared operating conditions.
     accepted_fluxes : Mapping[str, float], optional
@@ -433,6 +442,8 @@ def _evaluate(expr, values, definition, state, conditions, accepted_fluxes=None)
         return state.concentrations_mmol_l[expr["concentration"]]
     if set(expr) == {"state"}:
         return float(getattr(state, expr["state"]))
+    if set(expr) == {"source_rate"}:
+        return float(state.source_rates_kg_s[expr["source_rate"]])
     if set(expr) == {"condition"}:
         return float(conditions[expr["condition"]])
     if set(expr) == {'accepted_flux'}:
