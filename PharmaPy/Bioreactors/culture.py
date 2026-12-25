@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from math import exp, isfinite
 from types import MappingProxyType
 
 import numpy as np
@@ -11,7 +12,7 @@ from .input_format import _finite_number
 
 # Operand counts follow the formulas in _evaluate. Reductions need at least one term.
 _OPERANDS = {'negate': 1, 'exp': 1, 'subtract': 2, 'divide': 2, 'monod': 2,
-             'greater-select': 3, 'quadratic': 4}
+             'greater-select': 3, 'quadratic': 4, 'exponential-saturation': 3}
 _REDUCTIONS = {'add', 'multiply', 'minimum', 'maximum'}
 _LEAVES = {'ref', 'parameter', 'constant', 'concentration', 'state', 'condition', 'accepted_flux',
            'source_rate'}
@@ -422,7 +423,7 @@ def _evaluate(expr, values, definition, state, conditions, accepted_fluxes=None)
     ------
     ValueError
         The operator is unsupported, or accepted fluxes are referenced before
-        reconciliation.
+        reconciliation, or a correction is outside its numerical domain.
 
     Notes
     -----
@@ -470,6 +471,20 @@ def _evaluate(expr, values, definition, state, conditions, accepted_fluxes=None)
         return args[0] / args[1]
     if op == "negate":
         return -args[0]
+    if op == "exponential-saturation":
+        concentration, reference, theta = args  # [matching concentration units, theta dimensionless]
+        if not all(map(isfinite, args)) or concentration < 0. or reference <= 0.:
+            raise ValueError("correction requires a finite nonnegative input and positive reference")
+        # Equivalent form avoids overflow of x + K at large finite concentrations.
+        total = float(concentration) + float(reference)  # [declared concentration]
+        fraction = concentration / total if isfinite(total) else 1. / (1. + reference / concentration)  # [-]
+        try:
+            multiplier = exp(theta * fraction)  # [-]
+        except OverflowError as error:
+            raise ValueError("correction multiplier exceeds floating-point range") from error
+        if multiplier == 0.:
+            raise ValueError("correction multiplier underflowed to zero")
+        return multiplier
     if op == "exp":
         return float(np.exp(args[0]))
     if op == "maximum":

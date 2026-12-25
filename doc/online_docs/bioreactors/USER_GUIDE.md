@@ -247,6 +247,15 @@ optimization-to-heat handoffs.
 
 ## 3. Replace kinetics without replacing the reactor
 
+### Select a named relationship
+
+Start with the [kinetics-selection template](templates/README.md#kinetics-selection).
+`monod` selects `saturating-uptake`, `haldane` and `andrews` select
+`substrate-inhibited-growth`, and `pirt` selects `maintenance-uptake`.
+Call `PharmaPy.Bioreactors.relationship_catalog()` for the required inputs,
+units and fill-in expressions. Supply each parameter explicitly. Named and
+explicit expressions can share the same [rule graph](#biological-relationships).
+
 ### Provider substitution
 
 The built-in `rule-graph` provider evaluates declared kinetic expressions and
@@ -416,6 +425,80 @@ same Monod law and are checked against analytical dilution, yield balance,
 positive equilibrium and washout. Reconciliation receives the same transport
 contract.
 
+## Optional configurable kinetic correction
+
+Any named relationship can include an optional `correction`. For example, with
+an earlier `substrate_g_l` rule explicitly converting the species concentration
+to g/L, the following expression selects Monod and a supplied log correction:
+
+```json
+{
+  "relationship": "monod",
+  "inputs": {
+    "maximum": {"parameter": "rates.mu_max"},
+    "substrate": {"ref": "substrate_g_l"},
+    "half_saturation": {"parameter": "affinities.Ks"}
+  },
+  "correction": {
+    "type": "exponential-saturation",
+    "parameters": {"theta": 0.15, "reference_concentration": 1.0},
+    "concentration_unit": "g/L",
+    "input": "substrate_g_l"
+  }
+}
+```
+
+Here 0.15 [-] and 1 g/L are example configuration values. The result is `base * exp(theta*x/(x+reference_concentration))`.
+Theta must be finite and may be positive, negative or zero. The reference
+concentration must be finite and strictly positive. Theta zero recovers the base
+for valid finite inputs; a positive multiplier preserves its sign and zeros.
+All nine relationship families, aliases, and nested compositions are supported.
+
+`input` as a string names an earlier graph rule, **not automatically a species**.
+An ordinary graph expression is also accepted. `concentration_unit` declares the
+common basis of the input and reference concentration; it does not convert an
+arbitrary expression. Supported units are the existing mass/volume and
+molar/volume units. Concentration nodes still read mmol/L; perform any mass-basis
+conversion explicitly. Keep input concentrations in the declared physical domain
+(normally nonnegative), using the existing provider validity configuration.
+The correction rejects negative inputs and multipliers that overflow or round
+to zero. Declare any narrower validity interval on the provider.
+
+Correction parameters also accept `{"parameter": "corrections.theta"}` or a
+`{"constant": "feature_scale_g_l"}` reference. Parameter bindings stay live
+through native estimation: parameters are replaced before graph expansion.
+Unknown fields/types/units, missing bindings and invalid scalar values are errors.
+
+A shared theta controls every rule bound to that parameter. Use separate
+bindings for independent corrections. Choose a reference concentration on
+the same basis as the input. A Monod affinity is one possible scale.
+For a pathway capacity, apply the correction in `model.pathways.rule_graph`
+and bind its output to the uptake constraint. When a `greater-select` rule
+checks depletion, match its threshold to `model.pathways.depletion_tolerance`.
+Oxygen transfer and inventory constraints still apply independently.
+
+## Shared estimation callback
+
+`simulate_measurements(parameters, time_s, case=..., parameter_names=...,
+declaration=..., thermo_path=...)` builds a fresh native process for each
+parameter trial and returns an array of shape `(n_times, n_fields)`. Times are
+seconds; requested order and duplicates are preserved. Columns follow the
+observation declaration, in each field's declared concentration or temperature
+unit. Parameter names are existing dotted scalar paths in the original JSON
+parameter groups, in vector order; no parameter or physical basis is inferred.
+
+Use the existing `Experiment`, `Measurement` and `ParameterEstimation` APIs for
+observation identity, missing data, weighting, residual ordering and fitting.
+This callback supplies predictions; it does not implement a second estimator or
+analytic parameter sensitivities. The current shared estimator's default
+finite-difference steps remain nonzero at zero-valued parameters. Use its
+existing options for model-scaled increments and qualify them by refinement.
+Native input, validity-domain, infeasibility and solver failures propagate; a
+failed trial does not modify the original inputs or a subsequent trial.
+
+The interface tests carry their own fixtures and run independently of the
+demonstration/workbook slice.
+
 ## Construction assumptions and physical-basis checks
 
 `assembly.input_audit()` includes a `construction` record: native reactor and
@@ -523,10 +606,10 @@ must match the configured `rate_unit` in physical basis and numerical scale.
 Choose that output unit explicitly; the existing native source-rate converter
 then handles conversion to solver units. This preserves a rule's declared units
 for other graph consumers and reported outputs. A specific uptake rate cannot
-enter a volumetric mass balance without its population multiplier. Existing untyped expressions remain
-supported. Arbitrary operator graphs and reference chains are **not** subject to
-general dimensional inference: their declared units and biological meaning remain
-the model author's responsibility. The construction audit records this limit.
+enter a volumetric mass balance without its population multiplier. Direct references retain known output units, including through aliases
+and multiplicative corrections. A conflicting typed slot requires an explicit
+conversion. The audit counts declarations. Authors supply the dimensions of
+untyped rules and arbitrary arithmetic expressions.
 
 ### Declared conservation versus trajectory accounting
 
