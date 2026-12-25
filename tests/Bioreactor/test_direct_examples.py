@@ -18,7 +18,7 @@ VOLUME_ATOL = 1.e-12  # [m3], one solver absolute-error unit for volume
 
 # These analytical balances are independent of the configured rule evaluator.
 @pytest.mark.integration
-@pytest.mark.parametrize('mode', ['batch'])
+@pytest.mark.parametrize('mode', ['batch', 'fed-batch', 'continuous'])
 def test_direct_examples_follow_independent_balances(mode):
     document = json.loads((EXAMPLES / (mode + '.json')).read_text())
     assembly = build_bioreactor(document, thermo_path=EXAMPLES / 'thermo.json')
