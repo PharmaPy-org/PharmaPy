@@ -13,13 +13,13 @@ import numpy as np
 
 if __package__:
     from . import tabulated_growth
-    from .calibrate import (CONVERGED_REASONS, assess_fit, digest, fit_experiments,
-                            prediction_rows, prepare_experiments, source_evidence)
+    from .calibrate import (CONVERGED_REASONS, assess_fit, digest, file_checksums,
+                            fit_experiments, prediction_rows, prepare_experiments, source_evidence)
     from .generate_synthetic import generate, new_output, write_rows
 else:
     import tabulated_growth
-    from calibrate import (CONVERGED_REASONS, assess_fit, digest, fit_experiments,
-                           prediction_rows, prepare_experiments, source_evidence)
+    from calibrate import (CONVERGED_REASONS, assess_fit, digest, file_checksums,
+                           fit_experiments, prediction_rows, prepare_experiments, source_evidence)
     from generate_synthetic import generate, new_output, write_rows
 
 
@@ -261,8 +261,7 @@ def run_comparison(output: Path) -> dict:
         write_rows(output/'comparison.csv', list(all_metrics[0]), all_metrics)
     report['source_sha256'] = {path.name: digest(path) for path in
                               (Path(__file__), HERE/'tabulated_growth.py', HERE/'benchmark.json')}
-    report['sha256'] = {str(path.relative_to(output)): digest(path)
-                       for path in sorted(output.rglob('*')) if path.is_file()}
+    report['sha256'] = file_checksums(output)
     (output/'comparison.json').write_text(json.dumps(report, indent=2, allow_nan=False)+'\n')
     return report
 

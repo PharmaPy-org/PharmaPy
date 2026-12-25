@@ -123,11 +123,13 @@ Generated evidence includes:
   linearized covariance, training/validation errors, code revision and dirty
   state, versions and content checksums.
 
-Replay checks the required assets, model sources, parameter and experiment
-identities, covariance and convergence status before comparing predictions. `--refit` uses the native record's estimation
-and optimizer inputs, then checks the rerun through `CalibrationRecord.check_rerun`.
-Only the verified thermo asset path is rebound when the directory moves. The directory can be relocated; no original dataset
-path or serialized executable is needed. Use the same model source when replaying.
+Replay checks assets, source hashes, parameter and experiment identities,
+covariance and numerical acceptance before comparing predictions. Relative
+paths use forward slashes and replay also reads Windows separators. Keep the
+same source files when moving a run. Only the thermo path is rebound.
+`--refit` uses the native record and `CalibrationRecord.check_rerun`. The
+parameter, local steps and inverse sensitivity norms must reproduce within
+the declared parameter tolerance.
 Checksums detect changed content, not malicious modification or authenticity.
 
 This uses the native `CalibrationRecord` API on the reconciled

@@ -9,6 +9,7 @@ from copy import deepcopy
 import csv
 import hashlib
 import json
+from math import isfinite
 from pathlib import Path
 import platform
 import subprocess
@@ -49,6 +50,52 @@ def digest(path: Path) -> str:
         Hexadecimal checksum; content integrity, not authentication.
     """
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def file_checksums(root: Path, pattern: str = '*') -> dict:
+    """Hash files under a directory using portable relative paths.
+
+    Parameters
+    ----------
+    root : Path
+        Directory containing the source or output files.
+    pattern : str, optional
+        Recursive file pattern, defaulting to all files.
+
+    Returns
+    -------
+    dict
+        Slash-separated relative names and SHA-256 digests.
+    """
+    return {path.relative_to(root).as_posix(): digest(path)
+            for path in sorted(root.rglob(pattern)) if path.is_file()}
+
+
+def portable_checksums(checksums: dict) -> dict:
+    """Read legacy Windows separators without merging distinct inventory entries.
+
+    Parameters
+    ----------
+    checksums : dict
+        Relative file names mapped to content hashes.
+
+    Returns
+    -------
+    dict
+        Checksums keyed by slash-separated paths.
+
+    Raises
+    ------
+    ValueError
+        A path is ambiguous or escapes the inventory.
+    """
+    result = {}
+    for name, digest_value in checksums.items():
+        path = name.replace('\\', '/')
+        if path in result or ':' in path or any(part in ('', '.', '..') for part in path.split('/')):
+            raise ValueError(f'Invalid or duplicate workflow path: {name}')
+        result[path] = digest_value
+    return result
 
 
 def selected_data(folder: Path, settings: dict) -> tuple[list, dict]:
@@ -205,6 +252,54 @@ def fit_experiments(experiments: dict, splits: dict, settings: dict) -> Paramete
     return estimator
 
 
+def fit_decision(criterion: str, evidence: dict, settings: dict) -> dict:
+    """Apply the same two-step stationarity test to a fit or its saved evidence.
+
+    Parameters
+    ----------
+    criterion : str
+        Native termination reason.
+    evidence : dict
+        Full- and half-step displacements, diagonal information and ranks [-].
+    settings : dict
+        Parameter order and absolute replay resolution [-].
+
+    Returns
+    -------
+    dict
+        Termination, refinement, stationarity and acceptance flags.
+
+    Raises
+    ------
+    ValueError
+        Evidence has invalid shapes, values, rank or resolution.
+    """
+    count = len(settings['parameter_names'])
+    shape = (2,) if count == 1 else (2, count)
+    resolution = settings['replay_parameter_atol']  # [-]
+    ranks = np.asarray(evidence.get('local_rank'))  # [-]
+    if (evidence.get('parameter_resolution') != resolution
+            or ranks.shape != (2,) or ranks.dtype.kind not in 'iu' or np.any(ranks < 0)):
+        raise ValueError('Invalid fit acceptance rank or parameter resolution')
+    # Check individual entries before NumPy promotes mixed Boolean and numeric data.
+    for key in ('feasible_displacements', 'local_information'):
+        values = np.asarray(evidence.get(key), dtype=object)  # [-]
+        if values.shape != shape or not all(type(v) in (int, float) and isfinite(v)
+                                            for v in values.flat):
+            raise ValueError(f'Invalid fit acceptance data for {key}')
+    steps = np.asarray(evidence['feasible_displacements'], dtype=float)  # [-]
+    information = np.asarray(evidence['local_information'], dtype=float)  # [-], diagonal of J.T @ J
+    # Each nonzero diagonal identifies a nonzero sensitivity column. Columns may be dependent.
+    columns = np.count_nonzero(information.reshape(2, count), axis=1)
+    if np.any(information < 0.) or np.any(ranks > columns) or np.any((ranks == 0) != (columns == 0)):
+        raise ValueError('Inconsistent rank and information in fit acceptance')
+    terminated = criterion in CONVERGED_REASONS
+    refined = ranks[0] == ranks[1] > 0 and np.max(abs(steps[0] - steps[1])) <= resolution
+    stationary = np.max(abs(steps)) <= resolution
+    return dict(solver_terminated=terminated, derivative_refinement_agrees=bool(refined),
+                locally_stationary=bool(stationary), accepted=bool(terminated and refined and stationary))
+
+
 def assess_fit(estimator: ParameterEstimation, settings: dict) -> dict:
     """Check training residuals at two local finite-difference resolutions.
 
@@ -273,17 +368,13 @@ def assess_fit(estimator: ParameterEstimation, settings: dict) -> dict:
         displacement = np.clip(point + delta, lower, upper) - point  # [-], diagnostic only
         displacements.append(displacement)
         information.append(np.sum(jacobian**2, axis=0))  # [-], diagonal of J.T @ J
-    steps = np.asarray(displacements)  # [-], resolution by parameter
-    finite = np.isfinite(steps).all() and np.isfinite(information).all()
-    refined = finite and ranks[0] == ranks[1] > 0 and np.max(abs(steps[0]-steps[1])) <= resolution
-    stationary = finite and np.max(abs(steps)) <= resolution
-    solver_success = estimator.info_opt['stop_criterion'] in CONVERGED_REASONS
-    return dict(accepted=bool(solver_success and refined and stationary),
-        solver_terminated=solver_success, parameter_resolution=resolution,
-        feasible_displacements=steps.squeeze(axis=1).tolist() if len(names) == 1 else steps.tolist(),
-        derivative_refinement_agrees=bool(refined), locally_stationary=bool(stationary),
-        local_information=[float(row[0]) if len(names) == 1 else row.tolist() for row in information],
-        local_rank=ranks, scope='Local stationarity in informed directions, not parameter recovery')
+    evidence = dict(parameter_resolution=resolution, local_rank=ranks,
+                    scope='Local stationarity in informed directions, not parameter recovery')
+    for key, values in [('feasible_displacements', displacements), ('local_information', information)]:
+        array = np.asarray(values)  # [-], resolution by parameter
+        evidence[key] = (array[:, 0] if len(names) == 1 else array).tolist()
+    evidence.update(fit_decision(estimator.info_opt['stop_criterion'], evidence, settings))
+    return evidence
 
 
 def prediction_rows(experiments: dict, splits: dict, parameters,
@@ -348,8 +439,7 @@ def source_evidence() -> dict:
         revision=(revision.stdout.strip() if revision is not None and revision.returncode == 0 else None),
         dirty=(bool(status.stdout) if status is not None and status.returncode == 0 else None),
         python=platform.python_version(), numpy=np.__version__, scipy=scipy.__version__,
-        package_source_sha256={str(path.relative_to(root)): digest(path)
-                               for path in sorted(root.rglob('*.py'))},
+        package_source_sha256=file_checksums(root, '*.py'),
         example_source_sha256={path.name: digest(path) for path in
             (Path(__file__), HERE/'generate_synthetic.py', HERE/'run_benchmarks.py')})
 
@@ -450,8 +540,7 @@ def run_workflow(output: Path, *, settings: Optional[dict] = None,
         fitted_experiments=list(estimator.experim_names), heldout_experiments=[name for name in splits if splits[name] == 'validation'],
         field_order=list(settings['observation_declaration']['fields']), metrics=metrics,
         model=evidence,
-        sha256={str(path.relative_to(output)): digest(path)
-                for path in sorted(output.rglob('*')) if path.is_file()})
+        sha256=file_checksums(output))
     (output/'fit-report.json').write_text(json.dumps(report, indent=2, allow_nan=False)+'\n')
     return report
 
@@ -464,7 +553,8 @@ def replay(output: Path, *, refit: bool = False) -> dict:
     output : Path
         Saved workflow directory; may be relocated before replay.
     refit : bool, optional
-        Refit training data from the saved seed/options and compare parameters.
+        Refit from the saved seed and options. Check the parameter, local
+        displacements and inverse sensitivity norms against the parameter budget [-].
 
     Returns
     -------
@@ -485,28 +575,27 @@ def replay(output: Path, *, refit: bool = False) -> dict:
     """
     output = Path(output)
     report = json.loads((output/'fit-report.json').read_text())
-    if 'data/manifest.json' not in report.get('sha256', {}):
+    checksums = portable_checksums(report.get('sha256', {}))
+    if 'data/manifest.json' not in checksums:
         raise ValueError('Workflow checksum inventory is incomplete')
-    for name, checksum in report['sha256'].items():
-        path = Path(name)
-        if (path.is_absolute() or '..' in path.parts or not (output/path).is_file()
-                or digest(output/path) != checksum):
+    for name, checksum in checksums.items():
+        path = output/name
+        if not path.is_file() or digest(path) != checksum:
             raise ValueError(f'workflow asset checksum mismatch: {name}')
     manifest = json.loads((output/'data/manifest.json').read_text())
-    if not workflow_assets(manifest['design']) <= report['sha256'].keys():
+    if not workflow_assets(manifest['design']) <= checksums.keys():
         raise ValueError('Workflow checksum inventory is incomplete')
     current = source_evidence()
     for key in ('package_source_sha256', 'example_source_sha256'):
-        if current[key] != report['model'][key]:
+        if current[key] != portable_checksums(report['model'][key]):
             raise ValueError('model source changed since fitting; replay requires the recorded code')
     settings = json.loads((output/'inputs/calibration.json').read_text())
     record = CalibrationRecord.load(output/'calibration-record.json')
     experiments, splits, _ = prepare_experiments(output, settings)
     acceptance = report['fit_acceptance']
-    terminated = report['stop_criterion'] in CONVERGED_REASONS
-    qualified = terminated and acceptance['derivative_refinement_agrees'] and acceptance['locally_stationary']
-    if (acceptance['solver_terminated'] != terminated or acceptance['accepted'] != qualified
-            or report['converged'] != qualified):
+    decision = fit_decision(report['stop_criterion'], acceptance, settings)
+    if (any(acceptance.get(key) is not value for key, value in decision.items())
+            or report['converged'] is not decision['accepted']):
         raise ValueError('Inconsistent workflow convergence and fit acceptance')
     training = [name for name in splits if splits[name] == 'fit']
     heldout = [name for name in splits if splits[name] == 'validation']
@@ -555,9 +644,19 @@ def replay(output: Path, *, refit: bool = False) -> dict:
         estimator.optimize_fn(**record.optimizer_inputs(), verbose=False)
         record.check_rerun(estimator, rtol=0., atol=settings['replay_parameter_atol'])
         difference = np.abs(estimator.params_convg-fitted)  # [-]
-        if (not assess_fit(estimator, settings)['accepted']
-                or np.any(difference > settings['replay_parameter_atol'])):
+        repeated = assess_fit(estimator, settings)
+        budget = settings['replay_parameter_atol']  # [-]
+        if not repeated['accepted'] or not decision['accepted'] or np.any(difference > budget):
             raise ValueError('refit does not reproduce a converged recorded parameter')
+        # Scalar standardized residuals give a local parameter scale 1/sqrt(J.T @ J).
+        # Compare both diagnostics in parameter units with the declared replay budget.
+        for key in ('feasible_displacements', 'local_information'):
+            saved = np.asarray(acceptance[key])  # [-]
+            refitted = np.asarray(repeated[key])  # [-]
+            if key == 'local_information':
+                saved, refitted = 1. / np.sqrt(saved), 1. / np.sqrt(refitted)  # [-]
+            if np.any(abs(saved - refitted) > budget):
+                raise ValueError(f'refit disagrees with recorded {key}')
         result['parameter_max_abs'] = float(np.max(difference))  # [-]
     return result
 

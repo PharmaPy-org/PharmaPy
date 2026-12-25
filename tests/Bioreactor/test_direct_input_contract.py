@@ -41,14 +41,28 @@ def test_real_rule_provider_preserves_named_units_and_value():
         {'op': 'multiply', 'args': [{'parameter': 'rate'}, {'concentration': 'substrate'}]}}],
         parameters={'rate': 2.}, constants={})  # [1/h], concentration below is [mmol/L]
     snapshot = SimpleNamespace(concentrations_mmol_l={'substrate': 3.})  # [mmol/L]
-    provider = build_rate_provider({'type': 'rule-graph', 'output_units':
-                                    {'source': 'mmol/(L h)'}}, definition, ('source',))
+    # The known rate lies exactly on both inclusive bounds [mmol/(L h)].
+    provider = build_rate_provider({'type': 'rule-graph', 'output_units': {'source': 'mmol/(L h)'},
+                                    'validity_domain': {'source': [6., 6.]},
+                                    'extrapolation': 'error'}, definition, ('source',))
     result = provider.evaluate(snapshot, {})
     assert dict(result.units) == {'source': 'mmol/(L h)'}
     assert result.rates['source'] == pytest.approx(6., rel=0., abs=0.)  # [mmol/(L h)], exactly representable 2/h times 3 mmol/L
 
 
 # Reject malformed declarations before a plausible numerical result can hide them.
+@pytest.mark.parametrize('bounds', ['01', {'0': 2, '1': 3}, [False, True],
+                                    ['0', '1'], None, [0., float('inf')]])
+def test_provider_rejects_non_numeric_intervals(bounds):
+    # A dimensionless constant isolates the domain declaration from rate evaluation.
+    definition = SimpleNamespace(parameters={}, constants={}, rule_graph=[
+        {'identifier': 'source', 'expression': 0.}])
+    declaration = {'type': 'rule-graph', 'output_units': {'source': '-'},
+                   'validity_domain': {'source': bounds}, 'extrapolation': 'error'}
+    with pytest.raises(ValueError, match='validity bounds'):
+        build_rate_provider(declaration, definition, ('source',))
+
+
 @pytest.mark.parametrize('expression', [
     {'op': 'multiply', 'arg': [1.]},
     {'op': 'add', 'args': []},

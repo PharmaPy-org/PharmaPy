@@ -426,6 +426,48 @@ def test_replay_checks_saved_identity_and_covariance(workflow):
         calibrate.replay(output)
 
 
+@pytest.mark.parametrize('path', ['data\\manifest.json', '../outside', 'C:\\outside'])
+def test_replay_rejects_ambiguous_or_unsafe_paths(workflow, path):
+    output, report = workflow
+    report['sha256'][path] = report['sha256']['data/manifest.json']
+    (output/'fit-report.json').write_text(json.dumps(report))
+    with pytest.raises(ValueError, match='Invalid or duplicate workflow path'):
+        calibrate.replay(output)
+
+
+def test_replay_reads_windows_checksums(workflow):
+    """Use a legacy Windows inventory on any host without changing the files."""
+    output, report = workflow
+    for inventory in (report['sha256'], report['model']['package_source_sha256']):
+        for name in list(inventory):
+            inventory[name.replace('/', '\\')] = inventory.pop(name)
+    (output/'fit-report.json').write_text(json.dumps(report))
+    assert calibrate.replay(output)['converged']
+
+
+@pytest.mark.parametrize('field,value', [
+    ('local_rank', [0, 0]), ('local_information', [0., 0.]),
+    ('feasible_displacements', [False, 0.]), ('local_information', [-1., 1.]),
+    ('feasible_displacements', [1., 1.]), ('parameter_resolution', 1.),
+])
+def test_replay_checks_stationarity_evidence(workflow, field, value):
+    """Contradict a successful scalar fit with zero information or unit-size steps [-]."""
+    output, report = workflow
+    report['fit_acceptance'][field] = value
+    (output/'fit-report.json').write_text(json.dumps(report))
+    with pytest.raises(ValueError, match='fit acceptance'):
+        calibrate.replay(output)
+
+
+def test_refit_rechecks_information(workflow):
+    """Positive but grossly inflated scalar information survives a rank check."""
+    output, report = workflow
+    report['fit_acceptance']['local_information'] = [1.e20, 1.e20]  # [-], artificial precision
+    (output/'fit-report.json').write_text(json.dumps(report))
+    with pytest.raises(ValueError, match='refit.*information'):
+        calibrate.replay(output, refit=True)
+
+
 def test_replay_requires_complete_evidence(workflow):
     """An omitted checksum cannot hide a missing standalone fitted input."""
     output, report = workflow
