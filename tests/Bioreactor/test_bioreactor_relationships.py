@@ -1,6 +1,5 @@
 """Independent equations and cross-family checks for declarative relationships."""
 
-
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -11,6 +10,11 @@ import pytest
 
 from PharmaPy.Bioreactors.relationships import expand_relationships
 from PharmaPy.Bioreactors.culture import evaluate_rule_graph, _validate_graph
+from PharmaPy.Bioreactors.input_format import normalize_forward_inputs
+from PharmaPy.Metabolic.pathways import PathwayModelDefinition, ConfiguredPathwayModel
+from PharmaPy.Metabolic.network import MetabolicNetworkDefinition, ReactionDefinition
+from PharmaPy.Metabolic.closures.base import MetabolicEnvironment
+from PharmaPy.Metabolic.closures.reconciled import RateReconciledMFAClosure, ReconciliationTarget
 
 
 # Real fixture construction and independent qualification helpers.
@@ -121,3 +125,46 @@ def test_conflicting_ownership_and_forward_dependencies_fail():
 def test_equivalent_concentration_units(factor):
     assert evaluate(relation('saturating-uptake', maximum=4., substrate=2.*factor,
                              half_saturation=3.*factor)) == pytest.approx(1.6)
+
+
+
+
+@pytest.mark.parametrize('count', [1, 2, 8, 32])
+def test_pathway_dimension_independence_known_optimum(count):
+    definition = PathwayModelDefinition(
+        state_ids=('arbitrary_pool',), pathway_ids=tuple(f'route_{i}' for i in range(count)),
+        exchange_matrix=-np.ones((1, count)), growth_coefficients=np.arange(1., count+1),
+        objective_coefficients=np.arange(1., count+1),
+        parameters={'cap': 2., 'affinity': 1.}, uptake_constraints=({
+            'identifier': 'supply', 'type': 'monod', 'species': 'arbitrary_pool',
+            'maximum_parameter': 'cap', 'half_saturation_parameter': 'affinity'},))
+    solution = ConfiguredPathwayModel(definition).solve_fluxes({'arbitrary_pool': 1.}, biomass=1.)
+    assert solution.growth_rate == pytest.approx(count)
+    assert solution.fluxes[-1] == pytest.approx(1.)
+    assert solution.bound_violation_inf <= 1e-8
+
+
+@pytest.mark.parametrize('count', [3, 9, 33])
+@pytest.mark.parametrize('conflicting', [False, True])
+def test_reconciliation_dimension_independence_known_projection(count, conflicting):
+    pools = [f'pool_{i}' for i in range(count-1)]
+    ids = [f'reaction_{i}' for i in range(count)]
+    reactions = []
+    for i, name in enumerate(ids):
+        stoichiometry = {}
+        if i:
+            stoichiometry[pools[i-1]] = -1.
+        if i < count-1:
+            stoichiometry[pools[i]] = 1.
+        reactions.append(ReactionDefinition(name, stoichiometry, 0., 10.))
+    network = MetabolicNetworkDefinition('configured-chain', '1', pools, reactions,
+                                         {ids[-1]: 1.}, (ids[0], ids[-1]))
+    # Produce one target through the new input layer; the oracle is the mean of
+    # two equally weighted targets along the independently known common flux.
+    first = evaluate(relation('saturating-uptake', maximum=2., substrate=1., half_saturation=1.))
+    last = 3. if conflicting else 1.
+    solution = RateReconciledMFAClosure(network, ()).solve(
+        MetabolicEnvironment({}), targets=[ReconciliationTarget(ids[0], first, 1.),
+                                         ReconciliationTarget(ids[-1], last, 1.)], internal_scale=1.)
+    np.testing.assert_allclose(solution.fluxes, (first+last)/2, atol=1e-7, rtol=0.)
+    assert solution.mass_balance_residual_inf < 1e-8

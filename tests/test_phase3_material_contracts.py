@@ -1,30 +1,30 @@
-"""Independent tests for the capabilities introduced at this stack head."""
+"""Independent volume, density and material-balance contracts on native objects.
+
+A one-nutrient Monod culture closes represented liquid-plus-biomass mass;
+cell mass and heat capacity are never inferred from cell counts.
+"""
 
 import json
 from pathlib import Path
+
 import numpy as np
 import pytest
+
 from PharmaPy.Bioreactors import build_bioreactor
+from PharmaPy.Bioreactors.construction_checks import density_contract
 from PharmaPy.Bioreactors.mechanisms import biological_volume
 from PharmaPy.Phases_Refactored import LiquidPhase
+
+
 EXAMPLES = Path(__file__).parents[1] / 'examples/bioreactors'
-
-
 BATCH = EXAMPLES / 'generic_batch/inputs'
-
-
 KINETICS = EXAMPLES / 'generic_chemostat/inputs/kinetics'
-
-
 MASS_ATOL = 2.e-8  # [kg], one part per million of the 0.02 kg converted substrate
-
-
 VOLUME_ATOL = 1.e-14  # [m3], 10 pL bookkeeping budget for the fixed 1 L volume
-
-
 MONOD_RTOL = 2.e-5  # [-], declared 20-ppm trajectory/time target, independent of solver controls
 
 
+# Build explicit, equal-yield models using maintained native input declarations.
 def culture_case(configured=False):
     """Declare concentration-dependent assimilation on one working-volume basis.
 
@@ -58,6 +58,7 @@ def culture_case(configured=False):
     return document, folder / 'thermo.json'
 
 
+# Physical basis and independent population/material closure.
 @pytest.mark.integration
 @pytest.mark.parametrize('solver_rtol', [1.e-7, 1.e-9])
 def test_monod_routes_agree_through_complete_batch_conversion(solver_rtol):
@@ -124,3 +125,50 @@ def test_direct_auxiliary_volume_requires_real_working_volume():
     phase = LiquidPhase(BATCH/'thermo.json', mass=1., mass_frac=[.02, .98], verbose=False)
     with pytest.raises(ValueError, match='require WorkingVolume'):
         biological_volume(phase)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('mass', [1.e-9, 1., 20140.])
+def test_density_roundoff_scales_with_inventory(mass):
+    """Accept redundant arithmetic and reject a genuine discrepancy at all scales.
+
+    Parameters
+    ----------
+    mass : float
+        Small, laboratory or industrial initial mass [kg].
+    """
+    density = 1.007  # [kg/L], explicit synthetic constant-mixture assumption
+    phase = LiquidPhase(BATCH/'thermo.json', mass=mass, mass_frac=[.02, .98], verbose=False)
+    operation = {'initial_volume': {'unit': 'L', 'value': 20000. if mass == 20140. else mass/density},
+                 'carrier_density_kg_l': 1., 'density': {
+                     'mode': 'constant-mixture', 'unit': 'kg/L', 'value': density}}
+    mechanism, report = density_contract(operation, phase)
+    assert mechanism is not None and report['mode'] == 'constant-mixture'
+    operation['initial_volume']['value'] *= 1.000001  # [-], one-ppm disagreement is not roundoff
+    with pytest.raises(ValueError, match='initial_mass_kg must agree'):
+        density_contract(operation, phase)
+
+
+@pytest.mark.unit
+def test_omitted_density_uses_native_mixture_not_carrier(tmp_path):
+    """A dense solute changes native volume despite an unchanged carrier density.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Disposable explicit thermodynamic input directory.
+    """
+    thermo = json.loads((BATCH/'thermo.json').read_text())
+    thermo['nutrient']['rho_liq'] = 2000.  # [kg/m3], synthetic dense solute
+    path = tmp_path/'density.json'
+    path.write_text(json.dumps(thermo))
+    phase = LiquidPhase(path, mass=1., mass_frac=[.1, .9], verbose=False)  # [kg], [-]
+    operation = {'initial_volume': {'unit': 'L', 'value': 1.},
+                 'carrier_density_kg_l': 1.}  # [L], [kg/L]
+    with pytest.raises(ValueError, match='initial_mass_kg must agree'):
+        density_contract(operation, phase)
+    operation['initial_volume']['value'] = .95  # [L], 0.1/2 + 0.9/1
+    mechanism, report = density_contract(operation, phase)
+    assert mechanism is None
+    assert report['mode'] == 'native-phase'
+    assert phase.vol == pytest.approx(.00095)

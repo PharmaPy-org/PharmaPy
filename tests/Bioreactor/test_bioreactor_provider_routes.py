@@ -1,13 +1,19 @@
-"""Independent tests for the capabilities introduced at this stack head."""
+"""Provider substitution preserves native balances in all three mechanisms."""
 
 from .input_helpers import canonical_input, read_input_json
+
+import json
 from pathlib import Path
+
 import numpy as np
 import pytest
+
 from PharmaPy.Bioreactors import build_bioreactor
+
 ROOT = Path(__file__).parents[2] / 'examples/bioreactors'
 
 
+# Real fixture construction and independent qualification helpers.
 def inputs(kind):
     """Load real collaborators for each public provider route.
 
@@ -84,7 +90,8 @@ def replacement(kind, model):
     return provider
 
 
-@pytest.mark.parametrize('kind', ['direct', 'pathway'])
+# Public-path regressions, independent balances, and failure qualification.
+@pytest.mark.parametrize('kind', ['direct', 'pathway', 'reconciled'])
 def test_all_routes_preserve_equivalent_provider_trajectories(kind):
     case, model, thermo = inputs(kind)
     baseline = build_bioreactor(canonical_input(case, model), thermo_path=thermo)
@@ -99,7 +106,7 @@ def test_all_routes_preserve_equivalent_provider_trajectories(kind):
     assert swapped.mechanism.last_provider_result.inside_validity_domain
 
 
-@pytest.mark.parametrize('kind', ['direct', 'pathway'])
+@pytest.mark.parametrize('kind', ['direct', 'pathway', 'reconciled'])
 @pytest.mark.parametrize('defect', ['domain', 'units'])
 def test_provider_failures_are_not_hidden(kind, defect):
     case, model, thermo = inputs(kind)
