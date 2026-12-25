@@ -13,8 +13,10 @@ import pytest
 ROOT = Path(__file__).parents[2]
 EXAMPLES = ROOT / "examples/bioreactors"
 NOTEBOOKS = tuple(EXAMPLES / name / "workflow.ipynb" for name in (
-    "generic_batch", "generic_fed_batch"))
-WORKBOOKS = (*NOTEBOOKS, EXAMPLES / "generic_chemostat/workflow.ipynb")
+    "batch_ecoli_dfba", "generic_batch", "generic_fed_batch")) + (
+        EXAMPLES / 'Doyle_Exercise_4_15/workbook.ipynb',)
+RECONCILIATION = EXAMPLES / 'ecoli_ye_fed_batch/reconciliation/workflow.ipynb'
+WORKBOOKS = (*NOTEBOOKS, EXAMPLES / "generic_chemostat/workflow.ipynb", RECONCILIATION)
 WORKBOOK_TIMEOUT_S = 120  # [s], existing isolated-workbook execution budget.
 
 
@@ -76,6 +78,12 @@ def _check_notebook(tmp_path, notebook, relocate=True):
                 namespace['EXPORT_DIR'] = tmp_path
                 if relocate:
                     namespace.update(input_dir=inputs, thermo_path=inputs / "thermo.json")
+        if notebook == RECONCILIATION:
+            assert set(namespace['tables']) == set(namespace['assemblies'])
+            assert namespace['tables']
+            for run, rows in namespace['tables'].items():
+                _check_exports(tmp_path / run, rows)
+            return
         rows = namespace["rows"]
         saved = _check_exports(tmp_path, rows)
         assert len(saved) == sum(len(r.time) for r in namespace['histories'])
@@ -108,7 +116,7 @@ def test_workflow_notebook_inputs_and_exports(tmp_path, notebook, relocate):
     """
     assert (notebook.parent / 'README.md').is_file()
     assert (notebook.parent / 'inputs/mechanism.json').is_file()
-    thermo = notebook.parent / 'inputs/thermo.json'
+    thermo = (notebook.parent.parent if notebook == RECONCILIATION else notebook.parent) / 'inputs/thermo.json'
     assert thermo.is_file()
     result = subprocess.run([sys.executable, '-c',
         "import runpy, pathlib, sys; "

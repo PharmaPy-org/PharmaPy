@@ -26,6 +26,8 @@ from PharmaPy.Streams_Refactored import LiquidStream
 from .mechanisms import ConfiguredRates, PathwayMetabolism, RateReconciledCulture, WorkingVolume, DeclaredStreamDensity
 from .input_format import _finite_number, _numeric_vector, normalize_forward_inputs
 from .numerical import inventory_limits
+from .culture import _validate_references
+from .rate_providers import RuleGraphRateProvider
 from .construction_checks import consistent_quantity, density_contract, reaction_contract
 from .BioreactorUnitConverter import BioreactorUnitConverter
 
@@ -1301,6 +1303,20 @@ def build_bioreactor(case: Mapping, definition: Optional[Mapping] = None,
                                     rate_provider=definition.get('rate_provider'))
     else:
         mechanism = _reconciled_mechanism(definition, conditions)
+    # Only native rule graphs use these liquid snapshot fields. Other
+    # providers own their input contracts, including any extra state.
+    if not isinstance(mechanism, RateReconciledCulture):
+        pathway = isinstance(mechanism, PathwayMetabolism)
+        provider = mechanism.uptake_provider if pathway else mechanism.rate_provider
+        if isinstance(provider, RuleGraphRateProvider):
+            graph = provider.definition
+            states = {"volume_l"}
+            if pathway:
+                states.add("biomass_kg")
+            for rule in graph.rule_graph:
+                _validate_references(rule["expression"], rule["identifier"], ref=None,
+                                     state=states, condition=conditions, parameter=graph.parameters,
+                                     constant=graph.constants, concentration=phase.name_species)
     policy = operation.get("volume_policy", "native")
     if policy not in {"native", "working-volume"}:
         raise ValueError("volume_policy must be native or working-volume")

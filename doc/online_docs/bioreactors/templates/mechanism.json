@@ -1,6 +1,6 @@
 {
   "schema_version": 3,
-  "$comment": "Schema 3: physical setup in operation; solver settings in numerical.",
+  "$comment": "Schema 3: physical setup in operation; solver settings in numerical. See guide.json.",
   "mechanism": null,
   "operation": {
     "carrier_density_kg_l": null,

@@ -1,68 +1,431 @@
-# Bioreactor construction contracts
+# Bioreactor user guide
 
-`build_bioreactor(document, thermo_path=path)` composes native PharmaPy phases,
-mechanisms, vessels and integrators. The process document is a single combined
-schema-3 mapping. `operation` contains physical conditions and the recipe;
-`numerical` contains solver controls. Species, rates, parameters and material
-inventories remain input-defined. The existing thermodynamic file is unchanged.
+`mechanism.json + thermo.json → build_bioreactor → native phase + mechanism +
+BatchReactor/SemiBatchReactor/ContinuousReactor → solve_unit → DynamicResult`.
 
-## Input migration
+Biological equations and operating conditions come from inputs. Native PharmaPy
+objects supply material/energy balances, integration, observations and estimation.
+Start with a [standalone example](../../../examples/bioreactors/README.md) or the
+[input templates](templates/README.md).
 
-Separate schema-1/schema-2 case and mechanism files are no longer accepted.
-Combine the physical case's operation, conditions and recipe into `operation`,
-and move its solver settings to `numerical` in the mechanism document. The
-maintained examples and fixtures use this combined declaration. Compiled mappings
-returned by internal normalization are constructor arguments, not a second input
-format. No runtime translation of an old public schema remains.
+## 1. Choose the biological model
 
-Recipe times must be explicit quantities such as `{"unit":"h","value":3}`,
-or scalar values with `operation.recipe.time_unit` declared. Output-step units
-never supply physical recipe units. Events beyond the runtime are errors;
-equal-time events run in recipe order. Nearby times are never merged.
-Initial material changes and terminal operations retain both event sides at the
-same time. Adjacent solve windows apply their shared events once. Use
-`assembly.reset()` before replaying the recipe.
-Volumes, flows, densities and
-target concentrations use `{unit,value}` quantities; composition uses
-`concentrations: {unit,values}`. Unknown fields are errors, including misspelled
-built-in provider validity settings. Registered providers retain their own
-explicit declaration contracts.
+| Input mechanism | Choose when | Starting example |
+| --- | --- | --- |
+| `configured-kinetics` | You have explicit volumetric biological source equations or fitted source-rate models. | `Doyle_Exercise_4_15` |
+| `pathway-lp` | A reduced pathway map and objective determine feasible activity under uptake capacities. | `generic_batch` |
+| `rate-reconciled-culture` | Predicted/observed rate targets need reconciliation with a metabolic network. | `tests/Bioreactor/fixtures/reconciliation/analytic_balances` |
 
-The idealized `target_concentration` addition requires explicit working volume: it
-adds solute without specifying displaced or added liquid volume. Native-volume
-operation rejects this event during construction, including a zero-dose target.
-Use `stock_to_target` with declared stock composition/density, or a volume-defined
-feed, when the addition must also change native liquid volume.
+These homogeneous reactor models are not restricted to an organism. Supply a model,
+units and parameters for your process; the simulator does not infer missing biology.
 
-## Material, volume and withdrawal
+## 2. Configure and run
+
+Copy an example's two inputs. `mechanism.json` includes `operation` for physical
+setup, conditions and recipe selection, and `numerical` for solver settings.
+It also declares initial species and populations, equations or network,
+parameters and the feed and sampling recipe.
+`thermo.json` supplies the native phase properties needed by that run. Blank
+properties are not zero; populate them before using additional thermal/phase physics.
+
+```python
+import json
+from pathlib import Path
+from PharmaPy.Bioreactors import build_bioreactor
+
+folder = Path('examples/bioreactors/generic_batch/inputs')
+model = json.loads((folder / 'mechanism.json').read_text())
+assembly = build_bioreactor(model, thermo_path=folder / 'thermo.json')
+histories = assembly.solve(verbose=False)
+```
+
+The example notebooks show CSV/PNG/SVG exports from native DynamicResult histories.
+The fragments below show individual options within the process input.
+
+Direct kinetics select `mechanism: "configured-kinetics"` with
+`model.kinetics.rule_graph`, `species_mass_rates` (species → output rule), and
+`rate_unit`, e.g. `g/(L day)`. Unmapped species have no biological source.
+dFBA selects `mechanism: "pathway-lp"` and supplies `model.pathways` with state/pathway
+IDs, exchange/growth/objective coefficients and uptake constraints. Reconciliation
+selects `mechanism: "rate-reconciled-culture"` with `network`, kinetic output maps,
+explicit flux bases and a reconciliation policy. Keep inactive sections empty.
+
+### Input and recipe contracts
 
 Between events, each liquid species obeys a mass balance. Its rate of change
 [kg/s] equals inflow minus outflow plus net transfer and biological production
 (or consumption with a negative sign). Mass concentration [kg/L] is species
 mass [kg] divided by current liquid volume [L].
 
-Pathway and reconciled mechanisms store population and product separately from
-the native liquid species. They therefore require `volume_policy: "working-volume"`.
-This represents prescribed liquid working volume, adjusted by declared feeds and
-withdrawals. It prevents a numerical disappearance of broth volume when liquid
-substrate moves into an auxiliary population pool. It does not invent a cell
-density, add population mass to native phase properties, or prove elemental
-closure. Configured kinetics can represent biomass as an explicit liquid species
-and use native volume, or use the same explicit working-volume contract.
+Use one combined schema-3 process declaration. Older separate case/mechanism
+schemas are not accepted: move operation, conditions and recipe selection into
+`operation`, and solver settings into `numerical`. Internal compiled mappings
+are constructor arguments, not another public input format.
 
-Initial declared mass and volume must agree with the selected mixture density.
-The default checks actual native mixture properties. An explicit constant-mixture
-density is a separate physical assumption, not a carrier-density fallback.
-Redundant quantities use an arithmetic roundoff allowance proportional to their
-scale. Feed density and initial mixture density remain separate declarations.
+Recipe times need an explicit `{unit,value}` or `operation.recipe.time_unit`;
+output-step units never determine physical event times. Volumes, flows, densities
+and target concentrations use `{unit,value}`; compositions use `{unit,values}`.
+Unknown fields and events beyond runtime are errors.
 
-`operation.material_limiter` selects the native vessel's `limiter_policy`:
-`smooth` retains the native default; `hard` applies the exact feasible transfer
-limit. Requesting outlet data never changes the limiter. A direct vessel user
-can select the same option. The hard policy has a derivative kink at the
-availability boundary; it is not a general redesign of native smoothing.
+`target_concentration` is an idealized solute addition without added liquid
+volume and requires `working-volume`, even for zero dose. Use `stock_to_target`
+with stock composition/density, or a volume-defined feed, for physical additions.
 
-## Metabolic and population scope
+### Optional pathway selection among primary optima
+
+In `model.pathways`, add this optional configuration, replacing the identifiers
+and scales with those of your declared pathways:
+
+```json
+"secondary_optimization": {
+  "policy": "scaled-minimum-norm",
+  "reference_scales": {"pathway_a": 1.0, "pathway_b": 2.0}
+}
+```
+
+The primary objective and constraints remain unchanged. On that optimal face,
+the solver minimizes `sum((v_j / reference_scales[j])**2)`. Every pathway needs
+one finite positive scale, in the same units and normalization as its flux.
+Scales define a modeling preference, not fitted trajectory corrections or an
+inferred enzyme cost. Rename or reorder scales with their associated pathways;
+convert them with the flux coordinates when changing units.
+
+The result reports `closure_policy_id = highs:pathway-lp:scaled-minimum-norm`
+and the negative squared norm as `secondary_objective` (maximization convention).
+Failed feasibility or optimality checks raise an error. Omitting the field, or
+setting it to `null`, retains a deterministic numerical selection. Primary-optimum
+exchange and growth intervals are reported by default, including when a secondary
+policy selects one flux vector. The intervals expose alternative admissible source rates.
+
+## 3. Replace kinetics without replacing the reactor
+
+### Provider substitution
+
+The built-in `rule-graph` provider evaluates declared kinetic expressions and
+returns `RateProviderResult`: named finite rates, matching units, provider identity,
+version, validity status and diagnostics. Declare `output_units` for every output.
+Optional `validity_domain` bounds refer to named rules; explicitly choose
+`extrapolation: "error"` or `"allow"` when bounds are supplied.
+
+For a custom model, call `register_rate_provider(name, factory)` before construction.
+The factory receives the declaration, model definition and expected output names.
+Its instance implements `evaluate(snapshot, conditions)`. Concentrations in the
+snapshot use mmol/L; population and other state fields retain their declared bases.
+Direct kinetics outputs match `species_mass_rates` and `rate_unit`. Reconciliation
+outputs match the configured flux bases. Pathway uptake providers return
+nonnegative capacities in mol/(kgDW time), with time matching `flux_time_unit`.
+Replace coupled outputs consistently to preserve the declared balances.
+
+`test_bioreactor_mechanism_interchange.py` checks configured and pathway
+routes against independent batch/fed-batch biomass and nutrient balances before
+depletion. Configured biomass is a native phase species; pathway biomass is an
+auxiliary state. Providers must preserve the declared rate and validity contracts.
+
+## 4. Predict measured fields
+
+A measurement declaration (for example
+`examples/bioreactors/ecoli_ye_fed_batch/inputs/observations.json`) names each
+measured field, the phase species it measures, `quantity: "concentration"`, the
+reported unit (such as `g/L` or `mmol/L`), the source-file `time_key` and
+`value_key`, and `event_side`. At a scheduled event time the solution holds the
+state before and after the event; `pre` selects the first, `post` the second.
+
+```python
+observations = read_observations(declaration, reference["measurements"])
+histories = assembly.solve(report_times=sampling_times(observations))
+prediction = predict_measurements(assembly, histories, declaration, observations)
+```
+
+Each field keeps its own sampling grid; paired samples are stably sorted by time. Times are in seconds and
+values use the declared unit; concentrations are species inventory divided by the
+recorded liquid volume. `report_times` adds the sampling times to the native
+grid, so predictions come from accepted solver states rather than interpolation.
+Adaptive SciPy steps are unchanged by reporting. Fixed-step grids define the
+numerical method, so their sampling times must already lie on the grid.
+Missing observations are omitted from the source, never encoded as NaN.
+
+`prediction.measurements[field].x` contains sorted times [s] and
+`.values` contains the corresponding concentrations or temperatures. Both
+observations and predictions are native `Experiment` objects containing native
+`Measurement` objects, including explicit `event_side` metadata. Repeated times
+keep their relative order. Original source rows remain in
+`observations.kwargs["source_data"]`.
+Invert `np.argsort(source_times, kind="stable")` to recover their original order.
+
+## 5. Save and reload forward provenance
+
+Forward and fitted records share PharmaPy's `CalibrationRecord`, `DataSource`,
+`ParameterRecord`, `Transformation` and `FieldRecord` contracts. There is no
+bioreactor-specific JSON schema. This replaces the unreleased `make_record`,
+`write_record`, `read_record` and `record_observations` dictionary API: use native
+record construction, `.save()`, `CalibrationRecord.load()` and `.experiments`.
+
+The maintained example helper constructs these native objects and checks input
+snapshot identity before replay. From the repository root, with a canonical
+combined process input and existing metadata loaded:
+
+```python
+from PharmaPy.Records import CalibrationRecord
+from examples.bioreactors._shared.records import (
+    forward_record, native_fields, replay_forward,
+)
+
+record = forward_record(
+    "F10", case, thermo, declaration, reference["measurements"],
+    provenance=dict(manifest["provenance"], origin="literature"),  # This source is published literature.
+    parameter_metadata=manifest["parameter_metadata"],
+    revision=revision,  # Actual code revision; identify local changes explicitly.
+    predictions=prediction,
+    fields=native_fields(assembly.unit, histories, "F10"),
+)
+record.save(output_dir / "forward-record.json")
+loaded = CalibrationRecord.load(output_dir / "forward-record.json")
+replay, histories, prediction = replay_forward(loaded, output_dir / "replay")
+```
+
+The record stores canonical process, thermo, declaration and original observation
+snapshots in native experiment callback inputs. Replay reconstructs the existing
+thermo input at the new destination. It reuses an existing file only if the
+content and species order agree. It verifies SHA-256 content identities and
+calls the public builder. Hashes detect changed content; they are not
+authentication. Native `CalibrationRecord.load()` alone validates its own record
+contract; the example replay boundary additionally checks snapshot hashes,
+complete parameter coverage and prediction grids.
+
+Native ordered records survive JSON key sorting. Every parameter retains its
+unit, basis and source bounds or explanation for unspecified bounds. Source
+search bounds are provenance, not new forward solver constraints. Native fields
+retain units, component columns and state/algebraic identity; names identify
+segments, preserving discontinuous boundary samples. No quality attribute is
+invented. Unfitted records have `ParameterRecord.fitted is None` and no optimizer
+execution. Parameter-free forward records use an empty parameter sequence and reject
+estimator reconstruction; no dummy parameter or covariance is required.
+
+## 6. Report algebraic kinetic quantities
+
+Configured kinetics accept optional `model.kinetics.reported_rates` entries;
+reconciled kinetics place these under `model.kinetics.kinetic_outputs.reported_rates`:
+
+```json
+"reported_rates": {
+  "oxygen_uptake": {
+    "rule": "oxygen_uptake",
+    "unit": "g/(L h)",
+    "basis": "g oxygen per litre of liquid per hour"
+  }
+}
+```
+
+The named rule must exist and any replacement rate provider must return it with
+its declared unit. This registers a native postprocessed field (for example
+`oxygen_uptake_liquid0`); it does not add a material source or solver state.
+Values use the declared reporting unit without implicit conversion. Equations
+must therefore match their units and basis, just as for other rule expressions.
+A `rule` reports a kinetic target. Reconciled reports can instead declare an
+`expression`, for example `{"accepted_flux": "growth"}`, with its `unit` and
+`basis`. Such expressions use the accepted instantaneous network fluxes at each
+reported state, with native inlet/withdrawal supply included. Flux leaves retain
+the original reaction coordinates: expressions must explicitly convert amount,
+population and time bases. They do not reconstruct historical fixed-step averages.
+
+The E. Coli Yeast-Extract Fed-Batch Process retains `oxygen_uptake_liquid0` for
+kinetic demand and adds `accepted_oxygen_uptake_liquid0` for the accepted network.
+Neither output adds dissolved-oxygen balances or control dynamics.
+
+## 7. Verify before scientific use
+
+Run `python -m pytest -q -p no:cacheprovider -o pythonpath=. tests/Bioreactor` in
+the documented Python 3.11 environment. Tests select headless plotting themselves.
+For a new process, assess inventory/constraint residuals, time-step/tolerance
+refinement, rate-provider domain coverage and independent measurements.
+
+## Continuous culture
+
+Set `operation.mode` to `continuous` to build the native `ContinuousReactor`.
+Existing named flow events specify sterile or nutrient-containing inlets, in the
+same units used for fed-batch. The native volume controller targets the initial
+liquid volume, with a well-mixed outlet. At that target, total outlet flow equals
+total inlet flow. With no flow, there is no imposed dilution.
+
+Phase species and separate biomass, cells and product inventories leave with the
+liquid. Exposure integrals do not. For pathway and reconciliation mechanisms,
+finite-step feasibility includes signed outlet withdrawals before accepting
+metabolic fluxes. `operation.material_limiter` explicitly selects `smooth` (the unchanged native
+default) or `hard` (the exact feasible transfer limit). Requesting outlet rates
+never changes that choice. Hard limiting has a derivative kink at availability;
+qualify adaptive behavior for the selected model. Infeasible fluxes and failed
+integration remain errors; this does not implement cell retention or perfusion.
+
+`working-volume` enables additive inlet/outlet volume accounting and explicit
+solution-density hooks on native streams. `native` retains native mass/density
+volume. Samples and boluses change volume immediately; the native controller
+then relaxes toward its initial target when inlet flow permits. Constant-volume analytical chemostat
+formulas apply at the target with balanced continuous flows.
+
+See [generic chemostat](../../../examples/bioreactors/generic_chemostat/README.md)
+for source inputs and a notebook. Its configured and pathway models encode the
+same Monod law and are checked against analytical dilution, yield balance,
+positive equilibrium and washout. Reconciliation receives the same transport
+contract.
+
+## Construction assumptions and physical-basis checks
+
+`assembly.input_audit()` includes a `construction` record: native reactor and
+mechanism, thermodynamic species order, initial mass/volume/temperature, density
+and thermal choices, defaults, auxiliary material states, numerical settings,
+and conservation/unit-check scope. It is a snapshot of construction; mutating
+native objects afterward does not rewrite that record. The existing feed audit
+still identifies unknown compositions before a strict-input solve.
+
+### Carrier, feed and mixture densities
+
+`carrier_density_kg_l` describes the carrier. A feed's `density_kg_l` describes
+that feed. Neither should be silently interpreted as a measured reactor mixture
+density. The optional `operation.density` makes the initial mixture contract
+explicit, without another input file:
+
+```json
+"density": {"mode": "constant-mixture", "value": 1.05, "unit": "kg/L"}
+```
+
+This is an illustrative density, not a recommended biological value. It defines
+the initial mass/volume consistency check. With native-volume configured kinetics,
+it also defines the mixture density used to obtain volume from liquid mass.
+Working-volume models instead retain their explicitly prescribed volume dynamics;
+an initial density declaration does not replace that volume contract. Alternatively:
+
+```json
+"density": {"mode": "native-phase"}
+```
+
+uses native mixture properties at the declared composition and temperature.
+The current native pure-liquid density implementation is temperature independent;
+mixture density can change with composition. This option does not supply a new
+temperature-density correlation. Initial mass must agree with declared volume
+times the selected initial mixture density, using scale-dependent arithmetic
+roundoff rather than a fixed physical mass allowance. The builder does not
+rescale inventories to force agreement.
+
+Omitting `density` selects actual native mixture properties for the initial
+consistency check. Carrier density remains a separate feed/carrier declaration;
+it is never silently substituted for the initial mixture density. Pathway and
+reconciled population/product models require `volume_policy: "working-volume"`
+because their auxiliary inventories are outside the native liquid species.
+Configured kinetics may use native volume when the relevant material pools are
+represented in the native phase. Working volume does not add those auxiliary
+pools to native phase properties or establish elemental closure.
+
+### Scheduled operations at the endpoint
+
+A one-point result preserves the state before initial material changes.
+Interior events retain the preceding
+segment's pre-event endpoint and the next segment's post-event initial point.
+Events at the final time apply exactly once, followed by a one-point native
+result holding their post-event state. No integration occurs beyond the requested
+runtime. A final flow change updates the inlet configuration but transports no
+material after that endpoint. At equal times, recipe order is physical order:
+sampling before a feed generally differs from sampling after it.
+
+Auditing and solving use the same declared-unit event-time conversion. Distinct
+representable instants remain distinct; nearby requested times are not snapped
+to events or endpoints. Call `assembly.reset()` before replaying the
+recipe. Adjacent solve windows share the already applied endpoint. Consumers
+iterating histories must allow a one-point first or last segment.
+The JSON Assimulo path enables the existing native continuous-reporting option
+to retain requested times near the last solver step; it does not interpolate
+missing rows afterward or silently retry with different tolerances.
+
+### Optional units for named kinetic forms
+
+A named relationship may declare `units` for every input and its `output`:
+
+```json
+{
+  "relationship": "maintenance-uptake",
+  "inputs": {
+    "growth": {"parameter": "rates.growth"},
+    "yield": {"parameter": "yields.biomass"},
+    "maintenance": {"parameter": "maintenance.substrate"}
+  },
+  "units": {
+    "growth": "1/h", "yield": "gDW/g",
+    "maintenance": "g/(gDW day)", "output": "g/(gDW h)"
+  }
+}
+```
+
+The named equation is checked dimensionally and its explicit unit conversions
+become ordinary rule-graph multiplications. Parameter references remain live;
+conversion does not freeze parameters or create a second evaluator. In this
+example, maintenance is converted from per day to per hour before addition.
+Dry biomass (`gDW`), wet biomass (`gWet`), ordinary mass, molecular amount and cell
+count are distinct bases. A mass yield cannot be replaced by a cell yield without
+an explicit, justified relationship between them.
+
+Supported units use existing mass, molar, volume, time and cell conversion tokens,
+plus mass tokens suffixed `DW` or `Wet`. Examples include `mmol/L`, `1/s`,
+`gDW/L`, `g/(gDW h)`, and `10^6 cell/(L h)`. List-valued inputs (`terms` and
+`inhibitors`) require matching lists of unit mappings. Unsupported unit syntax
+fails explicitly; arbitrary powers and symbolic unit expressions are not parsed.
+Direct `concentration` leaves return mmol/L and cannot merely be relabeled g/L.
+Perform any molecular-weight conversion explicitly in the expression.
+
+For a typed relationship directly mapped by `species_mass_rates`, its output
+must match the configured `rate_unit` in physical basis and numerical scale.
+Choose that output unit explicitly; the existing native source-rate converter
+then handles conversion to solver units. This preserves a rule's declared units
+for other graph consumers and reported outputs. A specific uptake rate cannot
+enter a volumetric mass balance without its population multiplier. Existing untyped expressions remain
+supported. Arbitrary operator graphs and reference chains are **not** subject to
+general dimensional inference: their declared units and biological meaning remain
+the model author's responsibility. The construction audit records this limit.
+
+### Declared conservation versus trajectory accounting
+
+Optional `operation.conservation` accepts exactly `basis`, `reactions`, and
+`invariants`. `basis` is `kg/extent` or `mol/extent`. Each named reaction maps
+species to signed coefficients; omitted reaction species mean zero. Molar
+coefficients are converted using the native molecular weights. Each invariant
+requires a `unit`, complete species `coefficients` in that unit/kg, and an
+`absolute_tolerance` in that unit/extent. A complete declaration checks the
+invariant-weighted reaction matrix against that explicit tolerance. Unknown
+species, invalid numbers and violated complete invariants fail construction.
+Missing species coefficients yield `not_assessable`, rather than invented
+elemental compositions or a claimed conservation pass.
+
+This structural check concerns the **declared matrix only**. It does not prove
+that a custom kinetic graph implements that matrix, or account automatically for
+separately tracked biomass, cells, products or omitted species. The native
+mechanism's existing conservation audit is reported separately.
+
+`assembly.balance_report(histories, **evidence)` delegates to the existing
+`diagnostics.inventory_report`. Supply independently justified inlet, outlet,
+transfer and biological ledgers [kg/s], event jumps [kg], residual budgets and
+quadrature-error bounds. Never derive an expected source ledger from observed
+state differences. Missing evidence remains `not_assessable`; unresolved
+quadrature remains distinct from passed or failed accounting.
+
+## Biological relationships
+
+| Relationship | Required inputs | Equation / conditions |
+| --- | --- | --- |
+| `saturating-uptake` | maximum, substrate, half_saturation | qmax S/(K+S), existing nonnegative-substrate Monod evaluation; K>0, qmax≥0 |
+| `additive-inhibition` | rate, inhibitors: {concentration, constant} list | rate/(1+Σ I/K); K>0; additive, not multiplicative inhibition |
+| `yield-sum` | terms: {rate, yield} list | Σ Yᵢqᵢ; Yᵢ≥0; rates may include signed maintenance offsets |
+| `capacity-limited-rate` | rate, capacity | rate C/(C+rate); C>0, intended nonnegative rate; smooth attenuation, not clipping |
+| `net-production` | production, yield, consumption | Y production−consumption; Y≥0 |
+| `maintenance-uptake` | growth, yield, maintenance | growth/Y+maintenance; Y>0, maintenance≥0; yield must not already incorporate maintenance |
+| `linear-transfer` | coefficient, equilibrium, concentration | coefficient×(equilibrium−concentration); coefficient≥0; absorption or stripping |
+
+Named forms expand into ordinary graphs without mutating inputs or reordering
+dependencies. Constrained coefficients are finite scalar literals or scalar
+parameter references; state-dependent inputs accept expressions. Forward
+references and duplicate output identifiers are errors. Luedeking–Piret composition
+uses `yield-sum`. Supply gross synthesis rather than net growth after death or
+dilution. Species concentration leaves use mmol/L; output mappings and yields
+must use compatible physical bases. See [typed inputs](#optional-units-for-named-kinetic-forms).
+
+## Population and optimization contracts
 
 Pathway activities are nonnegative. Represent reversible pathways with separate
 forward and reverse activities. Exchange matrix rows follow `state_ids` and
@@ -76,82 +439,105 @@ all species keys in that mapping gain the prefix `exchange:`. Reported
 ambiguity includes alternatives indistinguishable within solver tolerances.
 
 Pathway optimization is scaled before solving and audited in original physical
-coordinates afterward. A primary growth optimum can permit different exchange
-rates. Reported source intervals expose that ambiguity; a deterministic numerical
-tie-break is not evidence for a unique biological prediction. An explicitly
-selected secondary objective is a modeling choice. Reconciliation never searches
-beyond its declared maximum relative half-width, including nondividing increments.
+coordinates. A full-rank certificate from nonzero optimal dual constraints can
+establish a unique primary flux; activity at a vertex alone cannot. Certified
+solutions avoid redundant lexicographic solves; requested minimum-norm selection
+still executes. Reconciliation never searches beyond its declared maximum
+relative half-width, including when increments do not divide that maximum.
+Unweighted, relative-regularized and unit-scaled reconciliation objectives are
+distinct modeling choices.
 
-A full-rank certificate from nonzero optimal dual constraints can prove the
-primary flux is unique. In that case the audited primary solution is retained
-without redundant lexicographic solves; an explicitly requested minimum-norm
-policy still executes. Activity at a vertex alone is not this certificate.
+For frozen growth `mu`, death `kd` and dead-cell degradation `kr`, population
+updates solve `dX/dt=(mu-kd)X` and `dD/dt=kd*X-kr*D` exactly, including deaths of
+newly born cells and the continuous removable-singularity limit. This does not
+make a coupled reactor step exact: changing rates and material-exposure
+quadrature require refinement. Supported states are dry biomass or viable/dead
+cells; integrated viable-cell exposure retains the declared cell/time/volume basis.
 
-For frozen growth `mu`, death `kd` and dead-cell degradation `kr`, the viable/dead
-model solves `dX/dt=(mu-kd)X` and `dD/dt=kd*X-kr*D` exactly for the population
-update. Newly born cells can die within the same step. The removable exponential
-singularity is evaluated continuously. This exactness does not apply to a whole
-reactor with changing coefficients: fixed-step material exposure still uses its
-stated quadrature and requires step-refinement evidence.
+`TransferResult.aux['material_rate_error_budget']` conveys the audited
+reconciliation residual allowance to the native empty-pool diagnostic. It aligns
+with written material rates and must be finite and nonnegative; omission gives
+zero allowance. It changes neither those rates nor independently declared
+inventory acceptance.
 
-The supported population descriptions are the explicit dry-biomass and
-viable/dead-cell contracts defined by the selected mechanism and quantity basis.
-Integrated viable-cell exposure has its declared cell/time/volume basis. This is
-not a general physiology language or a claim that every organism's populations,
-lysis, gas transfer or intracellular metabolism are represented.
+## Numerical solver selection and fast reactions
 
-Auxiliary populations/product are not silently added to native thermal holdup.
-A working-volume correction alone therefore does not qualify a thermal model
-whose omitted pools have material heat capacity. Use explicitly represented
-species and physical thermal inputs for such a claim, and audit the actual pools.
+Select `numerical.backend` as `scipy`, `assimulo` (optional native CVode) or
+`fixed-step`. SciPy `method` accepts BDF (default), Radau, LSODA, RK45, RK23 or
+DOP853. Adaptive backends require explicit `relative_tolerance` and
+`absolute_tolerance`; `maximum_step` carries its time unit. No failure triggers
+automatic method switching or tolerance changes. Fixed-step propagation requires
+step refinement. Optional native IDA is exercised separately by DAE tests.
 
-## Native observations and records
+The builder uses the native `ScipyBackend`. Its opt-in controlled Jacobian uses
+perturbations `relative_step * max(abs(y), state_scale)` to avoid adaptive probes
+amplifying optimizer noise. Its inventory boundary option stops at depletion,
+sets the root inventory to zero, and restarts. Roots are not reported unit events;
+native event/restart budgets remain applicable. Only stationary rates within
+`boundary_tolerance / solve_duration` are zeroed. Materially negative empty-pool
+rates raise; uptake must remain feasible with incoming supply.
 
-`read_observations` and `predict_measurements` use native `Experiment` and
-`Measurement` objects. `Measurement.event_side` specifies `pre` or `post` for a
-scheduled discontinuity; `None` preserves the native undeclared default.
-Bioreactor sampling selects actual stored event sides without interpolation.
-Native measurement times are ordered. Import retains original source snapshots
-and uses a stable paired sort, preserving repeated samples and field identity.
+Both adaptive routes use the inventory-rate feasibility evaluator instead of the
+vessel's unrelated one-second limiter horizon, and return owned derivative arrays.
+CVode retains native integration without SciPy's root projection. With omitted
+inventory acceptance, both reject output below the inherited `-1e-12` cutoff
+in native inventory units; SciPy reports smaller negative values as zero while
+CVode retains them. This fixed cutoff is not a scale-independent accuracy bound.
 
-Use native `CalibrationRecord` for unfitted forward records as well as fitted
-records, with `DataSource`, `Transformation`, `ParameterRecord`, `FieldRecord`
-and `ModelRevision` metadata. The parallel bioreactor provenance module is
-removed. Record source hashes and transformations explicitly; storing a hash
-alone is not a claim that arbitrary snapshots have been checked during replay.
-The introducing tests exercise native serialization and a real replay callback;
-maintained downstream examples supply the process-specific replay handoff.
+### Explicit inventory acceptance
 
-## What the tests establish
+Optionally add an absolute error requirement to the existing `numerical` mapping:
 
-The small examples and synthetic fixtures qualify equations, physical accounting,
-unit invariance, input failures, solver handoffs and replay. The synthetic growth
-chain has independently derived flux targets and a formal conserved inventory.
-It replaces unverified organism-specific coefficients in generic tests. Numerical
-regression counterexamples are labeled as optimizer problems with pinned source
-identity; they are not biological measurements or validation datasets.
+```json
+"inventory_acceptance": {
+  "mass_j": {"unit": "ng", "value": 1.0}
+}
+```
 
-## Introducing examples
+This example is exactly the inherited `1e-12 kg` budget expressed as one
+nanogram; it is a compatibility example, not a recommended accuracy for every
+process. Choose requirements from the physical quantities that need to be
+resolved, then independently qualify the solver settings by convergence.
+An integration `absolute_tolerance` is not a guaranteed global error bound.
 
-- [Direct kinetics](../../../examples/bioreactors/direct_kinetics/README.md) supplies
-  independent batch, fed-batch and continuous balance references without an
-  optimization closure.
-- [Pathway batch](../../../examples/bioreactors/generic_batch/README.md),
-  [fed-batch](../../../examples/bioreactors/generic_fed_batch/README.md) and
-  [chemostat](../../../examples/bioreactors/generic_chemostat/README.md) demonstrate
-  a reduced exchange/growth optimization map.
-- [Reconciled culture](../../../examples/bioreactors/reconciled_culture/README.md)
-  runs the derived synthetic population/product chain using the real constrained
-  reconciliation closure. Its coefficients are explicit test assumptions.
+State names, native units and component order come from native solver metadata.
+`value` applies uniformly to that state's components. Alternatively, `values`
+is a mapping naming **every** indexed component, including the carrier; its
+JSON key order does not matter. Scalar mechanism inventories can be targeted
+by their unique native state names. Ambiguous, unknown or unconstrained states,
+unsupported unit conversions, incomplete component mappings, nonfinite values
+and negative budgets are rejected. Zero explicitly requires nonnegative output.
+The declaration can be omitted or null, but an empty mapping is an error.
 
-The current increment remains isothermal. A numerical feasibility budget emitted
-through `TransferResult.aux['material_rate_error_budget']` preserves the native
-empty-pool diagnostic while accounting for the explicitly audited reconciliation
-residual tolerance. It is aligned with written material rates and validated as
-finite and nonnegative; absent metadata gives zero allowance. The original rates
-are unchanged. This is neither physical uncertainty nor a guarantee of positivity
-between accepted states; independently declared inventory acceptance still applies.
-Parameter-free forward records use an empty parameter sequence, with no optimizer
-settings or parameter covariance. They retain native experiments and fields;
-estimator reconstruction is rejected explicitly. No dummy parameter is required.
-Domain approval remains separate from this software contract.
+`Bioreactors.numerical.inventory_limits` converts declared units and binds the
+requirements after native compilation. One native `check_inventory` helper
+checks both adaptive backends, reporting the state/component, time, value, unit
+and limit on failure. Unspecified states retain the compatibility budget.
+With explicit acceptance, reported negative values within budget remain visible:
+no final output clipping is performed. Omission preserves legacy behavior,
+including SciPy's existing final clipping. SciPy's depletion-root algorithm is
+unchanged in both cases. The check covers reported states, not all internal
+solver stages, and does not establish strict positivity or conservation.
+
+Acceptance limits never change physical empty-pool feasibility, kinetic
+parameters, solver tolerances or the initial-inventory rules. A permissive
+output budget cannot authorize consumption from an empty pool.
+
+### Independent convergence trials
+
+`Bioreactors.verification.run_convergence` runs a fresh native assembly for each
+explicit numerical setting and retains every success or failure. Supply a
+common `report_times` grid in seconds and an explicit `reference_index`; there
+is no automatic retry, best-run selection or replacement of a failed reference.
+Overrides cannot alter the process or its inventory acceptance requirements.
+Supply the single combined schema-3 process declaration; separate or private
+compiled inputs are rejected before convergence trials begin.
+
+The returned records include raw liquid component masses, volumes, temperatures,
+minimum masses, total-mass changes and differences from the selected reference
+in their respective units. When both event sides are present in native
+histories, the post-event value is selected without interpolation; native
+terminal-event semantics are preserved. If the process genuinely conserves total liquid mass, supply
+the independently known `conserved_mass_kg` to obtain a conservation residual.
+Otherwise leave it unset: a fed or withdrawn inventory is not assumed constant.
+No extra input file or production integration path is introduced.

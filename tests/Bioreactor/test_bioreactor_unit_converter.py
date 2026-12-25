@@ -1,12 +1,24 @@
-"""Independent tests for the capabilities introduced at this stack head."""
+"""Independent physical conversions and native integration of declared units."""
+
+from .input_helpers import canonical_input, build_case, read_input_json
 
 from .input_helpers import canonical_input, read_input_json
+
 import json
 from pathlib import Path
+
 import numpy as np
 import pytest
+
 from PharmaPy.Bioreactors import BioreactorUnitConverter as Units, build_bioreactor
+
+
 EXAMPLES = Path(__file__).parents[2] / 'examples/bioreactors'
+
+
+# Real fixture construction and independent qualification helpers.
+
+
 
 
 def test_arrays_native_phase_properties_and_invalid_values():
@@ -76,7 +88,7 @@ def test_rate_normalization_minutes_and_overflow():
 ])
 def test_equivalent_pathway_bases_preserve_native_simulation(amount, normalization, time, content, scale):
     p = EXAMPLES / 'generic_batch/inputs'
-    case, definition = [read_input_json((p/file)) for file in ('case.json', 'mechanism.json')]
+    case, definition = [read_input_json(p/file) for file in ('case.json', 'mechanism.json')]
     case['operation']['runtime']['value'] = .2
     reference = build_bioreactor(canonical_input(case, definition), thermo_path=p/'thermo.json').solve(verbose=False)[0]
     exchange = dict(amount_unit=amount, normalization=normalization, time_unit=time)
@@ -120,6 +132,27 @@ def test_cell_and_dry_mass_bases_require_supplied_cell_mass_only_when_crossing()
 def test_ambiguous_or_incompatible_pathway_bases_fail(exchange, growth):
     with pytest.raises(ValueError):
         Units(flux_time_unit='1/h', flux_basis=dict(exchange=exchange, growth=growth))
+
+
+def test_pathway_transfer_cap_uses_declared_exchange_basis():
+    p = EXAMPLES / 'batch_ecoli_dfba/inputs'
+    case, definition = [read_input_json(p/file) for file in ('case.json', 'mechanism.json')]
+    original = build_bioreactor(canonical_input(case, definition), thermo_path=p/'thermo.json').mechanism.model
+    model = definition['model']['pathways']
+    model['flux_basis'] = {
+        'exchange': dict(amount_unit='mmol', normalization='kgDW', time_unit='h'),
+        'growth': dict(amount_unit='1', normalization='none', time_unit='h')}
+    model['exchange_matrix'] = (np.asarray(model['exchange_matrix']) * 1000.).tolist()
+    uptake = definition['parameters']['rates']['uptake']
+    for name in uptake:
+        uptake[name] *= 1000.
+    converted = build_bioreactor(canonical_input(case, definition), thermo_path=p/'thermo.json').mechanism.model
+    for biomass in (.001, 1.):
+        first = original.solve_fluxes([10.8, .4, .21], biomass)
+        second = converted.solve_fluxes([10.8, .4, .21], biomass)
+        np.testing.assert_allclose(second.fluxes, first.fluxes, atol=1e-10)
+        np.testing.assert_allclose(second.extracellular_rates * converted.exchange_scale,
+                                   first.extracellular_rates, atol=1e-9)
 
 
 @pytest.mark.parametrize('source, target, value, expected', [
