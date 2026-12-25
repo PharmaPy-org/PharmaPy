@@ -1,0 +1,123 @@
+"""Independent equations and cross-family checks for declarative relationships."""
+
+
+from copy import deepcopy
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from PharmaPy.Bioreactors.relationships import expand_relationships
+from PharmaPy.Bioreactors.culture import evaluate_rule_graph, _validate_graph
+
+
+# Real fixture construction and independent qualification helpers.
+def relation(name, **inputs):
+    """Declare a named relationship through the normal configuration shape.
+
+    Parameters
+    ----------
+    name : str
+        Fixture name or requested property identifier.
+    **inputs : dict
+        Relationship inputs with the family's declared matching concentration and rate bases.
+
+    Returns
+    -------
+    dict
+        Relationship input expression, with the selected family's physical unit contract.
+    """
+    return {'relationship': name, 'inputs': inputs}
+
+
+def evaluate(expression, parameters=None):
+    """Evaluate the real named-rate or expression contract.
+
+    Parameters
+    ----------
+    expression : dict or float
+        Explicit rate expression; physical output units follow the selected relationship.
+    parameters : dict or None
+        Graph parameter values with the units required by the supplied expression.
+
+    Returns
+    -------
+    object
+        Evaluated result retaining the provider or relationship's declared output units.
+    """
+    model = {'rule_graph': [{'identifier': 'answer', 'expression': expression}]}
+    original = deepcopy(model)
+    expanded = expand_relationships(model, parameters or {})
+    assert model == original
+    assert expand_relationships(expanded, parameters or {}) == expanded
+    definition = SimpleNamespace(**expanded, parameters=parameters or {}, constants={})
+    _validate_graph(definition, ['answer'])
+    return evaluate_rule_graph(definition, SimpleNamespace(), {})['answer']
+
+
+# Public-path regressions, independent balances, and failure qualification.
+@pytest.mark.parametrize('substrate', [0., .001, 1., 1000.])
+def test_saturating_uptake_against_equation(substrate):
+    expression = relation('saturating-uptake', maximum={'parameter': 'v'},
+                          substrate=substrate, half_saturation={'parameter': 'k'})
+    assert evaluate(expression, {'v': 3., 'k': 2.}) == pytest.approx(3*substrate/(2+substrate))
+
+
+@pytest.mark.parametrize('count', [1, 2, 7, 31])
+def test_arbitrary_substrate_yields_and_inhibitors(count):
+    terms = [{'rate': float(i+1), 'yield': 1./(i+1)} for i in range(count)]
+    assert evaluate(relation('yield-sum', terms=terms)) == pytest.approx(count)
+    inputs = [{'concentration': float(i+1), 'constant': float(i+1)} for i in range(count)]
+    assert evaluate(relation('additive-inhibition', rate=4., inhibitors=inputs)) == pytest.approx(4/(1+count))
+
+
+@pytest.mark.parametrize('expression, expected', [
+    (relation('capacity-limited-rate', rate=3., capacity=2.), 1.2),
+    (relation('net-production', production=3., consumption=2., **{'yield': .5}), -.5),
+    (relation('maintenance-uptake', growth=.4, maintenance=.1, **{'yield': .5}), .9),
+    (relation('linear-transfer', coefficient=2., equilibrium=1., concentration=3.), -4.),
+])
+def test_independent_relationship_answers(expression, expected):
+    assert evaluate(expression) == pytest.approx(expected)
+
+
+def test_composition_and_explicit_equations():
+    uptake = relation('saturating-uptake', maximum=4., substrate=2., half_saturation=2.)
+    inhibited = relation('additive-inhibition', rate=uptake,
+                          inhibitors=[{'concentration': 3., 'constant': 1.}])
+    assert evaluate({'op': 'multiply', 'args': [inhibited, 2.]}) == pytest.approx(1.)
+
+
+@pytest.mark.parametrize('bad', [0., -1., float('nan'), float('inf'), True, {'parameter': 'missing'}])
+def test_invalid_affinity_rejected(bad):
+    with pytest.raises(ValueError):
+        evaluate(relation('saturating-uptake', maximum=2., substrate=1., half_saturation=bad))
+
+
+@pytest.mark.parametrize('expression', [
+    relation('unknown', rate=1.),
+    relation('yield-sum', terms=[]),
+    relation('yield-sum', terms=[{'rate': 1., 'yield': -.1}]),
+    relation('additive-inhibition', rate=1., inhibitors=[{'concentration': 1., 'constant': 0.}]),
+    relation('saturating-uptake', maximum=2., substrate=1.),
+    relation('saturating-uptake', maximum=-2., substrate=1., half_saturation=1.),
+    {'relationship': 'yield-sum', 'inputs': {'terms': []}, 'fallback': 1.},
+])
+def test_incomplete_or_unsupported_relationships_fail(expression):
+    with pytest.raises(ValueError):
+        evaluate(expression)
+
+
+def test_conflicting_ownership_and_forward_dependencies_fail():
+    with pytest.raises(ValueError, match='unique'):
+        expand_relationships({'rule_graph': [dict(identifier='a', expression=1.)]*2}, {})
+    with pytest.raises(ValueError, match='forward references'):
+        evaluate(relation('capacity-limited-rate', rate={'ref': 'unknown'}, capacity=1.))
+
+
+@pytest.mark.parametrize('factor', [1e-3, 1., 1e3])
+def test_equivalent_concentration_units(factor):
+    assert evaluate(relation('saturating-uptake', maximum=4., substrate=2.*factor,
+                             half_saturation=3.*factor)) == pytest.approx(1.6)
