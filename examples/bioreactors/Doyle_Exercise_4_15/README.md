@@ -80,8 +80,10 @@ python -m examples.bioreactors.Doyle_Exercise_4_15.calibrate
 python -m examples.bioreactors.Doyle_Exercise_4_15.calibrate --replay --refit
 ```
 
-Use `--output /path/to/new-directory` to preserve existing results. A nonempty
-destination is rejected. Generation and fitting are separate functions in the
+Use `--output /path/to/new-directory` to preserve existing results. Generation and fitting
+require a new or empty destination. Experiment names must leave room for
+their fitted files and the reserved calibration and thermo inputs. Noise
+labels must be distinct from `truth`. Zero noise is identified by its value. Generation and fitting are separate functions in the
 existing example; the generator itself still performs no fitting.
 Optional `--settings` and `--design` select other explicit JSON inputs for a
 new run. Replay uses the saved inputs and rejects replacement settings.
@@ -121,8 +123,8 @@ Generated evidence includes:
   linearized covariance, training/validation errors, code revision and dirty
   state, versions and content checksums.
 
-Replay verifies assets and model-source checksums, rebuilds from the saved native
-inputs, and compares predictions. `--refit` uses the native record's estimation
+Replay checks the required assets, model sources, parameter and experiment
+identities, covariance and convergence status before comparing predictions. `--refit` uses the native record's estimation
 and optimizer inputs, then checks the rerun through `CalibrationRecord.check_rerun`.
 Only the verified thermo asset path is rebound when the directory moves. The directory can be relocated; no original dataset
 path or serialized executable is needed. Use the same model source when replaying.
@@ -162,13 +164,13 @@ consumption remains `-growth/Y`. The provider explicitly maps species names
 and mmol/L-to-g/L factors, declares g/(L h) outputs, and rejects substrate
 outside its node interval. It supplies no analytic derivatives: native parameter
 finite differences operate through the same simulation handoff. A piecewise
-linear curve has slope changes at its nodes. The report records the substrate range visited during fitting.
+linear curve has slope changes at its nodes. The report separates observed and predicted substrate ranges at training sample times.
 
 Only D=0.06/h and 0.14/h enter fitting. D=0.12/h remains the interpolative
 holdout; D=0.154/h is a separate extrapolative holdout. The Haldane peak growth
 is about 0.1382/h, so the latter deliberately probes washout. Washout is a
 physically feasible declining-biomass trajectory, not a solver failure.
-Two predeclared starts are compared by training loss alone. Every start's
+Only numerically accepted starts compete on training loss. Every start's
 termination or exception is retained. No held-out score selects parameters,
 nodes, seeds or physical coefficients.
 
@@ -381,9 +383,10 @@ documentation if later committing this standalone benchmark package.
 ## Numerical fit acceptance
 
 The calibration report distinguishes solver termination from local numerical
-acceptance. `fit_acceptance` checks the feasible Gauss–Newton displacement for
-the single correction parameter at two secant resolutions, using the declared
-replay parameter budget and the provider's validity bounds. `converged` requires
+acceptance. `fit_acceptance` checks the feasible Gauss–Newton displacement
+at the declared parameter resolution and half that step. The single correction
+respects its provider bounds. For the interpolation table, minimum-norm least
+squares checks stationarity in informed directions and reports local rank. `converged` requires
 both a successful stopping reason and this assessment; replay with refitting
 applies the same check. A heavily damped, unchanged seed can therefore report
 `Small step` while remaining unaccepted. Training observations alone enter this

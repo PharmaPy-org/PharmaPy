@@ -140,7 +140,7 @@ def test_comparison_models_preserve_balances_and_exclude_truth_parameters():
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize('kind', ['monod', 'table'])
+@pytest.mark.parametrize('kind', ['monod', 'hybrid', 'table'])
 def test_comparison_fit_cannot_use_heldout_measurements(tmp_path, kind):
     """Changing held-out observations changes scores but cannot change a real fit."""
     from copy import deepcopy
@@ -173,6 +173,14 @@ def test_comparison_fit_cannot_use_heldout_measurements(tmp_path, kind):
     original, outcomes = fit_starts(experiments, splits, settings, [1.])
     perturbed, _ = fit_starts(changed, splits, settings, [1.])
     assert original is not None and perturbed is not None
+    assert outcomes[0]['accepted']
+    assert outcomes[0]['qualification']['local_rank'] == [1, 1]
+    if kind == 'hybrid':
+        settings['parameter_seed'] = [.4]  # [-], deliberately displaced from optimum
+        settings['optim_options']['mu'] = 1.e20  # [-], reproduce native LM stagnation
+        stalled, starts = fit_starts(experiments, splits, settings, [1.])
+        assert starts[0]['status'] == 'Small step'
+        assert stalled is None and not starts[0]['accepted']
     if kind == 'table':
         assert outcomes[0]['zero_information_parameters'] == ['responses.node2', 'responses.node3']
         assert not outcomes[0]['covariance_defined']

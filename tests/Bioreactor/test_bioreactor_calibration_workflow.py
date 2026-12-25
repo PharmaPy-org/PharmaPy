@@ -249,6 +249,10 @@ def test_small_step_stagnation_is_not_accepted(tmp_path, settings, short_design)
     assert report['stop_criterion'] == 'Small step'
     assert not report['converged']
     assert not report['fit_acceptance']['locally_stationary']
+    report['converged'] = True
+    (tmp_path/'stalled/fit-report.json').write_text(json.dumps(report))
+    with pytest.raises(ValueError, match='convergence'):
+        calibrate.replay(tmp_path/'stalled')
     assert report['metrics']['fit']['weighted_sse'] > report['metrics']['fit']['neutral_weighted_sse']
 
 
@@ -407,6 +411,33 @@ def test_changed_native_inputs_observations_and_predictions_are_rejected(workflo
         calibrate.replay(output)
 
 
+def test_replay_checks_saved_identity_and_covariance(workflow):
+    """The native record remains authoritative if report metadata drifts."""
+    output, report = workflow
+    path = output/'fit-report.json'
+    report['field_order'].reverse()
+    path.write_text(json.dumps(report))
+    with pytest.raises(ValueError, match='identities'):
+        calibrate.replay(output)
+    report['field_order'].reverse()
+    report['covariance'] = [[0.]]  # [-], inconsistent with the nonzero recorded variance
+    path.write_text(json.dumps(report))
+    with pytest.raises(ValueError, match='covariance'):
+        calibrate.replay(output)
+
+
+def test_replay_requires_complete_evidence(workflow):
+    """An omitted checksum cannot hide a missing standalone fitted input."""
+    output, report = workflow
+    name = report['heldout_experiments'][0]
+    asset = f'inputs/{name}-fitted.json'
+    (output/asset).unlink()
+    del report['sha256'][asset]
+    (output/'fit-report.json').write_text(json.dumps(report))
+    with pytest.raises(ValueError, match='incomplete'):
+        calibrate.replay(output)
+
+
 def test_wrong_parameters_and_nonfinite_cached_predictions_fail_replay(workflow):
     output, report = workflow
     saved = deepcopy(report)
@@ -429,6 +460,8 @@ def test_existing_outputs_and_invalid_selection_are_not_silently_replaced(workfl
     checksum = calibrate.digest(output/'fit-report.json')
     with pytest.raises(FileExistsError, match='new or empty'):
         calibrate.run_workflow(output)
+    with pytest.raises(FileExistsError, match='new or empty'):
+        generate_synthetic.generate(output/'data')
     assert calibrate.digest(output/'fit-report.json') == checksum
     settings['realization'] = 2  # [-], one past the short fixture's two realizations
     with pytest.raises(ValueError, match='realization is outside'):
@@ -490,11 +523,27 @@ def test_generation_names_cannot_escape_the_output_directory(tmp_path, short_des
     assert not (tmp_path/'data').exists()
 
 
+def test_generation_preserves_files_and_rejects_collisions(tmp_path, short_design):
+    """Reserve truth, settings and fitted-input names before any writes."""
+    output = tmp_path/'data'
+    for name in ('thermo', 'calibration', short_design['experiments'][1]['name']+'-fitted'):
+        short_design['experiments'][0]['name'] = name
+        with pytest.raises(ValueError, match='filename'):
+            generate_synthetic.generate(output, design=short_design)
+        assert not output.exists()
+    short_design['experiments'][0]['name'] = 'first'
+    short_design['noise_fractions'] = {'truth': 0.}  # [-], collision with ground truth
+    with pytest.raises(ValueError, match='filename'):
+        generate_synthetic.generate(output, design=short_design)
+    assert not output.exists()
+
+
 def test_zero_absolute_noise_floor_remains_a_valid_generator_input(tmp_path, short_design):
+    short_design['noise_fractions'] = {'control': 0., 'noisy': .01}  # [-], exact and 1% datasets
     short_design['absolute_sd_g_l'] = 0.  # [g/L], purely relative noise is a valid design
     manifest = generate_synthetic.generate(tmp_path/'data', design=short_design)
     assert manifest['design']['absolute_sd_g_l'] == 0.
-    with (tmp_path/'data/noise_0pct.csv').open() as stream:
+    with (tmp_path/'data/control.csv').open() as stream:
         rows = list(csv.DictReader(stream))
     assert rows and all(float(row['sigma_g_l']) == 0. for row in rows)
 

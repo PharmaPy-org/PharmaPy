@@ -17,6 +17,65 @@ else:
 HERE = Path(__file__).resolve().parent
 
 
+# Reserve the same filenames during generation and record replay.
+def workflow_assets(design: dict) -> set:
+    """List required relative paths and reject ambiguous output names.
+
+    Parameters
+    ----------
+    design : dict
+        Named experiments and noise levels [-].
+
+    Returns
+    -------
+    set of str
+        Generated paths relative to the calibration directory.
+
+    Raises
+    ------
+    ValueError
+        Identifiers are unsafe or filenames collide, including on case-insensitive disks.
+    """
+    names = [entry['name'] for entry in design['experiments']]
+    labels = design['noise_fractions']
+    if any(not isinstance(name, str) or not name or name in {'.', '..'}
+           or '/' in name or '\\' in name or ':' in name or '\0' in name
+           for name in [*names, *labels]):
+        raise ValueError('experiment and noise names must be plain file identifiers')
+    paths = ['inputs/thermo.json', 'inputs/calibration.json', 'predictions.csv',
+             'calibration-record.json', 'fit-residual-layout.csv', 'data/manifest.json', 'data/truth.csv']
+    paths.extend(f'data/{label}.csv' for label in labels)
+    for name in names:
+        paths.extend((f'inputs/{name}.json', f'inputs/{name}-fitted.json'))
+    if len({path.casefold() for path in paths}) != len(paths):
+        raise ValueError('experiment or noise filename conflicts with another workflow asset')
+    return set(paths)
+
+
+def new_output(output: Path) -> Path:
+    """Protect earlier evidence before generating any workflow files.
+
+    Parameters
+    ----------
+    output : Path
+        Proposed destination.
+
+    Returns
+    -------
+    Path
+        New or empty destination.
+
+    Raises
+    ------
+    FileExistsError
+        The destination contains existing evidence.
+    """
+    output = Path(output)
+    if output.exists() and (not output.is_dir() or any(output.iterdir())):
+        raise FileExistsError('workflow output must be new or empty')
+    return output
+
+
 def write_rows(path: Path, fields: list, rows: list) -> None:
     """Save named observation records without altering numerical precision.
 
@@ -64,7 +123,9 @@ def generate(output: Path, *, truth_theta: float = 0., design: dict = None,
     ValueError
         Truth is nonfinite/out of domain, or the design is malformed.
     RuntimeError
-        A reference integration fails or independently computed solutions disagree.
+        A reference integration fails or generated observations are inconsistent.
+    FileExistsError
+        The destination is not empty.
     """
     config = (json.loads((HERE/'inputs/synthetic_design.json').read_text())
               if design is None else json.loads(json.dumps(design, allow_nan=False)))
@@ -89,12 +150,8 @@ def generate(output: Path, *, truth_theta: float = 0., design: dict = None,
             or any(not np.isfinite(value) or value < 0.
                    for value in config['noise_fractions'].values())):
         raise ValueError('realizations and noise settings must be finite and valid')
-    names = [entry['name'] for entry in config['experiments']]
-    if any(not isinstance(name, str) or not name or name in {'.', '..'}
-           or '/' in name or '\\' in name
-           for name in [*names, *config['noise_fractions']]):
-        raise ValueError('experiment and noise names must be plain file identifiers')
-    if (len(set(names)) != len(names) or not names
+    workflow_assets(config)
+    if (not config['experiments'] or not config['noise_fractions']
             or any(entry['split'] not in {'fit', 'validation'}
                    or not np.isfinite(entry['dilution_h_inv']) or entry['dilution_h_inv'] < 0.
                    for entry in config['experiments'])):
@@ -104,7 +161,7 @@ def generate(output: Path, *, truth_theta: float = 0., design: dict = None,
         raise ValueError('independent synthetic reference requires feed concentrations in g/L')
     feed = concentrations['values']['substrate']  # [g/L], validated reference basis
     initial = np.array([4.5, 1., 0.])  # [g/L]; Exercise 4.15 nominal state
-    output = Path(output)
+    output = new_output(output)
     output.mkdir(parents=True, exist_ok=True)
     truth_rows, observations = [], {label: [] for label in config['noise_fractions']}
     maximum_disagreement = 0.  # [g/L]
@@ -147,12 +204,16 @@ def generate(output: Path, *, truth_theta: float = 0., design: dict = None,
                             split=experiment['split'], realization=realization,
                             time_h=time_h, variable=variable,
                             value_g_l=measured[index, column], sigma_g_l=sigma[index, column]))
+    for label, rows in observations.items():
+        exact = config['noise_fractions'][label] == 0.
+        count = 1 if exact else config['realizations']
+        if len(rows) != len(truth_rows)*count or not all(np.isfinite(row['value_g_l']) for row in rows):
+            raise RuntimeError(f'Invalid generated observations for {label}')
+        if exact and any(row['value_g_l'] != truth['value_g_l'] for row, truth in zip(rows, truth_rows)):
+            raise RuntimeError(f'Zero-noise observations differ from truth for {label}')
     write_rows(output/'truth.csv', list(truth_rows[0]), truth_rows)
     for label, rows in observations.items():
         write_rows(output/f'{label}.csv', list(rows[0]), rows)
-        assert all(np.isfinite(row['value_g_l']) for row in rows)
-        assert len(rows) == len(truth_rows)*(1 if config['noise_fractions'][label] == 0 else config['realizations'])
-    assert [row['value_g_l'] for row in observations['noise_0pct']] == [row['value_g_l'] for row in truth_rows]
     report = dict(parameters=parameters, truth_theta=truth_theta,
         feature_scale_g_l=hybrid['model']['kinetics']['constants']['feature_scale_g_l'],
         initial_g_l=initial.tolist(), feed_g_l=feed,

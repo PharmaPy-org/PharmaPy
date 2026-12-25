@@ -13,14 +13,14 @@ import numpy as np
 
 if __package__:
     from . import tabulated_growth
-    from .calibrate import (CONVERGED_REASONS, digest, fit_experiments,
+    from .calibrate import (CONVERGED_REASONS, assess_fit, digest, fit_experiments,
                             prediction_rows, prepare_experiments, source_evidence)
-    from .generate_synthetic import generate, write_rows
+    from .generate_synthetic import generate, new_output, write_rows
 else:
     import tabulated_growth
-    from calibrate import (CONVERGED_REASONS, digest, fit_experiments,
+    from calibrate import (CONVERGED_REASONS, assess_fit, digest, fit_experiments,
                            prediction_rows, prepare_experiments, source_evidence)
-    from generate_synthetic import generate, write_rows
+    from generate_synthetic import generate, new_output, write_rows
 
 
 HERE = Path(__file__).resolve().parent
@@ -107,7 +107,7 @@ def fit_starts(experiments: dict, splits: dict, settings: dict, multipliers: lis
     Returns
     -------
     tuple
-        Lowest training-loss estimator (or None) and every start's outcome.
+        Lowest accepted training-loss estimator (or None) and every start's outcome.
         Nonconvergence and rejected physical-domain trials remain explicit.
         Zero Jacobian rows identify parameters with exactly zero local
         information; a finite covariance alone does not establish practical
@@ -121,17 +121,19 @@ def fit_starts(experiments: dict, splits: dict, settings: dict, multipliers: lis
         outcome = dict(seed=trial['parameter_seed'])
         try:
             estimator = fit_experiments(experiments, splits, trial)
-        except (ValueError, RuntimeError, FloatingPointError) as error:
-            outcome.update(status='failed', error=f'{type(error).__name__}: {error}')
+            qualification = assess_fit(estimator, trial)
+        except (ValueError, RuntimeError, FloatingPointError, np.linalg.LinAlgError) as error:
+            outcome.update(status='failed', accepted=False, error=f'{type(error).__name__}: {error}')
         else:
             loss = float(np.sum(np.asarray(estimator.info_opt['fun'])**2))  # [-]; weighted training SSE.
             jacobian = np.asarray(estimator.info_opt['jac'])  # [-]; dimensionless parameters and standardized residuals.
             outcome.update(status=estimator.info_opt['stop_criterion'], weighted_sse=loss,
+                accepted=qualification['accepted'], qualification=qualification,
                 parameters=np.asarray(estimator.params_convg).tolist(),
                 covariance_defined=bool(np.isfinite(estimator.covar_params).all()),
                 zero_information_parameters=[name for name, row in zip(settings['parameter_names'], jacobian)
                                              if not np.any(row)])
-            if np.isfinite(loss) and loss < best_loss:
+            if qualification['accepted'] and np.isfinite(loss) and loss < best_loss:
                 best, best_loss = estimator, loss
         outcomes.append(outcome)
     return best, outcomes
@@ -186,10 +188,7 @@ def run_comparison(output: Path) -> dict:
     ValueError, RuntimeError
         Generation, native simulation or declared-domain validation fails.
     """
-    output = Path(output)
-    if output.exists() and any(output.iterdir()):
-        raise FileExistsError('comparison output must be new or empty')
-    output.mkdir(parents=True, exist_ok=True)
+    output = new_output(output)
     benchmark = json.loads((HERE/'benchmark.json').read_text())
     assumptions = benchmark['mismatch_design']
     design = json.loads((HERE/'inputs/synthetic_design.json').read_text())
@@ -246,14 +245,16 @@ def run_comparison(output: Path) -> dict:
         tighter = prediction_rows(refined, splits, parameters, seed)
         discrepancy = max(abs(row['predicted_g_l']-other['predicted_g_l'])
                           for row, other in zip(rows, tighter))  # [g/L].
-        training_substrate = [row['observed_g_l'] for row in rows if row['split'] == 'fit' and row['field'] == 'substrate']  # [g/L]; noisy observations, not a proven validity domain.
+        training = [row for row in rows if row['split'] == 'fit' and row['field'] == 'substrate']
+        for field in ('observed', 'predicted'):
+            values = [row[field+'_g_l'] for row in training]  # [g/L], sampled training points
+            result[field+'_training_substrate_range_g_l'] = [min(values), max(values)]  # [g/L]
         metrics = error_metrics(rows, design['experiments'])
         all_metrics.extend(dict(model=kind, **metric) for metric in metrics)
         result.update(parameters=parameters.tolist(), status=estimator.info_opt['stop_criterion'],
             covariance_defined=bool(np.isfinite(estimator.covar_params).all()),
             solver_converged=estimator.info_opt['stop_criterion'] in CONVERGED_REASONS,
             training_experiments=list(estimator.experim_names), metrics=metrics,
-            observed_training_substrate_range_g_l=[min(training_substrate), max(training_substrate)],
             refinement_max_abs_g_l=discrepancy,
             refinement_passed=discrepancy <= benchmark['acceptance']['refinement_max_abs_g_l'])
     if all_metrics:

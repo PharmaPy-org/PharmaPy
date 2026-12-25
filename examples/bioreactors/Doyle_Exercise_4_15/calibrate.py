@@ -22,9 +22,9 @@ from PharmaPy.ParamEstim import Experiment, Measurement, ParameterEstimation
 from PharmaPy.Records import CalibrationRecord, DataSource, ModelRevision, Transformation
 
 if __package__:
-    from .generate_synthetic import generate, write_rows
+    from .generate_synthetic import generate, new_output, workflow_assets, write_rows
 else:
-    from generate_synthetic import generate, write_rows
+    from generate_synthetic import generate, new_output, workflow_assets, write_rows
 
 
 HERE = Path(__file__).resolve().parent
@@ -206,64 +206,84 @@ def fit_experiments(experiments: dict, splits: dict, settings: dict) -> Paramete
 
 
 def assess_fit(estimator: ParameterEstimation, settings: dict) -> dict:
-    """Qualify the single Doyle correction at the declared replay resolution.
+    """Check training residuals at two local finite-difference resolutions.
 
     Parameters
     ----------
     estimator : ParameterEstimation
-        Fitted training-only estimator; theta [-], weighted residuals [-].
+        Native training fit with dimensionless parameters and weighted residuals.
     settings : dict
-        ``replay_parameter_atol`` [-] sets the accepted parameter resolution.
+        Ordered parameter names and positive resolution replay_parameter_atol [-].
 
     Returns
     -------
     dict
-        Solver termination, feasible local Gauss-Newton displacement [-],
-        derivative-refinement agreement and numerical acceptance. This does
-        not establish global optimality, biological adequacy or CI coverage.
+        Termination, local rank, information and feasible displacement [-].
+        Stationarity in informed directions does not imply parameter uniqueness.
 
     Raises
     ------
     ValueError
-        Parameter count or declared resolution is unsupported.
+        Parameter identity, resolution or local derivatives are invalid.
 
     Notes
     -----
-    Two secant resolutions (one and half the replay budget) test whether a
-    feasible improvement exceeds that budget. Bounds are the actual provider
-    domain. A constrained optimum may have a nonzero raw gradient. A copy
-    preserves accepted estimator state; held-out observations are never used.
+    A secant at the resolution and its half checks sensitivity to step size.
+    Least squares gives the minimum-norm local correction even for an
+    underdetermined table. Only the single bounded correction uses projection.
     """
     point = np.asarray(estimator.params_convg)  # [-]
+    names = list(estimator.name_params_total)
     resolution = float(settings['replay_parameter_atol'])  # [-]
-    if (settings['parameter_names'] != ['corrections.theta'] or point.shape != (1,)
-            or not np.isfinite(resolution) or resolution <= 0.):
-        raise ValueError('Doyle acceptance requires corrections.theta alone and positive finite resolution')
-    domain = json.loads((HERE/'inputs/hybrid.json').read_text())['rate_provider']['validity_domain']['theta']
-    lower, upper = domain  # [-], published provider validity limits
+    if list(settings['parameter_names']) != names or point.shape != (len(names),):
+        expected = names[0]+' alone' if len(names) == 1 else str(names)
+        raise ValueError(f'Fit requires {expected} in estimator order')
+    if not np.isfinite(resolution) or resolution <= 0.:
+        raise ValueError('Parameter resolution must be finite and positive')
+    lower, upper = -np.inf, np.inf  # [-], unconstrained log rates
+    if len(names) == 1:
+        # Intersect declared limits on direct scalar bindings across the training runs.
+        for kwargs in estimator.kwargs_fun:
+            case = kwargs['case']
+            domain = (case.get('rate_provider') or {}).get('validity_domain', {})
+            for rule in case['model']['kinetics']['rule_graph']:
+                if rule['expression'] == {'parameter': names[0]} and rule['identifier'] in domain:
+                    low, high = domain[rule['identifier']]  # [-]
+                    lower, upper = max(lower, low), min(upper, high)  # [-]
     trial = deepcopy(estimator)
     residual = np.asarray(trial.get_objective(point, True))  # [-]
-    displacements = []  # [-]
-    information = []  # [-], theta dimensionless and residuals standardized
+    if not np.isfinite(residual).all():
+        raise ValueError('Nonfinite training residuals')
+    displacements, information, ranks = [], [], []  # [-], rank counts informed directions
     for step in (resolution, resolution / 2.):
-        left = max(lower, float(point[0]) - step)  # [-]
-        right = min(upper, float(point[0]) + step)  # [-]
-        slope = (trial.get_objective(np.array([right]), True)
-                 - trial.get_objective(np.array([left]), True)) / (right-left)  # [-]
-        curvature = float(slope @ slope)  # [-], local Gauss-Newton information
-        information.append(curvature)
-        correction = -float(slope @ residual) / curvature if curvature > 0. else float('inf')  # [-]
-        displacements.append(float(np.clip(point[0]+correction, lower, upper)-point[0]))
-    finite = bool(np.isfinite(residual).all() and np.isfinite(information).all()
-                  and min(information) > 0. and np.isfinite(displacements).all())
-    refined = finite and abs(displacements[0]-displacements[1]) <= resolution
-    stationary = finite and max(abs(value) for value in displacements) <= resolution
+        columns = []  # [-], standardized residual derivatives in parameter order
+        for index, value in enumerate(point):
+            left, right = point.copy(), point.copy()  # [-]
+            left[index] = max(lower, value - step)
+            right[index] = min(upper, value + step)
+            if right[index] <= left[index]:
+                raise ValueError('No representable local parameter interval')
+            change = trial.get_objective(right, True) - trial.get_objective(left, True)  # [-]
+            columns.append(change / (right[index] - left[index]))
+        jacobian = np.column_stack(columns)  # [-], residuals by parameters
+        if not np.isfinite(jacobian).all():
+            raise ValueError('Nonfinite local sensitivity')
+        delta, _, rank, _ = np.linalg.lstsq(jacobian, -residual, rcond=None)  # [-]
+        ranks.append(int(rank))
+        displacement = np.clip(point + delta, lower, upper) - point  # [-], diagnostic only
+        displacements.append(displacement)
+        information.append(np.sum(jacobian**2, axis=0))  # [-], diagonal of J.T @ J
+    steps = np.asarray(displacements)  # [-], resolution by parameter
+    finite = np.isfinite(steps).all() and np.isfinite(information).all()
+    refined = finite and ranks[0] == ranks[1] > 0 and np.max(abs(steps[0]-steps[1])) <= resolution
+    stationary = finite and np.max(abs(steps)) <= resolution
     solver_success = estimator.info_opt['stop_criterion'] in CONVERGED_REASONS
     return dict(accepted=bool(solver_success and refined and stationary),
         solver_terminated=solver_success, parameter_resolution=resolution,
-        feasible_displacements=displacements, derivative_refinement_agrees=bool(refined),
-        locally_stationary=bool(stationary), local_information=information,
-        scope='Single-parameter local numerical acceptance; model adequacy and uncertainty coverage are not established')
+        feasible_displacements=steps.squeeze(axis=1).tolist() if len(names) == 1 else steps.tolist(),
+        derivative_refinement_agrees=bool(refined), locally_stationary=bool(stationary),
+        local_information=[float(row[0]) if len(names) == 1 else row.tolist() for row in information],
+        local_rank=ranks, scope='Local stationarity in informed directions, not parameter recovery')
 
 
 def prediction_rows(experiments: dict, splits: dict, parameters,
@@ -362,14 +382,11 @@ def run_workflow(output: Path, *, settings: Optional[dict] = None,
     ValueError, RuntimeError
         Input validation, parameter domain, reference or native integration fails.
     """
-    output = Path(output)
-    if output.exists() and any(output.iterdir()):
-        raise FileExistsError('workflow output must be new or empty')
+    output = new_output(output)
     settings = deepcopy(settings if settings is not None else
                         json.loads((HERE/'inputs/calibration.json').read_text()))
-    output.mkdir(parents=True, exist_ok=True)
-    (output/'inputs').mkdir()
     manifest = generate(output/'data', truth_theta=settings['truth_theta'], design=design)
+    (output/'inputs').mkdir()
     hybrid = json.loads((HERE/'inputs/hybrid.json').read_text())
     for entry in manifest['design']['experiments']:
         model = deepcopy(hybrid)
@@ -468,11 +485,16 @@ def replay(output: Path, *, refit: bool = False) -> dict:
     """
     output = Path(output)
     report = json.loads((output/'fit-report.json').read_text())
+    if 'data/manifest.json' not in report.get('sha256', {}):
+        raise ValueError('Workflow checksum inventory is incomplete')
     for name, checksum in report['sha256'].items():
         path = Path(name)
         if (path.is_absolute() or '..' in path.parts or not (output/path).is_file()
                 or digest(output/path) != checksum):
             raise ValueError(f'workflow asset checksum mismatch: {name}')
+    manifest = json.loads((output/'data/manifest.json').read_text())
+    if not workflow_assets(manifest['design']) <= report['sha256'].keys():
+        raise ValueError('Workflow checksum inventory is incomplete')
     current = source_evidence()
     for key in ('package_source_sha256', 'example_source_sha256'):
         if current[key] != report['model'][key]:
@@ -480,6 +502,25 @@ def replay(output: Path, *, refit: bool = False) -> dict:
     settings = json.loads((output/'inputs/calibration.json').read_text())
     record = CalibrationRecord.load(output/'calibration-record.json')
     experiments, splits, _ = prepare_experiments(output, settings)
+    acceptance = report['fit_acceptance']
+    terminated = report['stop_criterion'] in CONVERGED_REASONS
+    qualified = terminated and acceptance['derivative_refinement_agrees'] and acceptance['locally_stationary']
+    if (acceptance['solver_terminated'] != terminated or acceptance['accepted'] != qualified
+            or report['converged'] != qualified):
+        raise ValueError('Inconsistent workflow convergence and fit acceptance')
+    training = [name for name in splits if splits[name] == 'fit']
+    heldout = [name for name in splits if splits[name] == 'validation']
+    if (list(report['fitted_parameters']) != settings['parameter_names']
+            or [item.name for item in record.parameters] != settings['parameter_names']
+            or [item.units for item in record.parameters] != settings['parameter_units']
+            or report['parameter_units'] != settings['parameter_units']
+            or report['field_order'] != list(settings['observation_declaration']['fields'])
+            or list(record.experiments) != training or report['fitted_experiments'] != training
+            or report['heldout_experiments'] != heldout):
+        raise ValueError('Native record and report identities disagree')
+    if (not np.array_equal(record.covariance, report['covariance'])
+            or record.covariance_include_mse != report['covariance_include_mse']):
+        raise ValueError('Native record and report covariance disagree')
     fitted = np.array([report['fitted_parameters'][name] for name in settings['parameter_names']])  # [-]
     if not np.array_equal(fitted, record.fitted_values):
         raise ValueError('verification report and native record parameter values disagree')
@@ -492,6 +533,8 @@ def replay(output: Path, *, refit: bool = False) -> dict:
     for expected, observed in zip(stored, actual):
         if any(str(expected[key]) != str(observed[key]) for key in ('experiment', 'split', 'field')) or float(expected['time_s']) != observed['time_s']:
             raise ValueError('replay prediction identity/order differs')
+        if any(float(expected[key]) != observed[key] for key in ('observed_g_l', 'residual_scale_g_l')):
+            raise ValueError('Replay observations or residual scales differ')
         stored_value = float(expected['predicted_g_l'])  # [g/L]
         if not np.isfinite(stored_value):
             raise ValueError('stored predictions must be finite')
