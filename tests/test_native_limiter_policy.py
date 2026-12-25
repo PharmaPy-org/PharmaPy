@@ -1,6 +1,6 @@
 """Native limiter selection independent of mechanism data requests.
 
-The native four-species phase retains the original policy cases.
+Both two- and four-species native phases retain the original policy cases.
 Only the substrate component has inventory or withdrawal.
 """
 
@@ -24,7 +24,8 @@ THERMO = Path(__file__).parent / 'fixtures/native_four_species.json'
 @pytest.mark.unit
 @pytest.mark.parametrize('thermo', [
     THERMO,
-], ids=['native-four-species'])
+    Path(__file__).parents[1] / 'examples/bioreactors/generic_batch/inputs/thermo.json',
+], ids=['native-four-species', 'biological-two-species'])
 @pytest.mark.parametrize('ratio', [.5, 1., 1.05, 2.])
 @pytest.mark.parametrize('requests_outlets', [False, True])
 def test_native_limiter_policy_is_independent_of_data_request(ratio, requests_outlets, thermo):
@@ -33,7 +34,7 @@ def test_native_limiter_policy_is_independent_of_data_request(ratio, requests_ou
     Parameters
     ----------
     thermo : pathlib.Path
-        Native four-species property fixture; only the first carries material.
+        Original two- or four-species property fixture; only the first carries material.
     ratio : float
         Available inventory divided by one-second demand [-].
     requests_outlets : bool

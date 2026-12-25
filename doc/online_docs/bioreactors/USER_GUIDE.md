@@ -1,10 +1,10 @@
-# Input-configured native bioreactors: direct kinetics
+# Input-configured native bioreactors: direct kinetics and pathway metabolism
 
 `build_bioreactor(document, thermo_path=...)` constructs an ordinary native
 `BatchReactor`, `SemiBatchReactor` or `ContinuousReactor`. A canonical schema-3
 process JSON declares the initial inventory, recipe, numerical settings and
 `configured-kinetics` rule graph. The existing thermodynamic JSON supplies native
-species properties. No metabolic optimizer is needed by this baseline.
+species properties. Direct kinetics does not require a metabolic solve.
 
 `ConfiguredRates` evaluates named volumetric species source rates, converts their
 declared mass or molar units, and returns native `TransferResult` mass rates in
@@ -43,10 +43,57 @@ reconstruction is rejected explicitly. No dummy parameter is required.
 observation residuals and declared rate-domain checks. These do not establish
 unrepresented elemental balances, continuous-time validity or external scientific
 validation. Direct arbitrary source rules have no implicit elemental closure.
-This slice is isothermal; pathway optimization, metabolic rate reconciliation and
-thermal extensions are introduced separately.
+This slice is isothermal; metabolic rate reconciliation and thermal extensions
+are introduced separately.
 
 See `examples/bioreactors/direct_kinetics/README.md` for batch, fed-batch and
 continuous synthetic examples and their independent analytical equations. Every
 advanced reserved schema slot must remain empty in a direct-kinetics declaration;
 populated unsupported mechanisms are rejected explicitly.
+
+## Pathway metabolism
+
+Set `mechanism` to `pathway-lp` and fill `model.pathways` with the ordered state
+and pathway identifiers, exchange matrix, growth/objective coefficients, uptake
+constraints and any pathway bounds. `PathwayModelDefinition` validates these
+inputs; `ConfiguredPathwayModel.solve_fluxes` maximizes the declared linear
+objective with real SciPy/HiGHS. Direct kinetics remains available unchanged.
+
+`PathwayMetabolism` maps the resulting species rates and dry-biomass growth to
+native vessel balances. It converts declared molecular, dry-mass and time bases
+explicitly, counts actual inlet and signed outlet supply, and enforces fixed-step
+inventory constraints or adaptive empty-pool boundary constraints.
+Auxiliary biomass is outside native liquid inventory, so this route requires
+explicit `working-volume`. Neither biomass density nor heat capacity is invented.
+
+Pathway activities are nonnegative. Represent reversible pathways with separate
+forward and reverse activities. Exchange matrix rows follow `state_ids` and
+columns follow `pathway_ids`. Positive entries denote secretion, negative
+entries uptake. Several activity mixes can achieve the same objective. At zero
+biomass, metabolic production stops while physical transport can continue.
+
+Species keys normally match the input. If a species shares the model key
+`growth_rate` in provider results or `growth` in the closed-uptake report,
+all species keys in that mapping gain the prefix `exchange:`. Reported
+ambiguity includes alternatives indistinguishable within solver tolerances.
+
+The LP scales coordinates and constraint rows for the optimizer, then audits the
+original physical bounds and rows. Relative solver feasibility settings are
+1e-9 and the independent returned-flux audit budget is 1e-8; these are numerical
+settings, not biological parameters or a guarantee of componentwise relative
+accuracy. Nonfinite scales, failed solves and genuine infeasibility are errors.
+No rate is clipped to make an infeasible solution appear valid.
+
+A primary growth optimum can have multiple exchange predictions. Source ranges
+expose this ambiguity; default lexicographic tie-breaking is numerical, not a
+biological objective. An explicit scaled minimum-norm policy is available and
+changes the model selection. Positive dual multipliers with full rank certify
+when the primary flux is unique; that witness needs no redundant tie-break.
+Explicit `source_ranges=True` still requests independent range solves.
+
+The reduced exchange/growth map does not certify an intracellular network or
+unrepresented elemental balances. Examples under `generic_batch`,
+`generic_fed_batch` and `generic_chemostat` are synthetic numerical qualification,
+not experimentally validated organisms. Their canonical inputs and executable
+workbooks ship with this increment. Independent scale, optimality and native
+material-balance checks accompany them in the test suite.

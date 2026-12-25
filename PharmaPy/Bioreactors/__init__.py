@@ -2,7 +2,7 @@
 
 from .BioreactorUnitConverter import BioreactorUnitConverter
 from .construction import NativeBioreactorAssembly, build_bioreactor
-from .mechanisms import ConfiguredRates
+from .mechanisms import ConfiguredRates, PathwayMetabolism
 from .observations import predict_measurements, read_observations, sampling_times
 from .rate_providers import (RateProviderResult, RuleGraphRateProvider,
                              build_rate_provider, register_rate_provider)
@@ -10,7 +10,8 @@ from .rate_providers import (RateProviderResult, RuleGraphRateProvider,
 __all__ = [
     "BioreactorUnitConverter",
     "ConfiguredRates",
-    "NativeBioreactorAssembly", "build_bioreactor",
+    "NativeBioreactorAssembly", "PathwayMetabolism",
+    "build_bioreactor",
     "RateProviderResult",
     "RuleGraphRateProvider", "build_rate_provider",
     "register_rate_provider",
