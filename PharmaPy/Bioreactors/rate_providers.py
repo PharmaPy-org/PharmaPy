@@ -8,6 +8,7 @@ from types import MappingProxyType
 import numpy as np
 
 from .culture import evaluate_rule_graph, _validate_graph
+from .input_format import _finite_number
 
 
 # Declare immutable rate outputs together with units and validity information.
@@ -95,7 +96,7 @@ class RuleGraphRateProvider:
     declaration : Mapping
         Provider declaration: ``output_units`` (required, one unit per expected
         output), optional ``identifier``, ``version``, ``validity_domain``
-        (``{rule: [low, high]}`` in that rule's units) and ``extrapolation``
+        (``{rule: [low, high]}``, finite numbers in the rule's units) and ``extrapolation``
         (``'error'`` or ``'allow'``, required when a domain is declared).
     definition : object
         Object exposing ``rule_graph``, ``parameters`` and ``constants``.
@@ -142,13 +143,20 @@ class RuleGraphRateProvider:
         self.units = {name: units[name] for name in self.expected_outputs}
         self.provider_id = str(declaration.get("identifier", "rule-graph"))
         self.version = str(declaration.get("version", "1"))
-        self.validity_domain = {name: tuple(map(float, bounds))
-                                for name, bounds in declaration.get('validity_domain', {}).items()}
-        if set(self.validity_domain) - {r['identifier'] for r in definition.rule_graph}:
+        domain = declaration.get('validity_domain', {})
+        if not isinstance(domain, Mapping):
+            raise ValueError('rule-graph validity_domain must map rule names to bounds')
+        if set(domain) - {r['identifier'] for r in definition.rule_graph}:
             raise ValueError('rule-graph validity_domain references an unknown rule')
-        if any(len(b) != 2 or not np.isfinite(b).all() or b[0] > b[1]
-               for b in self.validity_domain.values()):
-            raise ValueError('rule-graph validity bounds must be finite ordered pairs')
+        self.validity_domain = {}  # [each rule's output unit]
+        for name, bounds in domain.items():
+            if (not isinstance(bounds, (list, tuple, np.ndarray))
+                    or (isinstance(bounds, np.ndarray) and bounds.ndim != 1)
+                    or len(bounds) != 2
+                    or not all(_finite_number(value) for value in bounds)
+                    or bounds[0] > bounds[1]):
+                raise ValueError(f'validity bounds for {name!r} must be a finite ordered numeric pair')
+            self.validity_domain[name] = tuple(map(float, bounds))
         self.extrapolation = declaration.get('extrapolation')
         if self.validity_domain and self.extrapolation not in {'error', 'allow'}:
             raise ValueError('rule-graph extrapolation must be explicitly error or allow')
