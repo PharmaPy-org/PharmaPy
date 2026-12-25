@@ -461,8 +461,8 @@ arbitrary expression. Supported units are the existing mass/volume and
 molar/volume units. Concentration nodes still read mmol/L; perform any mass-basis
 conversion explicitly. Keep input concentrations in the declared physical domain
 (normally nonnegative), using the existing provider validity configuration.
-No extrapolation policy, biological validity interval or correction strength is
-inferred. Nonfinite evaluated rates remain errors.
+The correction rejects negative inputs and multipliers that overflow or round
+to zero. Declare any narrower validity interval on the provider.
 
 Correction parameters also accept `{"parameter": "corrections.theta"}` or a
 `{"constant": "feature_scale_g_l"}` reference. Parameter bindings stay live
@@ -606,10 +606,10 @@ must match the configured `rate_unit` in physical basis and numerical scale.
 Choose that output unit explicitly; the existing native source-rate converter
 then handles conversion to solver units. This preserves a rule's declared units
 for other graph consumers and reported outputs. A specific uptake rate cannot
-enter a volumetric mass balance without its population multiplier. Existing untyped expressions remain
-supported. Arbitrary operator graphs and reference chains are **not** subject to
-general dimensional inference: their declared units and biological meaning remain
-the model author's responsibility. The construction audit records this limit.
+enter a volumetric mass balance without its population multiplier. Direct references retain known output units, including through aliases
+and multiplicative corrections. A conflicting typed slot requires an explicit
+conversion. The audit counts declarations. Authors supply the dimensions of
+untyped rules and arbitrary arithmetic expressions.
 
 ### Declared conservation versus trajectory accounting
 

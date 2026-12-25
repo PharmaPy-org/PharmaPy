@@ -10,7 +10,7 @@ from copy import deepcopy
 from math import isfinite
 
 from .BioreactorUnitConverter import BioreactorUnitConverter
-from .kinetic_units import normalize_units, unit_signature
+from .kinetic_units import binding_unit, normalize_units, unit_signature
 
 
 # Familiar names resolve to the existing equations and input contracts.
@@ -322,7 +322,7 @@ def _correction_value(value: object, parameters: Mapping, constants: Mapping,
 
 # Mutually recursive correction/relationship expansion preserves graph semantics.
 def _apply_correction(base: dict, correction: dict, parameters: Mapping,
-                      constants: Mapping) -> dict:
+                      constants: Mapping, rule_units: dict) -> dict:
     """Expand a declared dimensionless multiplier using existing graph operators.
 
     Parameters
@@ -338,6 +338,8 @@ def _apply_correction(base: dict, correction: dict, parameters: Mapping,
         mass/volume or molar/volume unit. Numeric inputs must be nonnegative.
     parameters, constants : Mapping
         Named values in their configured units.
+    rule_units : dict
+        Earlier rule output units.
 
     Returns
     -------
@@ -387,13 +389,15 @@ def _apply_correction(base: dict, correction: dict, parameters: Mapping,
     elif (isinstance(concentration, bool) or not isinstance(concentration, (int, float))
           or not isfinite(concentration) or concentration < 0.):
         raise ValueError('correction input must be a nonnegative finite concentration or graph expression')
-    concentration = _expand(concentration, parameters, constants)
-    feature = _op('divide', concentration,  # [-], concentration ratio
-                  _op('add', concentration, values['reference_concentration']))
-    return _op('multiply', base, _op('exp', _op('multiply', values['theta'], feature)))
+    actual = binding_unit(concentration, rule_units)
+    if actual is not None and unit_signature(actual) != unit_signature(unit):
+        raise ValueError(f'correction declares {unit}, but its binding returns {actual}; convert explicitly')
+    concentration = _expand(concentration, parameters, constants, rule_units)
+    factor = _op('exponential-saturation', concentration, values['reference_concentration'], values['theta'])  # [-]
+    return _op('multiply', base, factor)
 
 
-def _expand(expr: object, parameters: Mapping, constants: Mapping) -> object:
+def _expand(expr: object, parameters: Mapping, constants: Mapping, rule_units: dict) -> object:
     """Recursively replace relationship declarations with ordinary operator nodes.
 
     Parameters
@@ -405,6 +409,8 @@ def _expand(expr: object, parameters: Mapping, constants: Mapping) -> object:
 
     constants : Mapping[str, float]
         Named model constants in their declared units.
+    rule_units : dict
+        Earlier rule output units.
 
     Returns
     -------
@@ -421,7 +427,7 @@ def _expand(expr: object, parameters: Mapping, constants: Mapping) -> object:
         dimensionally inconsistent.
     """
     if isinstance(expr, list):
-        return [_expand(item, parameters, constants) for item in expr]
+        return [_expand(item, parameters, constants, rule_units) for item in expr]
     if not isinstance(expr, dict):
         return expr
     if 'correction' in expr:
@@ -429,10 +435,10 @@ def _expand(expr: object, parameters: Mapping, constants: Mapping) -> object:
         if not set(base) & {'relationship', 'op', 'ref', 'parameter', 'constant',
                             'concentration', 'state', 'condition', 'accepted_flux'}:
             raise ValueError('correction requires a base rate expression')
-        return _apply_correction(_expand(base, parameters, constants),
-                                 expr['correction'], parameters, constants)
+        return _apply_correction(_expand(base, parameters, constants, rule_units),
+                                 expr['correction'], parameters, constants, rule_units)
     if 'relationship' not in expr:
-        return {key: _expand(value, parameters, constants) for key, value in expr.items()}
+        return {key: _expand(value, parameters, constants, rule_units) for key, value in expr.items()}
     if not {'relationship', 'inputs'} <= set(expr) or set(expr) - {'relationship', 'inputs', 'units'}:
         raise ValueError('relationship expressions require relationship, inputs and optional units')
     name = expr['relationship']
@@ -461,9 +467,9 @@ def _expand(expr: object, parameters: Mapping, constants: Mapping) -> object:
             key = 'yield' if name == 'yield-sum' else 'constant'
             _scalar(item[key], parameters, f'{name}.{key}', key == 'constant')
     if 'units' in expr:
-        values, output_factor = normalize_units(name, values, expr['units'])  # [declared output/reference output]
-        return _op('multiply', output_factor, _family_expression(name, _expand(values, parameters, constants)))
-    return _family_expression(name, _expand(values, parameters, constants))
+        values, output_factor = normalize_units(name, values, expr['units'], rule_units)  # [declared output/reference output]
+        return _op('multiply', output_factor, _family_expression(name, _expand(values, parameters, constants, rule_units)))
+    return _family_expression(name, _expand(values, parameters, constants, rule_units))
 
 
 # Describe existing equation families without constructing a simulation.
@@ -550,13 +556,17 @@ def expand_relationships(model: Mapping, parameters: Mapping) -> dict:
         raise ValueError('rule identifiers must be nonempty and unique')
     mappings = result.get('species_mass_rates')
     sources = set(mappings.values()) if isinstance(mappings, Mapping) else set()
+    rule_units = {}  # [declared units by rule identifier]
     for rule in graph:
         expression = rule['expression']
-        expanded = _expand(expression, parameters, result.get('constants', {}))
-        if rule['identifier'] in sources and isinstance(expression, dict) and 'units' in expression:
+        expanded = _expand(expression, parameters, result.get('constants', {}), rule_units)
+        unit = binding_unit(expression, rule_units)  # [declared output unit]
+        if unit is not None:
+            rule_units[rule['identifier']] = unit
+        if rule['identifier'] in sources and unit is not None:
             if 'rate_unit' not in result:
                 raise ValueError('typed species sources require a declared rate_unit')
-            declared, source_scale = unit_signature(expression['units']['output'])  # [reference/declared output]
+            declared, source_scale = unit_signature(unit)  # [reference/declared output]
             expected, target_scale = unit_signature(result['rate_unit'])  # [reference/native source unit]
             if declared != expected:
                 raise ValueError(f"source {rule['identifier']} has incompatible biological or physical basis for {result['rate_unit']}")

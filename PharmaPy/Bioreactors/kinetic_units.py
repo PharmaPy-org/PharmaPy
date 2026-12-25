@@ -4,6 +4,8 @@ This checks the finite relationship catalog, not arbitrary rule-graph expression
 Dry mass, wet mass, molecular amount and cell count remain distinct bases.
 """
 
+from typing import Optional
+
 from .BioreactorUnitConverter import BioreactorUnitConverter as Converter
 
 
@@ -99,7 +101,32 @@ def _scaled(expression, factor):
     return expression if factor == 1. else {'op': 'multiply', 'args': [factor, expression]}
 
 
-def _slot(expression, unit):
+def binding_unit(expression: object, rule_units: dict) -> Optional[str]:
+    """Resolve only direct bindings with a known unit, including corrected rates.
+
+    Parameters
+    ----------
+    expression : object
+        Literal or graph expression in its declared basis.
+    rule_units : dict
+        Output unit strings for earlier rules with known units.
+
+    Returns
+    -------
+    str or None
+        Known output unit, or None for opaque expressions.
+    """
+    if isinstance(expression, dict):
+        if 'concentration' in expression and set(expression) <= {'concentration', 'correction'}:
+            return 'mmol/L'
+        if isinstance(expression.get('ref'), str):
+            return rule_units.get(expression['ref'])
+        if 'relationship' in expression and isinstance(expression.get('units'), dict):
+            return expression['units'].get('output')
+    return None
+
+
+def _slot(expression, unit, rule_units):
     """Validate known leaf bindings and normalize one explicitly declared slot.
 
     Parameters
@@ -109,6 +136,8 @@ def _slot(expression, unit):
         the author's responsibility; direct species concentration is mmol/L.
     unit : str
         Explicit slot unit.
+    rule_units : dict
+        Earlier rule output units.
 
     Returns
     -------
@@ -121,18 +150,14 @@ def _slot(expression, unit):
         A known leaf or nested typed relationship contradicts its declared unit.
     """
     dimensions, factor = unit_signature(unit)
-    if isinstance(expression, dict):
-        actual = None
-        if set(expression) == {'concentration'}:
-            actual = 'mmol/L'
-        elif 'relationship' in expression and 'units' in expression:
-            actual = expression['units'].get('output')
-        if actual is not None and unit_signature(actual) != (dimensions, factor):
-            raise ValueError(f'relationship slot declares {unit}, but its binding returns {actual}; convert explicitly')
+    actual = binding_unit(expression, rule_units)
+    if actual is not None and unit_signature(actual) != (dimensions, factor):
+        raise ValueError(f'relationship slot declares {unit}, but its binding returns {actual}; convert explicitly')
     return _scaled(expression, factor), dimensions
 
 
-def normalize_units(name: str, values: dict, units: dict) -> tuple:
+def normalize_units(name: str, values: dict, units: dict,
+                    rule_units: Optional[dict] = None) -> tuple:
     """Validate the named equation's dimensional identity and convert its slots.
 
     Parameters
@@ -144,6 +169,8 @@ def normalize_units(name: str, values: dict, units: dict) -> tuple:
     units : dict
         Exactly the input keys plus ``output``; list inputs have corresponding
         lists of unit mappings. No biological normalization is inferred.
+    rule_units : dict, optional
+        Earlier rule output units.
 
     Returns
     -------
@@ -158,6 +185,7 @@ def normalize_units(name: str, values: dict, units: dict) -> tuple:
     """
     if not isinstance(units, dict) or set(units) != set(values) | {'output'}:
         raise ValueError('relationship units must cover every input and output')
+    rule_units = rule_units or {}
     output, factor = unit_signature(units['output'])
     normalized, dimensions = {}, {}
     for key, value in values.items():
@@ -171,11 +199,11 @@ def normalize_units(name: str, values: dict, units: dict) -> tuple:
                     raise ValueError('relationship entry units must name every field')
                 converted, basis = {}, {}
                 for field in item:
-                    converted[field], basis[field] = _slot(item[field], labels[field])
+                    converted[field], basis[field] = _slot(item[field], labels[field], rule_units)
                 normalized[key].append(converted)
                 dimensions[key].append(basis)
         else:
-            normalized[key], dimensions[key] = _slot(value, units[key])
+            normalized[key], dimensions[key] = _slot(value, units[key], rule_units)
     checks = []
     if name in {'saturating-uptake', 'substrate-inhibited-growth'}:
         checks = [dimensions['maximum'] == output, dimensions['substrate'] == dimensions['half_saturation']]
@@ -229,4 +257,4 @@ def unit_audit(*documents) -> dict:
         elif isinstance(value, list):
             pending.extend(value)
     return {'declared_relationship_contracts': declared, 'untyped_relationships': untyped,
-            'scope': 'declared named forms only; arbitrary expression dimensions and coefficient provenance remain user-declared'}
+            'scope': 'counts are declarations; checks cover typed equations and known direct bindings, not arbitrary expressions'}

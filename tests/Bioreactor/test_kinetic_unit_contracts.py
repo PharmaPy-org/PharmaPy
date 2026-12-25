@@ -91,6 +91,12 @@ def test_typed_output_reaches_native_source_in_correct_time_basis(decay):
     np.testing.assert_allclose(history.mass_j_liquid0[:, 0], .001*np.exp(-decay*history.time), rtol=1e-6, atol=1e-11)  # [kg]
     np.testing.assert_allclose(np.asarray(history.raw_loss_liquid0).reshape(-1), 3600.*decay*np.exp(-decay*history.time), rtol=1e-6, atol=1e-5)  # [g/(L h)]; reported/reference rule retains its original units
     assert assembly.input_audit()['construction']['kinetic_units']['declared_relationship_contracts'] == 2
+    # Relabelling a directly referenced hourly loss per second breaks mass closure.
+    mismatch = deepcopy(document)
+    mismatch['model']['kinetics']['rule_graph'][1]['expression']['units'].update(
+        production='g/(L s)', consumption='g/(L s)')
+    with pytest.raises(ValueError, match='binding returns'):
+        build_bioreactor(mismatch, thermo_path=EXAMPLE/'thermo.json')
     incompatible = deepcopy(document)
     incompatible['model']['kinetics'].pop('reported_rates')
     incompatible['model']['kinetics']['rate_unit'] = 'kg/(m3 s)'

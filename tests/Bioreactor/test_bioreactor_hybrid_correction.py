@@ -180,6 +180,44 @@ def test_correction_concentration_rescaling_preserves_dimensionless_multiplier()
     assert evaluate(expression) == pytest.approx(1.)
 
 
+@pytest.mark.integration
+def test_correction_rejects_unconverted_concentration():
+    """Direct concentration leaves supply mmol/L even in a g/L correction."""
+    model = configuration(True)
+    rules = model['model']['kinetics']['rule_graph']
+    rate = next(rule for rule in rules if rule['identifier'] == 'mu')
+    rate['expression']['correction']['input'] = {'concentration': 'substrate'}
+    with pytest.raises(ValueError, match='mmol/L'):
+        simulate_measurements([0.], SAMPLE_H * HOUR_S, **callback_inputs(model))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('binding,theta,message', [
+    ({'op': 'negate', 'args': [1.]}, THETA, 'nonnegative'),  # [g/L], denominator would vanish
+    (1., -2.*np.finfo(float).maxexp, 'multiplier'),  # [-], exp(-1024) rounds to zero
+    (1., 2.*np.finfo(float).maxexp, 'multiplier'),  # [-], exp(1024) overflows
+])
+def test_correction_checks_bound_values(binding, theta, message):
+    """Reject evaluated negative inputs and lost positivity.
+
+    Parameters
+    ----------
+    binding : dict or float
+        Input expression or concentration [g/L].
+    theta : float
+        Dimensionless log amplitude [-].
+    message : str
+        Expected failure diagnostic.
+    """
+    expression = relation('first-order-death', coefficient=1., population=1.)
+    correction = deepcopy(CORRECTION)
+    correction['input'] = binding
+    correction['parameters']['theta'] = theta
+    expression['correction'] = correction
+    with pytest.raises(ValueError, match=message):
+        evaluate(expression)
+
+
 @pytest.mark.unit
 def test_correction_discovery_and_invalid_rule_reference():
     """Expose the optional syntax and retain existing graph reference validation."""
