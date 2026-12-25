@@ -36,19 +36,13 @@ assumptions; example values are not universal defaults. Objective coefficients,
 reconciliation scales and constraints belong to the model, not the solver controls.
 
 `operation.volume_policy` selects native mass/density volume or the declared
-working-volume basis. Pathway/reconciled auxiliary population models require
-working-volume; configured kinetics may use native volume when the relevant
-pools are native liquid species. Both execute through native reactors. Working-volume
+working-volume basis. Auxiliary population/product models require working volume;
+native mass/density volume is available when configured kinetics represent the
+relevant pools as native phase species. Both execute through native reactors. Working-volume
 supports declared continuous inlets, additions and well-mixed samples; continuous
 well-mixed outlets are supported in continuous mode. Perfusion and unmanaged connections remain unsupported. Configure rate
 units and biological conversion properties explicitly; the converter cannot infer
 missing cell mass, feed composition or biological coefficients.
-
-Recipe times have physical units independent of output spacing; use explicit
-quantities or `operation.recipe.time_unit`. The E. coli record workflow uses
-native `Experiment`, `Measurement` and `CalibrationRecord` through
-`_shared/records.py`, preserving source snapshots, units and event-side identity.
-It does not fit parameters or establish external predictive validation.
 
 ## Installation and execution
 
@@ -59,8 +53,8 @@ python -m pip install -e '.[test]'
 python -m pytest tests/ -m "not assimulo"
 ```
 
-Runtime dependencies are declared in `pyproject.toml`. The provisioned qualification
-environment uses Python 3.11; this is not a clean-installation qualification.
+Runtime dependencies are declared in `pyproject.toml`; example checks use
+Python 3.11.
 
 For interactive execution, open the example notebook in an
 editor and select this environment as its Python kernel. If you do not already
@@ -91,6 +85,18 @@ without supplying invented heat-capacity or vapor-pressure coefficients.
 These blanks mean **not supplied**, not zero. Repopulate the corresponding
 properties before requesting energy balances, vapor-liquid calculations, or other
 property calculations that need them.
+
+## WP3.2 kinetics selection and synthetic learning
+
+The maintained workbooks expose `relationship_catalog()` and a Kinetics selection
+section. Neutral configured corrections preserve their original physical cases;
+changes to rates still pass through native material and inventory constraints.
+
+The Doyle example includes an optional hybrid input and a calibration companion.
+Its synthetic generator, training-only fit, held-out predictions and replay
+qualify the shared estimation handoff. See `Doyle_Exercise_4_15/SYNTHETIC_DATA.md` for units and noise design.
+
+The [bioreactor construction contracts](../../PharmaPy/Bioreactors/README.md) describe input migration, volume and density assumptions, recipe timing, native records and scientific limits.
 
 - [Direct kinetics: independently derived native mass-balance examples.](direct_kinetics/README.md)
 

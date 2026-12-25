@@ -41,5 +41,5 @@ See [the bioreactor examples](examples/bioreactors/README.md) for batch, fed-bat
 models, reduced-pathway dFBA, and rate reconciliation using native PharmaPy vessels.
 The selected baseline is E. coli yeast-extract fed-batch F10/F11.
 The [user guide](doc/online_docs/bioreactors/USER_GUIDE.md) covers configuration,
-native observations and numerical verification.
+native observations and estimation, and numerical verification.
 Generated outputs and published comparison figures are excluded.

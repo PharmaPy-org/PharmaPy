@@ -38,6 +38,19 @@ plot, and export. Only `mechanism.json` and `thermo.json` are loaded.
 and `trajectories.svg`. Change `EXPORT_DIR` to preserve earlier files.
 Concentrations use the recorded volume, and feed boundaries retain pre/post rows.
 
+## Kinetics selection
+
+The shipped empirical uptake capacity is defined in `model.pathways.rule_graph` and connected by a `type: "provider"` constraint. Select its `relationship` and fill the required inputs; constant capacities use a parameter expression. Native `constant`, `monod`, and `transfer-cap` constraints remain supported; switching back to them also requires removing unused provider bindings. The oxygen transfer cap remains a native constraint.
+
+Step 2 lists available forms through `relationship_catalog()`. See
+[named relationship inputs](../../../doc/online_docs/bioreactors/USER_GUIDE.md#select-a-named-relationship).
+
+### Neutral kinetic correction
+
+Set `parameters.corrections.theta` to change the correction; zero preserves
+the baseline. See the [shared correction contract](../../../doc/online_docs/bioreactors/USER_GUIDE.md#optional-configurable-kinetic-correction)
+for the equation, scales and pathway bindings.
+
 ## Scientific source
 
 Radhakrishnan Mahadevan, Jeremy S. Edwards, and Francis J. Doyle III (2002),

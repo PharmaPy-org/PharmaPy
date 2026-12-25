@@ -6,7 +6,8 @@ BatchReactor/SemiBatchReactor/ContinuousReactor → solve_unit → DynamicResult
 Biological equations and operating conditions come from inputs. Native PharmaPy
 objects supply material/energy balances, integration, observations and estimation.
 Start with a [standalone example](../../../examples/bioreactors/README.md) or the
-[input templates](templates/README.md).
+[input templates](templates/README.md). [Acceptance evidence](ACCEPTANCE.md)
+maps requirements to implementation and tests.
 
 ## 1. Choose the biological model
 
@@ -256,6 +257,44 @@ Call `PharmaPy.Bioreactors.relationship_catalog()` for the required inputs,
 units and fill-in expressions. Supply each parameter explicitly. Named and
 explicit expressions can share the same [rule graph](#biological-relationships).
 
+For example, keep the existing mass-concentration conversion in the Doyle hybrid
+and replace only its mechanistic growth expression:
+
+```python
+folder = Path('examples/bioreactors/Doyle_Exercise_4_15/inputs')
+model = json.loads((folder / 'hybrid.json').read_text())
+graph = model['model']['kinetics']['rule_graph']
+growth_rule = next(rule for rule in graph if rule['identifier'] == 'mu_mechanistic')
+growth_rule['expression'] = {
+    'relationship': 'saturating-uptake',
+    'inputs': {
+        'maximum': {'parameter': 'rates.mu_max'},
+        'substrate': {'ref': 'substrate_g_l'},
+        'half_saturation': {'parameter': 'affinities.Ks'},
+    },
+}
+assembly = build_bioreactor(model, thermo_path=folder / 'thermo.json')
+histories = assembly.solve(verbose=False)
+```
+
+`mu_mechanistic` is gross specific growth [1/h]; `substrate_g_l` is already
+converted from the snapshot's mmol/L using that species' formal molecular
+weight. Keep `growth=mu*biomass` and its consistent substrate consumption mapping.
+For substrate inhibition select `substrate-inhibited-growth` and add the slot
+`inhibition_constant: {"parameter": "affinities.Ki"}`, with an explicitly supplied
+positive Ki [g/L]. Supply Ki and its applicable domain for the inhibited model.
+
+For death, `first-order-death` takes `coefficient` [1/time] and `population` in
+the chosen viable amount/concentration basis. It returns a positive loss
+magnitude; explicitly subtract it from viable growth and declare any dead-pool
+destination. For maintenance or product formation use the catalog's existing
+`maintenance-uptake` and `yield-sum` recipes. Neither net dX/dt nor a rate already
+including dilution or death is a substitute for gross synthesis.
+
+Named Monod/Haldane selections preserve the equivalent explicit equations and
+negative-trial extension. Signed inhibition and custom hybrid equations retain
+their explicit graph expressions.
+
 ### Provider substitution
 
 The built-in `rule-graph` provider evaluates declared kinetic expressions and
@@ -477,6 +516,15 @@ and bind its output to the uptake constraint. When a `greater-select` rule
 checks depletion, match its threshold to `model.pathways.depletion_tolerance`.
 Oxygen transfer and inventory constraints still apply independently.
 
+The generic batch and fed-batch examples use
+`parameters.corrections.reference_concentration = 1` mmol/L for constant
+capacity. This scale belongs to those examples.
+
+In the [Doyle calibration example](../../../examples/bioreactors/Doyle_Exercise_4_15/README.md),
+`mu_mechanistic` retains the base rate. Both growth and substrate consumption
+use the corrected `mu` to preserve the yield. The example specifies its own
+reference concentration and fits theta in `calibrate.py`.
+
 ## Shared estimation callback
 
 `simulate_measurements(parameters, time_s, case=..., parameter_names=...,
@@ -651,7 +699,9 @@ quadrature remains distinct from passed or failed accounting.
 Named forms expand into ordinary graphs without mutating inputs or reordering
 dependencies. Constrained coefficients are finite scalar literals or scalar
 parameter references; state-dependent inputs accept expressions. Forward
-references and duplicate output identifiers are errors. Luedeking–Piret composition
+references and duplicate output identifiers are errors. The catalog also includes
+`substrate-inhibited-growth` (Haldane/Andrews) and `first-order-death`, described
+under [named selection](#select-a-named-relationship). Luedeking–Piret composition
 uses `yield-sum`. Supply gross synthesis rather than net growth after death or
 dilution. Species concentration leaves use mmol/L; output mappings and yields
 must use compatible physical bases. See [typed inputs](#optional-units-for-named-kinetic-forms).

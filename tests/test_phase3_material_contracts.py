@@ -52,8 +52,15 @@ def culture_case(configured=False):
         document['operation']['initial_mass_kg'] = 1.0001  # [kg], liquid plus explicitly represented biomass
         document['operation']['density'] = {'mode': 'constant-mixture', 'value': 1.0001, 'unit': 'kg/L'}
     else:
-        rule = document['model']['pathways']['uptake_constraints'][0]
-        rule.update(type='monod', half_saturation_parameter='affinities.nutrient')
+        # Select the direct native Monod law independently of the maintained
+        # example's later provider-based capacity declarations.
+        document['model']['pathways']['uptake_constraints'] = [{
+            'identifier': 'nutrient_uptake', 'type': 'monod', 'species': 'nutrient',
+            'maximum_parameter': 'rates.uptake.nutrient',
+            'half_saturation_parameter': 'affinities.nutrient',
+            'mass_transfer_parameter': None, 'saturation_parameter': None}]
+        document['rate_provider'] = None
+        document['parameters']['rates']['uptake']['nutrient'] = 2.  # [mol/(kgDW h)], gives mu_max=0.2/h at the declared yield
         document['parameters']['affinities']['nutrient'] = 1.  # [mol/m3], same half-saturation
     return document, folder / 'thermo.json'
 

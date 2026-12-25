@@ -44,5 +44,22 @@
         0
       ]
     }
-  ]
+  ],
+  "mismatch_design": {
+    "inhibition_to_feed_ratio": 2.0,
+    "extrapolation_dilution_factor": 1.1,
+    "table_node_fractions": [
+      0.0,
+      0.3333333333333333,
+      0.6666666666666666,
+      1.0
+    ],
+    "start_rate_multipliers": [
+      1.0,
+      1.1
+    ],
+    "tolerance_refinement_factor": 10.0,
+    "step_refinement_factor": 2.0,
+    "basis": "Synthetic comparison design. Ki=2*feed exposes substrate inhibition within the existing 0..feed domain. Held-out D=1.1*largest training D probes washout beyond training. Four evenly spaced substrate nodes give three free positive rates without using truth-law values or its peak. Starts use original Monod node rates and a 10% increase. Tenfold tighter ODE tolerances and half maximum step test numerical sensitivity; original benchmark error budgets remain unchanged."
+  }
 }
