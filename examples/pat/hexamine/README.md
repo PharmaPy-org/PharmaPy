@@ -240,10 +240,12 @@ records and goes beyond the ranking above in three ways:
   table above. Assumption: this unseeded limit also bounds a seeded run. The
   measured concentrations of runs A to E peak at 3.0 to 4.5 K of undercooling.
 - **A forecast for the nucleation limit.** The added rise of the profile
-  objective at today's nominal 95 % limit on `J_ref`, if the run were made and
-  nucleation were in fact negligible. The objective rises 1.92 there today, so a
-  plan that adds about 1 would move the limit down, and a plan that adds 0.05
-  would leave it where it is.
+  objective at the published nominal 95 % limit on `J_ref`, if the run were made
+  and nucleation were in fact negligible. A plan that adds more lowers the limit
+  more. The rise that runs A and D give there today is 1.92 only for independent
+  errors and lower for correlated ones, so each score belongs with the value of
+  its own errors. For the recommended plan the command prints both, and the
+  limit before and after the run.
 
 ```bash
 pixi run -e assimulo python -m examples.pat.hexamine_design --seed lognormal --scan
@@ -252,7 +254,8 @@ pixi run -e assimulo python -m examples.pat.hexamine_design --seed lognormal --s
 `--scan` adds 20 sieved-seed plans to the five candidates: 0.5, 1, 2 and 3 g of
 seed at 0.15 to 0.45 C/min, seeded at 40 C, with one product size sample. A scan
 takes about 5 min. The scores below are for independent errors / the correlation
-of run A / the correlation of run D.
+of run A / the correlation of run D. The product size is taken at the end of the
+cooling ramp, also when that falls between two concentration samples.
 
 `--seed lognormal` (correlations 0.68 and 0.91):
 
@@ -261,8 +264,8 @@ of run A / the correlation of run D.
 | `seed_0.5g_cool_0.15` | 0.5 | 0.15 | 3.7 | 1.08 / 0.98 / 0.78 | 1.24 / 0.91 / 0.87 |
 | `seed_0.5g_cool_0.2` | 0.5 | 0.20 | 4.3 | 1.16 / 1.09 / 0.95 | 1.67 / 1.10 / 1.03 |
 | `seed_0.5g_cool_0.3` | 0.5 | 0.30 | 5.4, not feasible | 1.50 / 1.46 / 1.44 | 2.24 / 1.39 / 1.32 |
-| `low_seed_fast_cool` | 0.5 | 0.45 | 6.7, not feasible | 1.96 / 1.99 / 2.14 | 2.42 / 1.59 / 1.63 |
-| `cool_seed_fast_ramp` (seeded at 38 C) | 1.0 | 0.40 | 4.6 | 0.78 / 0.86 / 1.01 | 0.15 / 0.08 / 0.09 |
+| `low_seed_fast_cool` | 0.5 | 0.45 | 6.7, not feasible | 1.96 / 1.99 / 2.14 | 2.52 / 1.70 / 1.73 |
+| `cool_seed_fast_ramp` (seeded at 38 C) | 1.0 | 0.40 | 4.6 | 0.78 / 0.86 / 1.01 | 0.15 / 0.09 / 0.09 |
 | `repeat_d_with_mid_size` | 1.0 | 0.30 | 4.2 | 0.80 / 0.85 / 0.92 | 0.09 / 0.06 / 0.06 |
 | `baseline_repeat_a` | 1.0 | 0.20 | 3.3 | 0.75 / 0.72 / 0.66 | 0.05 / 0.04 / 0.04 |
 | `high_seed_slow_cool` | 3.0 | 0.15 | 1.7 | 0.92 / 0.77 / 0.52 | 0.06 / 0.01 / 0.01 |
@@ -274,7 +277,7 @@ of run A / the correlation of run D.
 | `seed_0.5g_cool_0.15` | 0.5 | 0.15 | 3.6 | 1.08 / 0.95 / 0.75 | 0.20 / 0.11 / 0.10 |
 | `seed_0.5g_cool_0.2` | 0.5 | 0.20 | 4.2 | 1.13 / 1.04 / 0.92 | 0.28 / 0.14 / 0.13 |
 | `seed_0.5g_cool_0.3` | 0.5 | 0.30 | 5.2, not feasible | 1.39 / 1.37 / 1.40 | 0.39 / 0.18 / 0.17 |
-| `low_seed_fast_cool` | 0.5 | 0.45 | 6.4, not feasible | 1.78 / 1.88 / 2.10 | 0.44 / 0.22 / 0.24 |
+| `low_seed_fast_cool` | 0.5 | 0.45 | 6.4, not feasible | 1.78 / 1.88 / 2.10 | 0.45 / 0.23 / 0.25 |
 | `cool_seed_fast_ramp` (seeded at 38 C) | 1.0 | 0.40 | 4.4 | 0.75 / 0.84 / 0.99 | 0.04 / 0.01 / 0.02 |
 | `repeat_d_with_mid_size` | 1.0 | 0.30 | 4.1 | 0.79 / 0.85 / 0.93 | 0.02 / 0.01 / 0.01 |
 | `baseline_repeat_a` | 1.0 | 0.20 | 3.3 | 0.76 / 0.72 / 0.66 | 0.01 / 0.01 / 0.01 |
@@ -285,14 +288,33 @@ at 0.20 C/min to 7 C (the program of run A with half the seed), concentration
 every 5 min, and the size distributions of the seed and of the product measured.
 It is the feasible plan with the largest added rise for both seed descriptions.
 
+Nominal 95 % limit on `log10_J_ref` [`log10(1/m**3/s)`] before and after that run,
+and the rise of the objective at the published limit (4.61 and 4.88):
+
+| Seed | Concentration errors | Rise today | Rise with the run | Limit today | Limit with the run |
+| --- | --- | --- | --- | --- | --- |
+| Lognormal | Independent | 1.92 | 3.53 | 4.61 | 4.40 |
+| Lognormal | Correlation of run A, 0.68 | 0.61 | 1.70 | 5.05 | 4.65 |
+| Lognormal | Correlation of run D, 0.91 | 0.57 | 1.60 | 5.07 | 4.66 |
+| Measured | Independent | 1.87 | 2.12 | 4.90 | 4.84 |
+| Measured | Correlation of run A, 0.73 | 1.13 | 1.26 | 5.12 | 5.05 |
+| Measured | Correlation of run D, 0.92 | 1.15 | 1.27 | 5.11 | 5.05 |
+
+With correlated errors the runs A and D allow more nucleation than the published
+limit says. The run would lower that looser limit by a factor of about 2.6 with
+the lognormal seed, but not below the published value: the rise with the run
+stays under 1.92. With the measured seed it would lower the limit by a factor of
+1.2 at most. The 4.90 is the published 4.88 read from this first-order profile.
+
 What the scan shows:
 
 - The nucleation information comes from the low seed mass, not from the fast
   cooling. Every plan with 1 g of seed or more adds 0.15 or less (0.04 or less
   with the measured seed), at any cooling rate.
-- With 0.5 g of seed, cooling faster than 0.20 C/min adds more but takes the
-  predicted undercooling past 5 K. `low_seed_fast_cool`, first in the growth
-  ranking, is one of those plans.
+- With 0.5 g of seed, cooling at 0.30 C/min or faster adds more but takes the
+  predicted undercooling past 5 K. The scan has no rate between 0.20 and
+  0.30 C/min. `low_seed_fast_cool`, first in the growth ranking, is one of the
+  plans past 5 K.
 - The product size carries most of the forecast. Without the size sample the
   recommended run adds 0.73 / 0.16 / 0.09 with the lognormal seed. The model
   predicts a product of 537 um without nucleation and 489 um at the limit, a
@@ -301,10 +323,17 @@ What the scan shows:
   limit would barely move. The forecast depends on the seed description more
   than on the plan, which is why the seed of the run has to be measured.
 
+Where the recommended run leaves the tested range:
+
+- Its predicted peak supersaturation, 0.0043 kg/kg, is above the 0.0039 kg/kg
+  that runs A to E reached, so the growth law is extrapolated there.
+- Its margin to 5 K is thinner than the 4.3 K of the table suggests. The model
+  puts the peak undercooling of runs A and D 0.3 to 0.4 K too low (3.3 against
+  3.7 K and 4.2 against 4.5 K), so 4.6 to 4.7 K is a more careful estimate.
+
 Limits: these are forecasts, local to the fit and not confirmed by an
-experiment. Today's limit and its rise of 1.92 are those of the published
-profile, which assumes independent errors; only the added rise is recomputed
-with correlated errors. 0.5 g is half the smallest seed mass of the paper's
-runs (1 and 3 g). The first-order autoregressive errors rest on the residuals of two runs,
-and the 5 K limit on unseeded turbidity tests at one cooling rate. The size
-uncertainty of 35 um and `n = 2.6` are those of the fit.
+experiment. The growth law is refitted to first order around the published fit,
+which assumes independent errors. 0.5 g is half the smallest seed mass of the
+paper's runs (1 and 3 g). The first-order autoregressive errors rest on the
+residuals of two runs, and the 5 K limit on unseeded turbidity tests at one
+cooling rate. The size uncertainty of 35 um and `n = 2.6` are those of the fit.

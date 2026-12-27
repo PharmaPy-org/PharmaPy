@@ -2,11 +2,14 @@
 
 Core tests cover the arithmetic of ``examples.pat.hexamine_design`` on small
 hand-built cases and on the analytic decay fit of ``test_experiment_design``.
-One Assimulo test (about 25 s locally) evaluates two of the published
-candidate plans against numbers obtained independently with the model of
-``examples/pat/hexamine/kinetics_from_measured_size.ipynb``.
+One Assimulo test (79 simulations, about 2 min locally) runs ``design`` on two
+plans. Its expected scores come from the model of
+``examples/pat/hexamine/kinetics_from_measured_size.ipynb`` and its expected
+limits from refits of the growth law at each nucleation rate.
 """
 from __future__ import annotations
+
+from shutil import copyfile, copytree
 
 import numpy as np
 import pytest
@@ -15,11 +18,6 @@ from scipy.optimize import minimize
 import test_experiment_design as shared
 from examples.pat import hexamine_design, hexamine_m6
 from PharmaPy.ExperimentDesign import CandidateExperiment, rank_experiments
-
-# Growth refit of runs A and D with the lognormal seed and nucleation held at
-# the published nominal 95 % limit, from ``hexamine_design.refit_at_limit``:
-# (log10_G_ref [log10(m/s)], g [-], log10_J_ref [log10(1/m**3/s)]).
-LIMIT_THETA = (-7.4501, 1.5949, 4.6119)
 
 
 @pytest.mark.unit
@@ -67,6 +65,10 @@ def test_observation_covariance_puts_concentration_before_independent_sizes():
         atol=0,
     )
     assert hexamine_design.observation_covariance(3, 0, 0.0).shape == (3, 3)
+    # A whole number stored as a float is a valid count.
+    np.testing.assert_array_equal(
+        hexamine_design.observation_covariance(2.0, 1.0, 0.5), covariance
+    )
     with pytest.raises(ValueError, match="n_size must be a non-negative integer"):
         hexamine_design.observation_covariance(3, -1, 0.0)
 
@@ -100,8 +102,12 @@ def test_gain_equals_the_shared_ranking_on_the_decay_fit(noise):
 def test_fisher_information_and_gain_refuse_inconsistent_input():
     with pytest.raises(ValueError, match=r"got \(3, 2\) and \(2, 2\)"):
         hexamine_design.fisher_information(np.ones((3, 2)), np.eye(2))
+    # The determinant of a negative definite 2x2 matrix is positive.
+    for baseline in (np.zeros((2, 2)), -np.eye(2)):
+        with pytest.raises(ValueError, match="must be positive definite"):
+            hexamine_design.information_gain(baseline, 0.5 * np.eye(2))
     with pytest.raises(ValueError, match="must be positive definite"):
-        hexamine_design.information_gain(np.zeros((2, 2)), np.eye(2))
+        hexamine_design.information_gain(np.eye(2), -3.0 * np.eye(2))
 
 
 @pytest.mark.unit
@@ -147,6 +153,72 @@ def test_limit_cost_rise_limits_without_sensitivity_and_with_full_absorption():
         rows @ np.array([0.7, -1.3]), rows, np.diag([1.0, 4.0, 9.0]), np.zeros((2, 2))
     )
     assert absorbed == pytest.approx(0.0, abs=1e-12)
+
+
+@pytest.mark.unit
+def test_refitted_objective_matches_direct_minimization_over_two_runs():
+    # Runs of unequal length, one with correlated errors, two free parameters.
+    misses = [np.array([0.8, -0.3, 0.5]), np.array([-1.2, 0.4])]  # [observation unit]
+    rows = [
+        np.array([[1.0, 0.2], [0.5, -0.4], [0.3, 0.9]]),
+        np.array([[0.7, 1.1], [-0.6, 0.3]]),
+    ]  # [observation unit / parameter unit]
+    noise = [hexamine_design.ar1_covariance(0.5, 3, 0.6), np.diag([0.04, 0.25])]
+
+    def objective(delta):
+        """Return half the weighted sum of squares [-] after moving by delta."""
+        moved = [miss + row @ delta for miss, row in zip(misses, rows)]
+        return sum(0.5 * m @ np.linalg.solve(c, m) for m, c in zip(moved, noise))
+
+    direct = minimize(objective, np.zeros(2), method="BFGS", options={"gtol": 1e-10})
+    lowest, move = hexamine_design.refitted_objective(misses, rows, noise)
+    assert 0.0 < direct.fun < objective(np.zeros(2))
+    assert lowest == pytest.approx(direct.fun, rel=1e-9)
+    # A gradient of 1e-10 over a curvature above 1 bounds the error of the move.
+    np.testing.assert_allclose(move, direct.x, rtol=0, atol=1e-7)
+
+
+@pytest.mark.unit
+def test_rise_and_limit_are_read_above_the_lowest_objective():
+    # The square root of the rise is a straight line, so reading it is exact:
+    # rise = (slope * log10_J)**2 reaches 1.92 at sqrt(1.92) / slope.
+    nucleation = (0.0, 2.0, 4.0, 6.0)  # [log10(1/m**3/s)]
+    slope = 0.3  # [-] per decade, crosses between the last two values
+    objective = [7.0 + (slope * value) ** 2 for value in nucleation]  # [-]
+    rise, limit = hexamine_design._rise_and_limit(nucleation, objective, 4.0)
+    assert rise == pytest.approx((slope * 4.0) ** 2, rel=1e-12)
+    assert limit == pytest.approx(
+        np.sqrt(hexamine_design.NOMINAL_95_RISE) / slope, rel=1e-12
+    )
+
+    flat = [7.0, 7.1, 7.2, 7.3]  # [-], never 1.92 above the lowest
+    assert hexamine_design._rise_and_limit(nucleation, flat, 2.0) == (
+        pytest.approx(0.1, rel=1e-12),
+        None,
+    )
+
+
+@pytest.mark.unit
+def test_plan_times_end_at_the_end_of_the_ramp():
+    # 35 min hold and 33 C at 0.45 C/min end at 108.33 min, between samples.
+    off_grid = hexamine_m6.CANDIDATE_PLANS["low_seed_fast_cool"]
+    times_s, count, size_rows, duration_min = hexamine_design._plan_times(off_grid)
+    assert duration_min == pytest.approx(35.0 + 33.0 / 0.45, rel=shared.RTOL)
+    np.testing.assert_allclose(times_s[:count], 300.0 * np.arange(1, 22), rtol=shared.RTOL)
+    assert times_s[count:] == pytest.approx([6500.0], rel=shared.RTOL)  # [s]
+    assert size_rows == (21,)
+    end_c = hexamine_m6._cooling_program_c(40.0, times_s[-1:] / 60.0, 35.0, 0.45)
+    assert end_c == pytest.approx([hexamine_m6.END_TEMPERATURE_C], rel=shared.RTOL)
+
+    # Only the final size sample moves to the end of the ramp.
+    mid_and_end = {**off_grid, "size_schedule": "mid_and_end"}
+    assert hexamine_design._plan_times(mid_and_end)[2] == (10, 21)
+
+    # A ramp that ends on a sample adds no time: 35 + 33 / 0.2 = 200 min.
+    on_grid = hexamine_m6.CANDIDATE_PLANS["baseline_repeat_a"]
+    times_s, count, size_rows, _ = hexamine_design._plan_times(on_grid)
+    assert (times_s.size, count, size_rows) == (40, 40, (39,))
+    assert times_s[-1] == pytest.approx(12000.0, rel=shared.RTOL)  # [s]
 
 
 @pytest.fixture(scope="module")
@@ -203,7 +275,34 @@ def test_published_calibration_refuses_an_unknown_seed():
         hexamine_design.read_published_calibration("bimodal")
 
 
-def _hand_evaluation(peak_undercooling_k):
+@pytest.mark.unit
+def test_published_calibration_refuses_a_record_of_another_seed_or_input(tmp_path):
+    copyfile(
+        hexamine_m6.PUBLISHED_RECORDS_DIR / "hexamine_measured.json",
+        tmp_path / "hexamine_lognormal.json",
+    )
+    with pytest.raises(ValueError, match="'lognormal' conflicts with record seed_model"):
+        hexamine_design.read_published_calibration("lognormal", tmp_path)
+
+    case = copytree(hexamine_m6.CASE, tmp_path / "hexamine")
+    with (case / "digitized" / "run_d_concentration.csv").open("a") as altered:
+        altered.write("999.0,0.05\n")  # one more digitized point
+    with pytest.raises(ValueError, match="run_d_concentration.csv: the bytes differ"):
+        hexamine_design.read_published_calibration("lognormal", case=case)
+
+
+@pytest.mark.unit
+def test_assumed_correlations_keep_the_order_of_the_fitted_runs():
+    calibration = hexamine_design.PublishedCalibration(
+        seed_model="lognormal",
+        growth=(-7.4, 1.5),
+        log10_j_limit=4.6,
+        correlations={"D": 0.4, "A": 0.9},  # [-], run A above run D
+    )
+    assert hexamine_design.assumed_correlations(calibration) == (0.0, 0.9, 0.4)
+
+
+def _hand_evaluation(peak_undercooling_k, peak_supersaturation=0.004):
     """Two concentration samples and one size sample that only moves in size."""
     return hexamine_design.PlanEvaluation(
         name="hand",
@@ -214,7 +313,7 @@ def _hand_evaluation(peak_undercooling_k):
         # [kg/kg per parameter unit] twice, then [um per parameter unit]
         sensitivities=np.array([[2.0e-3, 1.0e-3], [1.0e-3, 3.0e-3], [0.0, 0.0]]),
         shift=np.array([0.0, 0.0, 70.0]),  # [kg/kg, kg/kg, um]
-        peak_supersaturation=0.004,
+        peak_supersaturation=peak_supersaturation,  # [kg/kg]
         peak_undercooling_k=peak_undercooling_k,
         product_um=400.0,
         product_at_limit_um=330.0,
@@ -281,6 +380,15 @@ def test_a_plan_at_the_metastable_limit_is_not_feasible():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("factor, within", [(1.0, True), (1.01, False)])
+def test_summary_flags_supersaturation_beyond_the_measured_runs(factor, within):
+    fitted = {"A": (np.array([[1.0e-3, 2.0e-3], [3.0e-3, 1.0e-3], [5.0, -8.0]]), 2)}
+    peak = factor * hexamine_m6.OBSERVED_MAX_SUPERSATURATION  # [kg/kg]
+    row = hexamine_design.summarize_plan(_hand_evaluation(4.0, peak), fitted, (0.0,))
+    assert row["within_observed_supersaturation_envelope"] is within
+
+
+@pytest.mark.unit
 def test_recommendation_takes_the_feasible_plan_with_the_best_worst_case():
     rows = [
         {"name": "too deep", "feasible": False, "limit_cost_rise": [9.0, 8.0]},
@@ -315,37 +423,35 @@ def test_scan_plans_cross_seed_mass_and_cooling_rate_with_seed_mass_slowest():
 
 @pytest.mark.assimulo
 @pytest.mark.integration
-def test_only_the_low_seed_fast_cooling_candidate_moves_the_nucleation_limit(
-    lognormal_case,
-):
+def test_design_recommends_the_half_seed_run_and_forecasts_its_limits():
     pytest.importorskip("assimulo")
-    calibration = hexamine_design.read_published_calibration("lognormal")
-    fitted = hexamine_design.fitted_run_sensitivities(lognormal_case, calibration.growth)
-    correlations = (0.0, 0.91)  # [-], independent and the larger fitted value
-    rows = {
-        name: hexamine_design.summarize_plan(
-            hexamine_design.evaluate_plan(
-                lognormal_case,
-                name,
-                hexamine_m6.CANDIDATE_PLANS[name],
-                calibration.growth,
-                np.array(LIMIT_THETA),
-            ),
-            fitted,
-            correlations,
-        )
-        for name in ("low_seed_fast_cool", "baseline_repeat_a")
+    recommended = "seed_0.5g_cool_0.2"
+    plans = {
+        # First in the growth ranking; its ramp ends between two samples.
+        "low_seed_fast_cool": hexamine_m6.CANDIDATE_PLANS["low_seed_fast_cool"],
+        **hexamine_design.scan_plans((0.0005,), (0.20,)),
     }
+    result = hexamine_design.design("lognormal", plans)
 
-    # Expected values come from a separate implementation, the crystallizer
-    # of the hexamine notebook with its own finite differences and refit,
-    # printed to the digits given. Tolerances are one unit of the last digit
-    # for temperatures and sizes and 0.05 for the dimensionless scores.
+    # Refit of the notebook's model at the published limit: log10_G_ref
+    # [log10(m/s)], g [-], log10_J_ref [log10(1/m**3/s)]. The two models agree
+    # to 0.002 in g; without the refit g would stay at 1.540.
+    for value, expected, tolerance in zip(
+        result["limit_theta"], (-7.4500, 1.5965, 4.6119), (5e-4, 5e-3, 5e-4)
+    ):
+        assert value == pytest.approx(expected, abs=tolerance)
+
+    # Scores of the notebook's model with its own finite differences, for
+    # independent errors and correlations of 0.68 and 0.91. Tolerances are one
+    # unit of the last printed digit for temperatures and sizes and 0.05 for the
+    # dimensionless scores.
     expected = {
         # undercooling [K], product [um], at the limit [um], gains [-], rises [-]
-        "low_seed_fast_cool": (6.7, 524.0, 470.0, (1.96, 2.15), (2.42, 1.64)),
-        "baseline_repeat_a": (3.3, 435.0, 426.0, (0.75, 0.66), (0.05, 0.04)),
+        "low_seed_fast_cool": (6.7, 529.0, 473.0, (1.96, 1.99, 2.15), (2.52, 1.69, 1.74)),
+        recommended: (4.3, 537.0, 489.0, (1.16, 1.09, 0.95), (1.67, 1.10, 1.03)),
     }
+    rows = {row["name"]: row for row in result["rows"]}
+    assert list(rows) == list(plans)
     for name, (undercooling, product, at_limit, gains, rises) in expected.items():
         row = rows[name]
         assert row["peak_undercooling_k"] == pytest.approx(undercooling, abs=0.1)
@@ -353,10 +459,24 @@ def test_only_the_low_seed_fast_cooling_candidate_moves_the_nucleation_limit(
         assert row["product_at_limit_um"] == pytest.approx(at_limit, abs=1.0)
         np.testing.assert_allclose(row["growth_gain"], gains, atol=0.05, rtol=0)
         np.testing.assert_allclose(row["limit_cost_rise"], rises, atol=0.05, rtol=0)
-
+        # Both are predicted beyond the largest supersaturation of runs A to E.
+        assert row["within_observed_supersaturation_envelope"] is False
+        # The size carries most of the forecast once the errors are correlated.
+        assert row["limit_cost_rise_without_size"][2] < 0.5 * row["limit_cost_rise"][2]
     assert rows["low_seed_fast_cool"]["feasible"] is False
-    assert rows["baseline_repeat_a"]["feasible"] is True
-    # The final size carries the larger part of the forecast once the
-    # concentration errors are correlated.
-    low = rows["low_seed_fast_cool"]
-    assert low["limit_cost_rise_without_size"][1] < 0.5 * low["limit_cost_rise"][1]
+    assert rows[recommended]["feasible"] is True
+    assert result["recommended"] == recommended
+
+    # Growth refitted with the model at each nucleation rate and correlation.
+    # The module refits to first order: 0.05 covers the difference of 0.03.
+    refitted = [
+        # rise at the published limit today and with the run [-], limits
+        # today and with the run [log10(1/m**3/s)]
+        (1.92, 3.53, 4.61, 4.39),
+        (0.61, 1.70, 5.04, 4.62),
+        (0.57, 1.60, 5.06, 4.65),
+    ]
+    keys = ("rise_today", "rise_with_run", "limit_today", "limit_with_run")
+    assert [entry["correlation"] for entry in result["limits"]] == result["correlations"]
+    for entry, values in zip(result["limits"], refitted):
+        assert [entry[key] for key in keys] == pytest.approx(values, abs=0.05)

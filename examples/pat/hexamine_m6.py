@@ -1207,6 +1207,7 @@ def fit_hexamine(
     *,
     initial_theta: Sequence[float] = GROWTH_INITIAL_THETA,
     max_nfev: int = MAX_OPTIMIZER_EVALUATIONS,
+    xtol: float | None = None,
 ) -> tuple[ParameterEstimation, dict[str, Experiment]]:
     """Fit identifiable growth kinetics with negligible fixed nucleation.
 
@@ -1221,6 +1222,8 @@ def fit_hexamine(
     max_nfev : int, optional
         Maximum SciPy objective evaluations [-]. Defaults to
         ``MAX_OPTIMIZER_EVALUATIONS``.
+    xtol : float, optional
+        Relative step [-] at which SciPy stops; its own default when omitted.
 
     Returns
     -------
@@ -1245,10 +1248,13 @@ def fit_hexamine(
         optimize_flags=[True, True, False],
         output_names=list(OUTPUT_NAMES),
     )
+    options = {"x_scale": list(GROWTH_X_SCALE), "max_nfev": int(max_nfev)}
+    if xtol is not None:
+        options["xtol"] = float(xtol)
     _, _, status = estimator.optimize_fn(
         method="scipy",
         bounds=(GROWTH_BOUNDS.lb, GROWTH_BOUNDS.ub),
-        optim_options={"x_scale": list(GROWTH_X_SCALE), "max_nfev": int(max_nfev)},
+        optim_options=options,
         verbose=False,
     )
     if not status["success"]:
@@ -2135,6 +2141,61 @@ def check_replayed_parameters(
         )
 
 
+def check_record_inputs(
+    case: Path, record: CalibrationRecord, seed: str | None = None
+) -> str:
+    """Check that a record belongs to this case, seed model and input files.
+
+    Parameters
+    ----------
+    case : pathlib.Path
+        Hexamine dataset directory.
+    record : CalibrationRecord
+        Loaded calibration record created by this workflow.
+    seed : {'lognormal', 'measured'}, optional
+        Seed model the record must declare; any known one when omitted.
+
+    Returns
+    -------
+    str
+        Seed model declared by the record.
+
+    Raises
+    ------
+    ValueError
+        If the case or model identity, the seed model, or the digest of an
+        input file differs.
+    """
+    if record.case != CASE_ID or record.model.name != MODEL_NAME:
+        raise ValueError("The record belongs to a different case or model.")
+    if len(record.transformations) != 1:
+        raise ValueError("The hexamine record requires one input provenance entry.")
+    inputs = record.transformations[0].parameters
+    recorded_seed = inputs.get("seed_model")
+    if recorded_seed not in SEED_MODELS:
+        raise ValueError(
+            f"The record declares an unknown seed_model {recorded_seed!r}."
+        )
+    if seed is not None and seed != recorded_seed:
+        raise ValueError(
+            f"Requested seed model {seed!r} conflicts with record seed_model "
+            f"{recorded_seed!r}."
+        )
+
+    recorded_hashes = {source.name: source.sha256 for source in record.sources}
+    recorded_hashes.update(inputs.get("source_sha256", {}))
+    measurements, model_inputs = case_inputs(case)
+    current_hashes = measurements | model_inputs
+    if current_hashes.keys() != recorded_hashes.keys():
+        raise ValueError("The record does not describe the complete hexamine input set.")
+    for filename, digest in current_hashes.items():
+        if recorded_hashes[filename] != digest:
+            raise ValueError(
+                f"{filename}: the bytes differ from the calibration record."
+            )
+    return recorded_seed
+
+
 def replay_hexamine(
     case: Path,
     record: CalibrationRecord,
@@ -2188,39 +2249,13 @@ def replay_hexamine(
     """
     if verify_checkout:
         verify_source(revision, root=checkout_root)
-    if record.case != CASE_ID or record.model.name != MODEL_NAME:
-        raise ValueError("The record belongs to a different case or model.")
+    recorded_seed = check_record_inputs(case, record, seed)
     if not allow_revision_change and record.model.revision != revision:
         raise ValueError(
             "Pass the source revision recorded by the hexamine fit "
             f"({record.model.revision}), or pass --allow-revision-change to "
             "replay a published record on a later clean checkout."
         )
-    if len(record.transformations) != 1:
-        raise ValueError("The hexamine record requires one input provenance entry.")
-    inputs = record.transformations[0].parameters
-    recorded_seed = inputs.get("seed_model")
-    if recorded_seed not in SEED_MODELS:
-        raise ValueError(
-            f"The record declares an unknown seed_model {recorded_seed!r}."
-        )
-    if seed is not None and seed != recorded_seed:
-        raise ValueError(
-            f"Requested seed model {seed!r} conflicts with record seed_model "
-            f"{recorded_seed!r}."
-        )
-
-    recorded_hashes = {source.name: source.sha256 for source in record.sources}
-    recorded_hashes.update(inputs.get("source_sha256", {}))
-    measurements, model_inputs = case_inputs(case)
-    current_hashes = measurements | model_inputs
-    if current_hashes.keys() != recorded_hashes.keys():
-        raise ValueError("The record does not describe the complete hexamine input set.")
-    for filename, digest in current_hashes.items():
-        if recorded_hashes[filename] != digest:
-            raise ValueError(
-                f"{filename}: the bytes differ from the calibration record."
-            )
 
     model_settings = None if record.solver is None else record.solver.model_solver
     required_solver = {

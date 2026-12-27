@@ -19,6 +19,7 @@ import numpy as np
 from scipy.stats import chi2
 
 from PharmaPy.Records import CalibrationRecord
+from PharmaPy.StatsModule import ParameterProfile
 from PharmaPy.jac_module import numerical_jac_central
 
 from . import hexamine_m6 as case_model
@@ -36,6 +37,17 @@ SCAN_COOLING_RATES = (0.15, 0.20, 0.30, 0.40, 0.45)  # [C/min]
 SCAN_SEEDING_C = 40.0  # [C], seeding temperature of runs A to D
 SCAN_RAMP_START_MIN = 35.0  # [min], hold before cooling as in CANDIDATE_PLANS
 GRAMS_PER_KILOGRAM = 1000.0  # [g/kg], exact mass conversion
+
+# Nucleation rates at which limit_forecast evaluates the model. Design choice:
+# they span every limit of the two published records (4.6 and 4.9 for
+# independent errors, up to 5.1 for correlated ones) with and without a new run.
+LIMIT_GRID_LOG10_J = (4.2, 4.4, 4.6, 4.8, 5.0, 5.2, 5.4)  # [log10(1/m**3/s)]
+
+# Relative step at which refit_at_limit stops. Design choice: about 1e-4 in g,
+# whose standard error is 0.14 or more. SciPy's default of 1e-8 is below the noise of
+# the finite-difference derivatives: it doubles the simulations and returns the
+# same growth law.
+REFIT_XTOL = 1.0e-5  # [-]
 
 
 def ar1_covariance(sigma: float, count: int, correlation: float) -> np.ndarray:
@@ -102,12 +114,14 @@ def observation_covariance(
     """
     if int(n_size) != n_size or n_size < 0:
         raise ValueError(f"n_size must be a non-negative integer; got {n_size!r}.")
-    total = int(n_concentration) + int(n_size)
-    covariance = np.zeros((total, total))
-    covariance[:n_concentration, :n_concentration] = ar1_covariance(
+    concentration = ar1_covariance(
         case_model.SIGMA_CONCENTRATION, n_concentration, correlation
     )  # [(kg/kg)**2]
-    covariance[n_concentration:, n_concentration:] = (
+    count = concentration.shape[0]
+    total = count + int(n_size)
+    covariance = np.zeros((total, total))
+    covariance[:count, :count] = concentration
+    covariance[count:, count:] = (
         np.eye(int(n_size)) * case_model.SIGMA_SIZE ** 2
     )  # [um**2]
     return covariance
@@ -146,6 +160,32 @@ def fisher_information(sensitivities: np.ndarray, covariance: np.ndarray) -> np.
     return 0.5 * (information + information.T)
 
 
+def _log_determinant(information: np.ndarray) -> float:
+    """Log-determinant of a symmetric positive-definite information matrix.
+
+    Parameters
+    ----------
+    information : numpy.ndarray
+        Information [1 / (p_i * p_j)], shape ``(n_par, n_par)``, symmetric as
+        returned by ``fisher_information``; only the lower triangle is read.
+
+    Returns
+    -------
+    float
+        ``log(det(information))`` [-].
+
+    Raises
+    ------
+    ValueError
+        If the matrix is not positive definite.
+    """
+    try:
+        factor = np.linalg.cholesky(np.asarray(information, dtype=float))
+    except np.linalg.LinAlgError as error:
+        raise ValueError("The information matrices must be positive definite.") from error
+    return 2.0 * float(np.sum(np.log(np.diag(factor))))
+
+
 def information_gain(baseline: np.ndarray, added: np.ndarray) -> float:
     """Log-determinant gain of adding one run to the fitted runs.
 
@@ -166,15 +206,12 @@ def information_gain(baseline: np.ndarray, added: np.ndarray) -> float:
     Raises
     ------
     ValueError
-        If either determinant is not positive.
+        If ``baseline`` or ``baseline + added`` is not positive definite.
     """
-    sign_before, log_before = np.linalg.slogdet(np.asarray(baseline, dtype=float))
-    sign_after, log_after = np.linalg.slogdet(
-        np.asarray(baseline, dtype=float) + np.asarray(added, dtype=float)
+    before = np.asarray(baseline, dtype=float)
+    return _log_determinant(before + np.asarray(added, dtype=float)) - _log_determinant(
+        before
     )
-    if sign_before <= 0.0 or sign_after <= 0.0:
-        raise ValueError("The information matrices must be positive definite.")
-    return float(log_after - log_before)
 
 
 def limit_cost_rise(
@@ -227,6 +264,46 @@ def limit_cost_rise(
     pooled = np.asarray(baseline_information, dtype=float) + fisher_information(rows, noise)
     absorbed = slope @ np.linalg.solve(pooled, slope)  # [-]
     return float(0.5 * (difference @ weighted - absorbed))
+
+
+def refitted_objective(
+    misses: Sequence[np.ndarray],
+    sensitivities: Sequence[np.ndarray],
+    covariances: Sequence[np.ndarray],
+) -> tuple[float, np.ndarray]:
+    """Lowest objective the free parameters can reach, to first order.
+
+    Parameters
+    ----------
+    misses : sequence of numpy.ndarray
+        Predicted minus observed values of each run [observation unit], shape
+        ``(n_obs,)`` each.
+    sensitivities : sequence of numpy.ndarray
+        Derivatives of each run's predictions with respect to the free
+        parameters [observation unit / parameter unit], shape
+        ``(n_obs, n_free)`` each.
+    covariances : sequence of numpy.ndarray
+        Observation covariance of each run [observation unit squared], shape
+        ``(n_obs, n_obs)`` each.
+
+    Returns
+    -------
+    objective : float
+        Half the weighted sum of squares after the move [-].
+    move : numpy.ndarray
+        Change of the free parameters that reaches it [parameter unit], shape
+        ``(n_free,)``.
+    """
+    objective = 0.0  # [-]
+    slope = 0.0  # [1 / parameter unit]
+    information = 0.0  # [1 / (p_i * p_j)]
+    for miss, rows, noise in zip(misses, sensitivities, covariances):
+        weighted = np.linalg.solve(noise, miss)  # [1 / observation unit]
+        objective += 0.5 * float(miss @ weighted)
+        slope = slope + rows.T @ weighted
+        information = information + fisher_information(rows, noise)
+    move = -np.linalg.solve(information, slope)
+    return objective + 0.5 * float(slope @ move), move
 
 
 def peak_undercooling(
@@ -288,7 +365,9 @@ class PublishedCalibration:
 
 
 def read_published_calibration(
-    seed: str, records_dir: Path = case_model.PUBLISHED_RECORDS_DIR
+    seed: str,
+    records_dir: Path = case_model.PUBLISHED_RECORDS_DIR,
+    case: Path = case_model.CASE,
 ) -> PublishedCalibration:
     """Read the accepted fit, nucleation limit and residual correlations.
 
@@ -298,6 +377,8 @@ def read_published_calibration(
         Seed description.
     records_dir : pathlib.Path, optional
         Folder with ``hexamine_<seed>.json``. Defaults to the published records.
+    case : pathlib.Path, optional
+        Hexamine dataset directory the record must have been fitted to.
 
     Returns
     -------
@@ -307,11 +388,13 @@ def read_published_calibration(
     Raises
     ------
     ValueError
-        If ``seed`` is unknown or the record has no finite nucleation limit.
+        If ``seed`` is unknown, the record belongs to another case, seed model
+        or set of input files, or it has no finite nucleation limit.
     """
     if seed not in case_model.SEED_MODELS:
         raise ValueError(f"Choose a seed model from {case_model.SEED_MODELS}; got {seed!r}.")
     record = CalibrationRecord.load(Path(records_dir) / f"hexamine_{seed}.json")
+    case_model.check_record_inputs(case, record, seed)
     fitted = {entry.name: entry.fitted for entry in record.parameters}
     diagnostics = record.solver.model_solver["diagnostics"]
     upper = diagnostics["nucleation_profile"]["nominal_95_interval_log10_J_ref"][1]
@@ -330,6 +413,23 @@ def read_published_calibration(
             for name in case_model.FIT_RUNS
         },
     )
+
+
+def assumed_correlations(calibration: PublishedCalibration) -> tuple[float, ...]:
+    """Correlations of adjacent concentration samples that the scores assume.
+
+    Parameters
+    ----------
+    calibration : PublishedCalibration
+        Source of the residual correlations.
+
+    Returns
+    -------
+    tuple of float
+        Zero (independent errors), then the value of each fitted run in the
+        order of ``hexamine_m6.FIT_RUNS`` [-].
+    """
+    return (0.0, *(calibration.correlations[name] for name in case_model.FIT_RUNS))
 
 
 @dataclass(frozen=True)
@@ -379,11 +479,45 @@ class PlanEvaluation:
     product_at_limit_um: float
 
 
+def _plan_times(
+    plan: Mapping[str, Any],
+) -> tuple[np.ndarray, int, tuple[int, ...], float]:
+    """Output times of a plan, always including the end of its cooling ramp.
+
+    Parameters
+    ----------
+    plan : mapping
+        Controls and ``size_schedule``, as in ``hexamine_m6.CANDIDATE_PLANS``.
+
+    Returns
+    -------
+    times_s : numpy.ndarray
+        The 5-min concentration grid of ``hexamine_m6`` and, when the ramp ends
+        between two samples, its end time [s].
+    n_concentration : int
+        Number of leading entries of ``times_s`` with a concentration sample
+        [-]. They stay equally spaced, as ``ar1_covariance`` requires.
+    size_rows : tuple of int
+        Rows of ``times_s`` at which the size is observed. The last one is the
+        end of the ramp, where the product is filtered.
+    duration_min : float
+        Batch time [min].
+    """
+    grid_s, size_rows, duration_min = case_model._candidate_times_and_size_indices(plan)
+    count = int(grid_s.size)
+    end_s = duration_min * case_model.SECONDS_PER_MINUTE  # [s]
+    if end_s - grid_s[-1] <= case_model.TIME_MATCH_TOLERANCE_S:
+        return grid_s, count, size_rows, duration_min
+    rows = tuple(count if row == count - 1 else row for row in size_rows)
+    return np.append(grid_s, end_s), count, rows, duration_min
+
+
 def _stacked_outputs(
     case_data: case_model.HexamineCase,
     controls: Mapping[str, Any],
     theta: np.ndarray,
     times_s: np.ndarray,
+    n_concentration: int,
     size_rows: Sequence[int],
     label: str,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -400,6 +534,8 @@ def _stacked_outputs(
         ``(log10_G_ref [log10(m/s)], g [-], log10_J_ref [log10(1/m**3/s)])``.
     times_s : numpy.ndarray
         Output times after seeding [s], shape ``(n_times,)``.
+    n_concentration : int
+        Number of leading times with a concentration sample [-].
     size_rows : sequence of int
         Rows of ``times_s`` at which the size is observed.
     label : str
@@ -408,7 +544,8 @@ def _stacked_outputs(
     Returns
     -------
     stacked : numpy.ndarray
-        Concentration at every time [kg/kg], then size at ``size_rows`` [um].
+        Concentration at the first ``n_concentration`` times [kg/kg], then
+        size at ``size_rows`` [um].
     ratio : numpy.ndarray
         Dissolved hexamine per ethanol [kg/kg], shape ``(n_times,)``.
     size_um : numpy.ndarray
@@ -425,7 +562,8 @@ def _stacked_outputs(
         seed_kind="sieved",
         label=label,
     )
-    return np.concatenate((ratio, size_um[list(size_rows)])), ratio, size_um
+    stacked = np.concatenate((ratio[:n_concentration], size_um[list(size_rows)]))
+    return stacked, ratio, size_um
 
 
 def _growth_sensitivities(
@@ -433,6 +571,7 @@ def _growth_sensitivities(
     controls: Mapping[str, Any],
     growth: Sequence[float],
     times_s: np.ndarray,
+    n_concentration: int,
     size_rows: Sequence[int],
     label: str,
 ) -> np.ndarray:
@@ -449,6 +588,8 @@ def _growth_sensitivities(
         ``FIXED_LOG10_J_REF``.
     times_s : numpy.ndarray
         Output times after seeding [s].
+    n_concentration : int
+        Number of leading times with a concentration sample [-].
     size_rows : sequence of int
         Rows of ``times_s`` at which the size is observed.
     label : str
@@ -466,12 +607,47 @@ def _growth_sensitivities(
         theta = np.array(
             [growth_params[0], growth_params[1], case_model.FIXED_LOG10_J_REF]
         )
-        return _stacked_outputs(case_data, controls, theta, times_s, size_rows, label)[0]
+        return _stacked_outputs(
+            case_data, controls, theta, times_s, n_concentration, size_rows, label
+        )[0]
 
     steps = case_model.CENTRAL_RELATIVE_STEP * np.asarray(
         case_model.GROWTH_PARAM_SCALE, dtype=float
     )  # [log10(m/s)], [-]
     return numerical_jac_central(stacked, np.asarray(growth, dtype=float), dx=steps)
+
+
+def _fitted_run_layout(
+    run: case_model.HexamineRun,
+) -> tuple[dict[str, float], np.ndarray, int, tuple[int, ...]]:
+    """Controls and observation layout of one fitted run.
+
+    Parameters
+    ----------
+    run : hexamine_m6.HexamineRun
+        One of ``FIT_RUNS``.
+
+    Returns
+    -------
+    controls : dict of str to float
+        ``seeding_c`` [C], ``seed_mass`` [kg], ``ramp_start_min`` [min] and
+        ``cooling_rate_c_min`` [C/min].
+    times_s : numpy.ndarray
+        Measured times after seeding [s].
+    n_concentration : int
+        Number of concentration samples [-], one per time.
+    size_rows : tuple of int
+        Rows of ``times_s`` at which the size was measured.
+    """
+    controls = {
+        "seeding_c": run.seeding_c,
+        "seed_mass": run.seed_mass,
+        "ramp_start_min": run.ramp_start_min,
+        "cooling_rate_c_min": run.cooling_rate_c_min,
+    }
+    times_s = np.asarray(run.concentration.x, dtype=float)  # [s]
+    size_rows = tuple(int(row) for row in np.flatnonzero(np.isfinite(run.size.values)))
+    return controls, times_s, int(times_s.size), size_rows
 
 
 def fitted_run_sensitivities(
@@ -495,20 +671,12 @@ def fitted_run_sensitivities(
     """
     fitted = {}
     for name in case_model.FIT_RUNS:
-        run = case_data.runs[name]
-        controls = {
-            "seeding_c": run.seeding_c,
-            "seed_mass": run.seed_mass,
-            "ramp_start_min": run.ramp_start_min,
-            "cooling_rate_c_min": run.cooling_rate_c_min,
-        }
-        times_s = np.asarray(run.concentration.x, dtype=float)  # [s]
-        size_rows = tuple(int(row) for row in np.flatnonzero(np.isfinite(run.size.values)))
+        controls, times_s, count, size_rows = _fitted_run_layout(case_data.runs[name])
         fitted[name] = (
             _growth_sensitivities(
-                case_data, controls, growth, times_s, size_rows, f"run {name}"
+                case_data, controls, growth, times_s, count, size_rows, f"run {name}"
             ),
-            int(times_s.size),
+            count,
         )
     return fitted
 
@@ -559,10 +727,16 @@ def refit_at_limit(
     numpy.ndarray
         ``(log10_G_ref [log10(m/s)], g [-], log10_J_ref [log10(1/m**3/s)])``
         with the last entry at the limit, shape ``(3,)``.
+
+    Notes
+    -----
+    The refit uses the independent errors of the published fit. ``design``
+    makes it once and uses it for every assumed correlation.
     """
     estimator, _ = case_model.fit_hexamine(
         case_data,
         initial_theta=(*calibration.growth, calibration.log10_j_limit),
+        xtol=REFIT_XTOL,
     )
     refit = np.asarray(estimator.params_convg, dtype=float)  # [log10(m/s)], [-]
     return np.array([refit[0], refit[1], calibration.log10_j_limit])
@@ -595,14 +769,20 @@ def evaluate_plan(
     PlanEvaluation
         Sensitivities, shift at the limit and feasibility measures.
     """
-    times_s, size_rows, duration_min = case_model._candidate_times_and_size_indices(plan)
+    times_s, count, size_rows, duration_min = _plan_times(plan)
     label = f"plan {name}"
     accepted = np.array([growth[0], growth[1], case_model.FIXED_LOG10_J_REF])
     nominal, ratio, size_um = _stacked_outputs(
-        case_data, plan, accepted, times_s, size_rows, label
+        case_data, plan, accepted, times_s, count, size_rows, label
     )
     at_limit, _, size_limit_um = _stacked_outputs(
-        case_data, plan, np.asarray(limit_theta, dtype=float), times_s, size_rows, label
+        case_data,
+        plan,
+        np.asarray(limit_theta, dtype=float),
+        times_s,
+        count,
+        size_rows,
+        label,
     )
     temperature_c = case_model._cooling_program_c(
         float(plan["seeding_c"]),
@@ -616,11 +796,11 @@ def evaluate_plan(
     return PlanEvaluation(
         name=name,
         plan=plan,
-        n_concentration=int(times_s.size),
+        n_concentration=count,
         n_size=len(size_rows),
         duration_min=float(duration_min),
         sensitivities=_growth_sensitivities(
-            case_data, plan, growth, times_s, size_rows, label
+            case_data, plan, growth, times_s, count, size_rows, label
         ),
         shift=at_limit - nominal,
         peak_supersaturation=float(np.max(ratio - saturation)),
@@ -652,7 +832,8 @@ def summarize_plan(
     Returns
     -------
     dict
-        Controls, counts, duration [min], peak supersaturation [kg/kg], peak
+        Controls, counts, duration [min], peak supersaturation [kg/kg] and
+        whether it stays within the largest one measured in runs A to E, peak
         undercooling [K], ``feasible``, product size [um] without nucleation
         and at its limit, and three lists in the order of ``correlations``:
         ``growth_gain`` [-], ``limit_cost_rise`` [-] and
@@ -663,6 +844,9 @@ def summarize_plan(
     A plan is ``feasible`` when its peak undercooling stays below
     ``hexamine_m6.METASTABLE_ZONE_LOWER_C``. Assumption: that limit, measured
     unseeded at 0.3 C/min, also bounds a seeded run at other cooling rates.
+
+    The shift of ``evaluation`` belongs to the growth law refitted at the limit
+    with independent errors and is the same for every correlation.
     """
     count = evaluation.n_concentration
     gains, rises, rises_without_size = [], [], []
@@ -692,6 +876,9 @@ def summarize_plan(
         "n_size_samples": evaluation.n_size,
         "duration_min": evaluation.duration_min,
         "peak_supersaturation_kg_per_kg": evaluation.peak_supersaturation,
+        "within_observed_supersaturation_envelope": bool(
+            evaluation.peak_supersaturation <= case_model.OBSERVED_MAX_SUPERSATURATION
+        ),
         "peak_undercooling_k": evaluation.peak_undercooling_k,
         "feasible": bool(
             evaluation.peak_undercooling_k < case_model.METASTABLE_ZONE_LOWER_C
@@ -702,6 +889,151 @@ def summarize_plan(
         "limit_cost_rise": rises,
         "limit_cost_rise_without_size": rises_without_size,
     }
+
+
+def _rise_and_limit(
+    nucleation: Sequence[float], objective: Sequence[float], published: float
+) -> tuple[float, float | None]:
+    """Read one nucleation profile: rise at the published limit, and its own limit.
+
+    Parameters
+    ----------
+    nucleation : sequence of float
+        Values of ``log10_J_ref`` [log10(1/m**3/s)]: the negligible rate of the
+        accepted fit, then rising values that include ``published``.
+    objective : sequence of float
+        Lowest objective at each of them [-].
+    published : float
+        Published limit [log10(1/m**3/s)].
+
+    Returns
+    -------
+    rise : float
+        Objective at ``published`` above the lowest one [-].
+    limit : float or None
+        Nominal 95 % upper limit [log10(1/m**3/s)], read as in
+        ``ParameterProfile.interval``; None when the profile never reaches it.
+    """
+    values = np.asarray(nucleation[1:], dtype=float)
+    profile = ParameterProfile(
+        parameter="log10_J_ref",
+        parameter_names=("log10_J_ref",),
+        values=values,
+        objective=np.asarray(objective[1:], dtype=float),
+        parameters=values[:, None],
+        converged=np.ones(values.size, dtype=bool),
+        messages=("first-order refit",) * values.size,
+        estimates=np.array([nucleation[0]]),
+        fit_objective=float(objective[0]),
+        num_data=0,  # [-], unused: the uncertainties are absolute
+    )
+    upper = profile.interval(alpha=0.95, include_mse=False)[1]
+    rise = float(profile.rise[int(np.flatnonzero(values == published)[0])])
+    return rise, float(upper) if np.isfinite(upper) else None
+
+
+def limit_forecast(
+    case_data: case_model.HexamineCase,
+    calibration: PublishedCalibration,
+    fitted: Mapping[str, tuple[np.ndarray, int]],
+    evaluation: PlanEvaluation,
+    correlations: Sequence[float],
+) -> list[dict[str, float | None]]:
+    """Nucleation limit today and after one new run, for each correlation.
+
+    Parameters
+    ----------
+    case_data : HexamineCase
+        Loaded dataset.
+    calibration : PublishedCalibration
+        Accepted fit and published nucleation limit.
+    fitted : mapping
+        Output of ``fitted_run_sensitivities``.
+    evaluation : PlanEvaluation
+        The new run, from ``evaluate_plan``.
+    correlations : sequence of float
+        Correlations of adjacent concentration samples to assume [-]; the
+        fitted runs and the plan use the same value.
+
+    Returns
+    -------
+    list of dict
+        For each correlation: ``correlation`` [-]; ``rise_today`` and
+        ``rise_with_run``, the rise of the profile objective at the published
+        limit [-]; ``limit_today`` and ``limit_with_run``, the nominal 95 %
+        upper limits on ``log10_J_ref`` [log10(1/m**3/s)], None when the rise
+        stays below ``NOMINAL_95_RISE`` on ``LIMIT_GRID_LOG10_J``.
+
+    Notes
+    -----
+    The profile is that of ``hexamine_m6.assess_nucleation_limit`` with the
+    covariance of ``observation_covariance``. The model is evaluated at every
+    nucleation rate; the growth law is refitted to first order around the
+    accepted fit. The new run is taken to follow the fit of runs A and D
+    without nucleation that belongs to the same correlation.
+    """
+    values = np.unique((*LIMIT_GRID_LOG10_J, calibration.log10_j_limit))
+    nucleation = (case_model.FIXED_LOG10_J_REF, *values)  # [log10(1/m**3/s)]
+    layouts = {name: _fitted_run_layout(case_data.runs[name]) for name in fitted}
+    times_s, count, size_rows, _ = _plan_times(evaluation.plan)
+    layouts[evaluation.name] = (evaluation.plan, times_s, count, size_rows)
+    predictions = {
+        name: [
+            _stacked_outputs(
+                case_data,
+                controls,
+                np.array([*calibration.growth, log10_j]),
+                times,
+                n_concentration,
+                rows,
+                f"limit forecast, {name}",
+            )[0]
+            for log10_j in nucleation
+        ]
+        for name, (controls, times, n_concentration, rows) in layouts.items()
+    }  # [kg/kg, then um]
+    observed = {
+        name: np.concatenate(
+            (
+                np.asarray(case_data.runs[name].concentration.values, dtype=float),
+                np.asarray(case_data.runs[name].size.values, dtype=float)[
+                    list(layouts[name][3])
+                ],
+            )
+        )
+        for name in fitted
+    }  # [kg/kg, then um]
+    rows_of = {name: rows for name, (rows, _) in fitted.items()}
+    rows_of[evaluation.name] = evaluation.sensitivities
+
+    forecasts = []
+    for correlation in correlations:
+        noise = {
+            name: observation_covariance(layout[2], len(layout[3]), correlation)
+            for name, layout in layouts.items()
+        }
+
+        def refit(targets: Mapping[str, np.ndarray], k: int) -> tuple[float, np.ndarray]:
+            """Refit growth to targets at ``nucleation[k]``: objective [-] and move."""
+            return refitted_objective(
+                [predictions[name][k] - target for name, target in targets.items()],
+                [rows_of[name] for name in targets],
+                [noise[name] for name in targets],
+            )
+
+        _, move = refit(observed, 0)  # [log10(m/s)], [-]
+        followed = predictions[evaluation.name][0] + evaluation.sensitivities @ move
+        entry = {"correlation": float(correlation)}
+        for suffix, targets in (
+            ("today", observed),
+            ("with_run", {**observed, evaluation.name: followed}),
+        ):
+            objective = [refit(targets, k)[0] for k in range(len(nucleation))]  # [-]
+            entry[f"rise_{suffix}"], entry[f"limit_{suffix}"] = _rise_and_limit(
+                nucleation, objective, calibration.log10_j_limit
+            )
+        forecasts.append(entry)
+    return forecasts
 
 
 def scan_plans(
@@ -788,28 +1120,31 @@ def design(
     -------
     dict
         ``seed_model``, the accepted ``growth`` and the ``limit_theta`` of the
-        refit [log10(m/s), -, log10(1/m**3/s)], the assumed ``correlations``
-        [-] (zero, then those of the fitted runs in rising order), the
-        ``rows`` of ``summarize_plan`` in the order of ``plans``, and the
-        ``recommended`` plan name (None when no plan is feasible).
+        refit [log10(m/s), -, log10(1/m**3/s)], the ``correlations`` of
+        ``assumed_correlations`` [-], the ``rows`` of ``summarize_plan`` in the
+        order of ``plans``, the ``recommended`` plan name (None when no plan is
+        feasible) and its ``limits`` from ``limit_forecast`` (then empty).
     """
-    calibration = read_published_calibration(seed, records_dir)
+    calibration = read_published_calibration(seed, records_dir, case)
     case_data = case_model.load_case(case, seed)
     limit_theta = refit_at_limit(case_data, calibration)
     fitted = fitted_run_sensitivities(case_data, calibration.growth)
-    correlations = (0.0, *sorted(calibration.correlations.values()))
-    rows = [
-        summarize_plan(
-            evaluate_plan(case_data, name, plan, calibration.growth, limit_theta),
-            fitted,
-            correlations,
-        )
+    correlations = assumed_correlations(calibration)
+    evaluations = {
+        name: evaluate_plan(case_data, name, plan, calibration.growth, limit_theta)
         for name, plan in plans.items()
+    }
+    rows = [
+        summarize_plan(evaluation, fitted, correlations)
+        for evaluation in evaluations.values()
     ]
-    try:
+    if any(row["feasible"] for row in rows):
         recommended = recommend(rows)["name"]
-    except ValueError:
-        recommended = None
+        limits = limit_forecast(
+            case_data, calibration, fitted, evaluations[recommended], correlations
+        )
+    else:
+        recommended, limits = None, []
     return {
         "seed_model": seed,
         "growth": list(calibration.growth),
@@ -817,6 +1152,7 @@ def design(
         "correlations": list(correlations),
         "rows": rows,
         "recommended": recommended,
+        "limits": limits,
     }
 
 
@@ -860,12 +1196,17 @@ def main(argv: Sequence[str] | None = None) -> None:
     correlations = result["correlations"]
     print(
         f"Hexamine design, {options.seed} seed. Nucleation limit: log10_J_ref = "
-        f"{result['limit_theta'][2]:.3f}; the profile objective rises "
-        f"{NOMINAL_95_RISE:.2f} there today."
+        f"{result['limit_theta'][2]:.3f} (rise {NOMINAL_95_RISE:.2f}, independent errors)."
     )
     print(
         "Assumed correlations of adjacent concentration samples: "
-        + ", ".join(f"{value:.2f}" for value in correlations)
+        + ", ".join(
+            f"{value:.2f} ({source})"
+            for value, source in zip(
+                correlations,
+                ("independent", *(f"run {name}" for name in case_model.FIT_RUNS)),
+            )
+        )
     )
     header = (
         f"{'plan':<24}{'seed g':>7}{'C/min':>7}{'undercool K':>12}{'feasible':>9}"
@@ -888,6 +1229,16 @@ def main(argv: Sequence[str] | None = None) -> None:
         print(
             f"Feasible plan that lowers the nucleation limit most: {result['recommended']}."
         )
+        for entry in result["limits"]:
+            today, after = (
+                "none" if entry[key] is None else f"{entry[key]:.2f}"
+                for key in ("limit_today", "limit_with_run")
+            )
+            print(
+                f"  correlation {entry['correlation']:.2f}: rise at the published limit "
+                f"{entry['rise_today']:.2f}, with the run {entry['rise_with_run']:.2f}; "
+                f"limit on log10_J_ref {today}, with the run {after}"
+            )
     if options.output is not None:
         options.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
         print(f"Wrote {options.output}.")
