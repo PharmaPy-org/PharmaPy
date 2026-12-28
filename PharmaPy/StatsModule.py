@@ -63,8 +63,7 @@ def _interval_bounds(bounds, names: Sequence[str], method: str) -> Optional[tupl
     Raises
     ------
     TypeError, ValueError
-        Standard optimizer bounds are invalid, or interpreted parameter bounds
-        contain invalid numeric limits.
+        Built-in optimizer bounds have invalid layouts or numeric limits.
 
     Warns
     -----
@@ -76,18 +75,18 @@ def _interval_bounds(bounds, names: Sequence[str], method: str) -> Optional[tupl
     from PharmaPy.ParamEstim import _parameter_bounds
     from PharmaPy.Records import _stored_bounds_to_pairs
 
-    if not isinstance(bounds, Bounds) and method in ('scipy', 'least_squares', 'custom'):
-        try:
+    try:
+        if not isinstance(bounds, Bounds) and method in ('scipy', 'least_squares', 'custom'):
             bounds = _stored_bounds_to_pairs(bounds, len(names), method)
-        except (TypeError, ValueError, IndexError, KeyError) as error:
-            if method != 'custom':
-                raise
-            warnings.warn('Custom optimizer bounds cannot be interpreted unambiguously; '
-                          'interval-bound coverage is not assessed. Use scipy.optimize.Bounds '
-                          f'when supported by the optimizer. Details: {error}',
-                          RuntimeWarning, stacklevel=3)
-            return None
-    return _parameter_bounds(bounds, names)
+        return _parameter_bounds(bounds, names)
+    except (TypeError, ValueError, IndexError, KeyError) as error:
+        if method != 'custom':
+            raise
+        warnings.warn('Custom optimizer bounds cannot be interpreted unambiguously; '
+                      'interval-bound coverage is not assessed. Use scipy.optimize.Bounds '
+                      f'when supported by the optimizer. Details: {error}',
+                      RuntimeWarning, stacklevel=3)
+        return None
 
 
 def _validated_count(value, name: str) -> int:
@@ -692,10 +691,14 @@ def _fit_bootstrap_sample(estimator, y_sample: list) -> np.ndarray:
     options = ({} if estimator.optim_options is None
                else dict(estimator.optim_options))
     if estimator.opt_method == 'custom':
+        # Replay the original keyword, including explicit None. Reported
+        # constraints may be internal to the adapter.
         options['optimizer'] = estimator._custom_optimizer
-    bounds = copy.deepcopy(
-        estimator.info_opt.get('bounds', options.get('bounds')))  # [parameter units]
-    options.pop('bounds', None)
+        bounds = None  # [parameter units] supplied through options if present
+    else:
+        bounds = copy.deepcopy(
+            estimator.info_opt.get('bounds', options.get('bounds')))  # [parameter units]
+        options.pop('bounds', None)
     params, _, info = isolated.optimize_fn(
         method=estimator.opt_method,
         verbose=False, store_iter=False,
@@ -1269,23 +1272,48 @@ class StatisticsClass:
 
     def plot_pairwise(self, boots=None, alphas=None, bounding_box=False,
                       interval_bounds=True, fig_size=(5, 5)):
+        """Plot pairwise bootstrap estimates and confidence regions.
 
-        boot_params = boots
+        Parameters
+        ----------
+        boots : ndarray, optional
+            Draws by fitted parameter in parameter units. Explicit draws
+            supply their sample covariance for the interval lines. Stored
+            draws use previously computed intervals or the fit covariance.
+        alphas : sequence, optional
+            Confidence levels [-] for the regions.
+        bounding_box, interval_bounds : bool
+            Show region boxes and marginal interval lines, respectively.
+        fig_size : tuple
+            Figure width and height [in].
 
+        Returns
+        -------
+        numpy.ndarray
+            Square grid of axes in fitted parameter order.
+
+        Raises
+        ------
+        RuntimeError
+            No bootstrap draws are available.
+        ValueError
+            A draw is nonfinite and cannot enter a covariance estimate.
+        """
+        boot_params = self.boot_params if boots is None else boots  # [parameter units]
         if boot_params is None:
-            boot_params = self.boot_params
-            confid_interv = self.intervals_array
+            raise RuntimeError("No data to plot. Run 'bootstrap_params' method first")
+        if not np.isfinite(boot_params).all():
+            raise ValueError('Bootstrap draws contain nonfinite estimates. '
+                             'Check failed refits before plotting.')
 
-        else:
-            covar_boots = np.cov(boot_params.T)
-            confid_interv = self.get_intervals(covar_boots, verbose=False,
-                                               set_self=False)
-
-            confid_interv = np.vstack(list(confid_interv.values()))
-
-        if boot_params is None:
-            raise RuntimeError(
-                "No data to plot. Run 'bootstrap_params' method first ")
+        if interval_bounds and boots is None:
+            if self.confid_intervals is None:
+                self.get_intervals(verbose=False)
+            confid_interv = self.intervals_array  # [parameter units]
+        elif interval_bounds:
+            covar_boots = np.cov(boot_params.T)  # [parameter i units * parameter j units]
+            intervals = self.get_intervals(covar_boots, verbose=False, set_self=False)
+            confid_interv = np.vstack(list(intervals.values()))  # [parameter units]
 
         params = pd.DataFrame(boot_params)
         param_means = params.mean(axis=0)

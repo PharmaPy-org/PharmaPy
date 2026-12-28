@@ -32,6 +32,8 @@ back as ``NaN``. Infinite values are rejected.
    Other values are rejected when reading. The optional
    ``solver.default_options`` entry was added to version ``1`` before any
    release shipped the format; a file without it still loads.
+   Older records remain readable. Earlier strict version 1 readers reject
+   records that use ``event_side`` or an empty ``parameters`` list.
 ``case`` and ``description``
    Identifier of the calibration case and optional free text.
 ``model``
@@ -71,7 +73,9 @@ back as ``NaN``. Infinite values are rejected.
    callback output columns, needed when measurements select their field by
    name; ``null`` otherwise.
 ``parameters``
-   The parameter vector in model-callback order. Each parameter has
+   An empty list describes a parameter-free forward run. Its fields and
+   experiments remain available, but it has no solver settings, covariance
+   or fit to replay. Otherwise, in model-callback order, each parameter has
    ``name``, ``units`` (``'-'`` when dimensionless), ``seed`` (initial value
    of an optimized parameter or value of a fixed one), ``lower`` and
    ``upper`` (bounds in ``units``, ``null`` for an unbounded side; passed to
@@ -87,7 +91,10 @@ back as ``NaN``. Infinite values are rejected.
    in seconds), ``x`` and ``values`` (shape ``(n,)``, ``null`` marking a
    missing observation) and ``uncertainty``: the standard deviation of the
    measurement error, one entry per sample in the units of ``values``, or
-   ``null`` when none is declared. Every measurement must declare ``units``
+   ``null`` when none is declared. Optional ``event_side`` records ``'pre'``
+   or ``'post'`` for that measurement. An omitted side is undeclared.
+   Capturing a fit requires the same declaration as the fitted experiment.
+   Every measurement must declare ``units``
    and ``x_units``. Callback values that JSON cannot represent exactly
    (tuples, NumPy scalars and arrays) are objects tagged by the reserved key
    ``"__type__"`` (``"tuple"``, ``"numpy_scalar"`` or ``"ndarray"``) that keep
@@ -393,8 +400,8 @@ library versions a looser tolerance may be needed.
 
 ``check_rerun`` raises ``RerunMismatchError`` naming each parameter that
 differs beyond ``atol + rtol * |recorded|``, and ``ValueError`` if the
-estimator was not built from the record (experiment order, parameter names
-or optimize flags differ). ``rerun(func, rtol=..., atol=...)`` performs the
+estimator differs in experiment order, measurement event sides, parameter
+names or optimization flags. ``rerun(func, rtol=..., atol=...)`` performs the
 rebuild, refit and check in one call. A fit that used a ``jac_fun`` or a
 callable ``dx_finitediff`` needs them again:
 ``rerun(func, ..., jac_fun=...)``.
