@@ -1280,6 +1280,40 @@ def test_weight_matrix_is_rejected_with_declared_uncertainties():
         capture(estimator, experiments, weight_matrix=weights)
 
 
+@pytest.mark.parametrize('side, replacement', [('pre', 'post'), ('post', None), (None, 'pre')])
+def test_capture_rejects_changed_event_side(side, replacement):
+    """Change only the hot concentration's side after fitting both runs.
+
+    Parameters
+    ----------
+    side, replacement : str or None
+        Original and substituted declarations for the same observations.
+    """
+    experiments = make_experiments()
+    hot = experiments['hot']
+    variants = []
+    for declaration in (side, replacement):
+        concentration = Measurement(
+            0, HOT_CA_TIME, HOT_CA, uncertainty=HOT_CA_STD, units='mol/L',
+            basis='molar concentration', event_side=declaration)
+        variants.append(Experiment(dict(hot.measurements, c_A=concentration),
+                                   args=hot.args, kwargs=hot.kwargs))
+
+    original, altered = variants
+    record, estimator, _ = fitted_record(dict(experiments, hot=original))
+    assert record.experiments['hot'].measurements['c_A'].event_side == side
+    with pytest.raises(ValueError, match="hot.*c_A.*event_side"):
+        capture(estimator, dict(experiments, hot=altered))
+
+    # The continuous decay model gives identical values on both sides.
+    # A matching parameter vector alone cannot establish measurement identity.
+    _, replay, _ = fitted_record(dict(experiments, hot=altered))
+    restored = CalibrationRecord.from_json(record.to_json())
+    restored.check_rerun(estimator, rtol=REPLAY_RTOL, atol=REPLAY_ATOL)
+    with pytest.raises(ValueError, match="hot.*c_A.*event_side"):
+        restored.check_rerun(replay, rtol=REPLAY_RTOL, atol=REPLAY_ATOL)
+
+
 def test_from_estimation_rejects_experiments_that_were_not_fitted():
     record, estimator, experiments = fitted_record()
     altered_values = make_experiments()
@@ -2364,12 +2398,17 @@ def test_parameter_free_forward_record_round_trip(tmp_path):
     tmp_path : pathlib.Path
         Isolated directory for the serialized native record.
     """
-    record = CalibrationRecord(**record_arguments(parameters=[]))
+    field = prediction()
+    record = CalibrationRecord(**record_arguments(parameters=[], fields=[field]))
     path = tmp_path / "forward.json"
     record.save(path)
     restored = CalibrationRecord.load(path)
     assert restored.to_dict() == record.to_dict()
     assert restored.parameters == ()
+    assert restored.fields == (field,)
+    estimator = ParameterEstimation(decay, [SEED_RATE], make_experiments())
+    with pytest.raises(ValueError, match="has no fitted values"):
+        restored.check_rerun(estimator, rtol=REPLAY_RTOL, atol=REPLAY_ATOL)
     assert restored.fitted_values is None
     assert restored.solver is None
     np.testing.assert_array_equal(
