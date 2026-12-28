@@ -69,7 +69,7 @@ from PharmaPy.LevMarq import levenberg_marquardt
 from PharmaPy.ParamEstim import (Experiment, Measurement,
                                  ParameterEstimation, _compile_experiments,
                                  _float_vector, _frozen,
-                                 _labelled_weight_matrix,
+                                 _labelled_weight_matrix, _parameter_bounds,
                                  _validate_output_names)
 from PharmaPy.StatsModule import _require_defined_covariance
 
@@ -4493,7 +4493,7 @@ covariance_include_mse
             parameter units. Required for IPOPT fits: pass the ``bounds``
             given to ``optimize_fn`` (``(None, None)`` pairs for unbounded
             parameters). This explicit record-construction contract is
-            retained even when the fitted estimator stores bounds metadata.
+            checked against stored limits when the fit records them.
             For LM fits they are optional and recorded as declared parameter
             ranges; LM ignores bounds. SciPy bounds are captured automatically.
             For custom
@@ -4564,7 +4564,7 @@ covariance_include_mse
             those of the accepted parameters, it was not compiled from
             ``experiments`` (see Notes), its parameter names do not match
             its parameters, units are not given for exactly its parameters,
-            ``bounds`` is missing for IPOPT, has the wrong length or holds
+            ``bounds`` is missing or inconsistent for IPOPT, has the wrong length or holds
             a pair that is not ``(lower, upper)`` with ``lower <= upper``,
             the weight matrix is missing, unexpected or different from the
             estimator's, an IPOPT option is not UTF-8 text, a recorded
@@ -4727,6 +4727,13 @@ covariance_include_mse
                 fitted=next(fitted) if flag else None))
 
         info = estimator.info_opt
+        if method == 'IPOPT' and 'bounds' in info:
+            # Normalize unbounded sides before comparing the declared constraints.
+            optimized = [name for name, flag in zip(names, flags) if flag]
+            applied = _parameter_bounds(info['bounds'], optimized)  # [parameter units]
+            declared = _parameter_bounds(bounds, optimized)  # [parameter units]
+            if not np.array_equal(applied, declared):
+                raise ValueError('Declared IPOPT bounds differ from the fitted constraints')
         outcome = {key: (str(info[key]) if key == 'stop_criterion'
                          else int(info[key]))
                    for key in ('stop_criterion', 'num_iter', 'num_fun_eval')
