@@ -19,6 +19,7 @@ import numpy as np
 from PharmaPy.DataClasses import IntraPhaseProcess, PhaseRef
 from PharmaPy.IntegratorBackends import AssimuloBackend, FixedStepBackend, ScipyBackend
 from PharmaPy.Phases_Refactored import LiquidPhase
+from PharmaPy.ProcessControl_Refactored import DefaultContinuousVesselVolume
 from PharmaPy.Reactors_Refactored import BatchReactor, SemiBatchReactor, ContinuousReactor
 from PharmaPy.Streams_Refactored import LiquidStream
 
@@ -36,6 +37,27 @@ _REACTORS = {
     "fed-batch": SemiBatchReactor,
     "semibatch": SemiBatchReactor,
 }
+
+
+# Fixed steps evaluate outlet flow on the grid without adaptive root finding.
+class _FixedStepVolumeControl(DefaultContinuousVesselVolume):
+    """Keep native volume control and omit only its optional outlet switch."""
+
+    def get_events(self, unit: ContinuousReactor) -> list:
+        """Preserve other events for the native fixed-step rejection check.
+
+        Parameters
+        ----------
+        unit : ContinuousReactor
+            Vessel controlled by this outlet.
+
+        Returns
+        -------
+        list of StateEvent
+            Controller events other than the nonterminal outlet-flow hint.
+        """
+        return [event for event in super().get_events(unit)
+                if event.terminal or event.name != 'outlet_flow_sign']
 
 
 # Validate declarations and convert only explicitly declared physical units.
@@ -1154,7 +1176,11 @@ def build_bioreactor(case: Mapping, definition: Optional[Mapping] = None,
         initial_volume_m3 = BioreactorUnitConverter.convert(initial_volume_l, 'L', 'm3')  # [m3]
         mechanisms.append(WorkingVolume(phase, initial_volume_m3, allow_outlets=mode == "continuous"))
     phase.mechanisms = mechanisms
-    unit = _REACTORS[mode](integrator=_integrator(case["numerics"]),
+    integrator = _integrator(case["numerics"])
+    controller = None
+    if mode == 'continuous' and isinstance(integrator, FixedStepBackend):
+        controller = _FixedStepVolumeControl()
+    unit = _REACTORS[mode](integrator=integrator, controller=controller,
                            isothermal=True, limiter_policy=operation.get("material_limiter", "smooth"))
     unit.Phases = phase
     if mode == 'continuous':
