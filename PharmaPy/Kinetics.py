@@ -1322,7 +1322,25 @@ class RxnKinetics:
         f_term = np.exp(np.dot(np.log(conc), rxn_orders.T))
         return f_term
 
-    def equilibrium_model(self, conc, temp, deltah_rxn) -> np.ndarray:
+    def _vessel_forward(self, conc) -> np.ndarray:
+        """Apply the exact zero limit to elementary vessel rates.
+
+        Parameters
+        ----------
+        conc : array_like
+            Concentrations [mol/L], species on the last axis.
+
+        Returns
+        -------
+        ndarray
+            Forward factors [(mol/L)**sum(orders)], reactions on the last axis.
+            Only positive orders require the species to be present.
+        """
+        factors = self.elem_f_model(conc, self.params_f)  # [(mol/L)**sum(orders)]
+        absent = (np.asarray(conc) == 0.) @ (self.params_f.T > 0.)
+        return np.where(absent, 0., factors)
+
+    def equilibrium_model(self, conc, temp, deltah_rxn, *, vessel: bool = False) -> np.ndarray:
         """Compute reversible concentration terms for each reaction.
 
         Parameters
@@ -1337,6 +1355,9 @@ class RxnKinetics:
             Heat of reaction at ``temp`` [J/mol_rxn] on the raw reaction basis.
             None uses ``self.delta_hrxn``; any explicit value, including zero,
             takes precedence. Shape (n_rxns,) or (n_times, n_rxns).
+        vessel : bool, optional
+            Use exact zero forward factors for absent reactants before
+            subtracting the reverse term. Default False preserves legacy rates.
 
         Returns
         -------
@@ -1359,8 +1380,9 @@ class RxnKinetics:
 
         keq_temp[keq_temp == 0] = ZERO_KEQ_REPLACEMENT
 
-        # Forward term
-        f_term = self.elem_f_model(conc, self.params_f)
+        # Only the forward term uses the logarithmic concentration floor.
+        f_term = (self._vessel_forward(conc) if vessel else
+                  self.elem_f_model(conc, self.params_f))  # [(mol/L)**sum(orders)]
 
         # Backward term
         if conc.ndim == 1:
@@ -1631,7 +1653,8 @@ class RxnKinetics:
         return_both : bool, optional
             If True, return ``(rxn_rates, total_rates)`` with every
             reaction extent scaled by one factor so no species is driven
-            negative within ``limiter_dt``. The default is False.
+            negative within ``limiter_dt``. Absent positive-order reactants
+            give exactly zero elementary forward rates. The default is False.
         limiter_dt : float, optional
             Depletion horizon for the ``return_both`` limiter, in the time
             unit set by ``k_params``. The default is 1.0.
@@ -1659,11 +1682,13 @@ class RxnKinetics:
         else:
             temp_terms = self.temp_term(temp)
 
-            if self.keq_params is None:
-                f_terms = self.kinetic_model(conc, self.params_f,
-                                             *self.args_kin)
+            # Concentration factors [(mol/L)**sum(orders)] in reaction order.
+            if self.keq_params is not None:
+                f_terms = self.equilibrium_model(conc, temp, delta_hrxn, vessel=return_both)
+            elif return_both and self.elem_flag:
+                f_terms = self._vessel_forward(conc)
             else:
-                f_terms = self.equilibrium_model(conc, temp, delta_hrxn)
+                f_terms = self.kinetic_model(conc, self.params_f, *self.args_kin)
 
             rxn_rates = temp_terms * f_terms
 

@@ -7,8 +7,10 @@ import pytest
 
 from PharmaPy.DataClasses import (IntraPhaseProcess, MaterialContributionBuffer,
                                   PhaseConnection, PhaseMapping, PhaseRef, ResolvedPhaseTransfer,
-                                  StateCollection, StateKey, StateVariable, TransferResult)
-from PharmaPy.IntegratorBackends import AssimuloBackend, AssimuloDAEBackend, ScipyBackend
+                                  StateEvent, StateCollection, StateKey, StateVariable, TransferResult)
+from PharmaPy.IntegratorBackends import (AssimuloBackend, AssimuloDAEBackend,
+                                         FixedStepBackend, ScipyBackend)
+from PharmaPy.Reactors_Refactored import BatchReactor
 from PharmaPy.Kinetics import RxnKinetics
 from PharmaPy.Errors import InventoryTrialError
 from PharmaPy.Mechanisms import CrossPhaseTransferMechanism, Mechanism, ReactionMechanism
@@ -66,8 +68,8 @@ class PowerConversion(Conversion):
 
         Parameters
         ----------
-        order : int
-            Exponent [-], zero for a constant sink or two for quadratic decay.
+        order : float
+            Exponent [-], including half order with a nonnegative real domain.
         """
         super().__init__()
         self.order = order  # [-], declared synthetic kinetic exponent
@@ -96,8 +98,38 @@ class PowerConversion(Conversion):
         amount = completed_state[key][0]  # [kg], including negative solver trials
         self.minimum = min(self.minimum, amount)  # [kg]
         coefficient = 1.0  # [kg**(1-order)/s], fixes a one-second initial timescale
-        rate = coefficient * amount**self.order  # [kg/s]
+        # A fractional power outside its real domain is an invalid trial.
+        rate = (np.nan if amount < 0. and not float(self.order).is_integer()
+                else coefficient * amount**self.order)  # [kg/s]
         return TransferResult({key: np.array([-rate, rate, 0., 0.])}, {}, 0.)
+
+
+class RoundedBalance(Conversion):
+    """A balanced source whose independently evaluated totals differ by one ulp."""
+
+    def get_solver_state_rates(self, process, phase, **kwargs) -> TransferResult:
+        """Report the signed cancellation error with its arithmetic budget.
+
+        Parameters
+        ----------
+        process : IntraPhaseProcess
+            Owner of the component masses [kg].
+        phase : LiquidPhase
+            Phase with an empty first component.
+        **kwargs : dict
+            Remaining native balance arguments.
+
+        Returns
+        -------
+        TransferResult
+            Component rates and absolute cancellation allowances [kg/s].
+        """
+        key = StateKey('mass_j', process.phaseref)
+        supply = .3  # [kg/s], rounded independently of two decimal withdrawals
+        residual = supply - (.1 + .2)  # [kg/s], exact balance in decimal arithmetic
+        rates = np.array([residual, -residual, 0., 0.])  # [kg/s]
+        budget = np.array([np.spacing(supply), 0., 0., 0.])  # [kg/s], one ulp
+        return TransferResult({key: rates}, {'material_rate_error_budget': {key: budget}}, 0.)
 
 
 def power_vessel(order, amount, first_step, tolerance, backend_class=AssimuloBackend):
@@ -105,7 +137,7 @@ def power_vessel(order, amount, first_step, tolerance, backend_class=AssimuloBac
 
     Parameters
     ----------
-    order : int
+    order : float
         Kinetic exponent [-].
     amount : float
         Initial A inventory [kg]; inert carrier inventory is 1 kg.
@@ -115,7 +147,7 @@ def power_vessel(order, amount, first_step, tolerance, backend_class=AssimuloBac
         Relative tolerance [-]; absolute mass tolerance is tolerance * 1e-4 kg.
 
     backend_class : type
-        Native CVode or IDA integrator class.
+        SciPy, CVode or IDA integrator class.
 
     Returns
     -------
@@ -374,6 +406,26 @@ def limit(unit, state, buffer, dt=1.):
     return unit.apply_rate_scaling(buffer, state, dt)
 
 
+def stop_before_depletion(time, state, unit) -> float:
+    """Locate a terminal surface just above exhaustion.
+
+    Parameters
+    ----------
+    time : float
+        Solver time [s].
+    state : dict
+        Completed species inventories [kg].
+    unit : MultiPhaseVessel
+        Vessel supplying the event.
+
+    Returns
+    -------
+    float
+        Mass [kg] above one part per million of the initial kilogram.
+    """
+    return state[StateKey('mass_j', PhaseRef('liquid', 0))][0] - 1e-6
+
+
 def test_no_depletion_and_bypass_leave_all_rates_unchanged():
     unit, state, buffer = system([[1., 1.]])
     buffer.contributions[buffer.INTRAPHASE] = [-.2, .2]
@@ -486,9 +538,10 @@ def test_empty_trial_inventory_still_rejects_consumption(inventory):
     np.testing.assert_array_equal(buffer.contributions, original_rates)
 
 
-@pytest.mark.assimulo
 @pytest.mark.integration
-@pytest.mark.parametrize('backend_class', [AssimuloBackend, AssimuloDAEBackend])
+@pytest.mark.parametrize('backend_class', [
+    ScipyBackend, pytest.param(AssimuloBackend, marks=pytest.mark.assimulo),
+    pytest.param(AssimuloDAEBackend, marks=pytest.mark.assimulo)])
 @pytest.mark.parametrize('first_step', [0.1, 2., 5.])
 @pytest.mark.parametrize('tolerance', [1e-8, 1e-10])
 def test_native_solver_recovers_consuming_negative_trials(first_step, tolerance, backend_class):
@@ -501,9 +554,10 @@ def test_native_solver_recovers_consuming_negative_trials(first_step, tolerance,
     tolerance : float
         Relative error tolerance [-], refined over two decades.
     backend_class : type
-        Real CVode or IDA backend, without replacing callbacks.
+        Real SciPy, CVode or IDA backend.
     """
-    pytest.importorskip('assimulo')
+    if backend_class is not ScipyBackend:
+        pytest.importorskip('assimulo')
     unit, mechanism = power_vessel(2, 1., first_step, tolerance, backend_class)
     times = np.array([0., 0.25, 1., 10.])  # [s], spans early and late depletion
     expected = 1. / (1. + times)  # [kg], integrated dm/dt=-m**2/(kg*s), m0=1 kg
@@ -519,10 +573,19 @@ def test_native_solver_recovers_consuming_negative_trials(first_step, tolerance,
 
 @pytest.mark.assimulo
 @pytest.mark.integration
-def test_cvode_empty_pool_consumption_remains_terminal():
-    """A genuine constant sink at zero cannot be repaired by a smaller step."""
+@pytest.mark.parametrize('terminal', [False, True])
+def test_cvode_empty_pool_consumption_remains_terminal(terminal):
+    """An initial empty-pool sink is infeasible even with root finding enabled.
+
+    Parameters
+    ----------
+    terminal : bool
+        Register a terminal event before the solve.
+    """
     pytest.importorskip('assimulo')
     unit, _ = power_vessel(0, 0., 0.1, 1e-8)
+    if terminal:
+        unit.state_event_list = [StateEvent('stop', stop_before_depletion, -1, True)]
     with pytest.raises(RuntimeError, match='Inventory depletion at an empty inventory'):
         unit.solve_unit(time_grid=np.array([0., 1.]), verbose=False)  # [s]
 
@@ -695,7 +758,6 @@ def test_fixed_step_rejects_overdraft_at_any_scale(amount):
     amount : float
         Starting reactant mass [kg] for conservative A to B conversion.
     """
-    from PharmaPy.IntegratorBackends import FixedStepBackend
 
     # At 1/s, Euler consumes exactly A in one second and twice A in two.
     masses = np.array([amount, 0., 0., 1.])  # [kg], reactant and 1 kg inert carrier
@@ -704,16 +766,15 @@ def test_fixed_step_rejects_overdraft_at_any_scale(amount):
     unit.Phases = LiquidPhase(thermo, mass=masses.sum(), mass_frac=masses/masses.sum(), verbose=False)
     unit.intraphase_processes = [IntraPhaseProcess(PhaseRef("liquid", 0), PowerConversion(1))]
     with pytest.raises(RuntimeError, match="fixed-step propagation violated"):
-        unit.solve_unit(time_grid=np.array([0., 2.]), verbose=False)  # [s]
+        unit.solve_unit(time_grid=np.array([0., .5, 2.5]), verbose=False)  # [s]
+    assert unit.elapsed_time == pytest.approx(0.)
+    # Each half-second Euler step halves the remaining reactant.
+    _, states = unit.solve_unit(time_grid=[0., .5, 1.], verbose=False)
+    np.testing.assert_allclose(states[:, 0], amount * np.array([1., .5, .25]), atol=0.)
 
 
 def test_native_batch_reactor_through_solve_unit():
-    from PharmaPy.DataClasses import IntraPhaseProcess, TransferResult
-    from PharmaPy.IntegratorBackends import FixedStepBackend
-    from PharmaPy.Mechanisms import Mechanism
-    from PharmaPy.Reactors_Refactored import BatchReactor
-
-
+    """Check Euler conversion against the exact geometric sequence."""
     thermo = Path(__file__).parents[1] / "tests/fixtures/native_four_species.json"
     unit = BatchReactor(isothermal=True, integrator=FixedStepBackend())
     unit.Phases = LiquidPhase(thermo, mass=1., mass_frac=np.full(4, .25), verbose=False)
@@ -736,11 +797,6 @@ def test_native_paired_transfer_through_solve_unit(step):
         Step [s] requesting twice or fifty times the available donor mass.
         The larger request exposes cancellation in the scaled transfer.
     """
-    from PharmaPy.DataClasses import PhaseConnection, TransferResult
-    from PharmaPy.IntegratorBackends import FixedStepBackend
-    from PharmaPy.Mechanisms import CrossPhaseTransferMechanism
-
-
     thermo = Path(__file__).parents[1] / "tests/fixtures/native_four_species.json"
     unit = MultiPhaseVessel(isothermal=True, integrator=FixedStepBackend())
     unit.Phases = [LiquidPhase(thermo, mass=1., mass_frac=np.full(4, .25), verbose=False)
@@ -880,3 +936,222 @@ def test_signed_inlet_only_rates_are_not_reclassified_as_local_consumption():
     np.testing.assert_array_equal(buffer.contributions, before)
     for key in state:
         np.testing.assert_array_equal(state[key], original_state[key])
+
+
+# Depletion, trial recovery and repeat solves through the public vessel.
+@pytest.mark.integration
+@pytest.mark.parametrize('backend', [ScipyBackend, FixedStepBackend,
+                                     pytest.param(AssimuloBackend, marks=pytest.mark.assimulo)])
+def test_native_decay_and_absent_reactant(backend):
+    """Check the exact zero limit and default adaptive solves through 40 time constants.
+
+    Parameters
+    ----------
+    backend : type
+        Native solver class. Euler with k*dt=1 exhausts A in one step.
+    """
+    if backend is AssimuloBackend:
+        pytest.importorskip('assimulo')
+    for initial in (0., .1):  # [kg], absent and ten percent reactant in a kilogram
+        exchange, _, phase = reaction_heat(1.)  # [1/s], unit decay time
+        phase.updatePhase(mass=1., mass_frac=np.array([initial, 0., 0., 1.-initial]))
+        unit = MultiPhaseVessel(isothermal=True, integrator=backend())
+        unit.Phases = phase
+        unit.intraphase_processes = [IntraPhaseProcess(PhaseRef('liquid', 0), exchange.reaction)]
+        _, states = unit.solve_unit(time_grid=np.arange(41.), verbose=False)  # [s]
+        if not initial:
+            np.testing.assert_array_equal(states[:, :2], 0.)
+        else:
+            # Ten default absolute tolerances for accumulated integration error.
+            np.testing.assert_allclose(states[-1, :2], [0., initial], atol=1e-5, rtol=0.)
+            np.testing.assert_allclose(states[:, :2].sum(axis=1), initial, atol=1e-6, rtol=0.)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("backend, step", [
+    (ScipyBackend, .1), (ScipyBackend, 1.),
+    pytest.param(AssimuloBackend, 1., marks=pytest.mark.assimulo),
+    pytest.param(AssimuloBackend, 2., marks=pytest.mark.assimulo),
+    pytest.param(AssimuloDAEBackend, 1., marks=pytest.mark.assimulo)])
+def test_terminal_surface_precedes_empty_pool(backend, step):
+    """A 1 kg/s sink from 1 kg must stop at the positive terminal root.
+
+    Parameters
+    ----------
+    backend : type
+        Adaptive solver locating the root.
+    step : float
+        First step [s] before, at or beyond the one-second exhaustion time.
+    """
+    if backend is not ScipyBackend:
+        pytest.importorskip('assimulo')
+    unit, _ = power_vessel(0, 1., step, 1e-8, backend)
+    unit.state_event_list = [StateEvent('stop', stop_before_depletion, -1, True)]
+    times, states = unit.solve_unit(time_grid=[0., 2.], verbose=False)
+    # At 1 kg/s, require root and mass agreement to the 1e-12 kg solver atol.
+    assert times[-1] == pytest.approx(1.-1e-6, rel=0., abs=1e-12)
+    assert states[-1, 0] == pytest.approx(1e-6, rel=0., abs=1e-12)
+
+
+def test_wrong_direction_terminal_event_cannot_excuse_overdraft():
+    """A rising event cannot stop a falling inventory."""
+    unit, _ = power_vessel(0, 1., .1, 1e-8, ScipyBackend)
+    unit.state_event_list = [StateEvent('stop', stop_before_depletion, 1, True)]
+    with pytest.raises(RuntimeError, match='Inventory depletion'):
+        unit.solve_unit(time_grid=[0., 2.], verbose=False)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("step", [1.99, 2., 2.01])
+def test_terminal_event_preserves_quadratic_decay(step):
+    """The exact solution stays above the terminal surface throughout the run.
+
+    Parameters
+    ----------
+    step : float
+        First step [s] bracketing the spurious BDF predictor at
+        A=-1 kg, where the trial derivative equals the initial derivative.
+    """
+    unit, _ = power_vessel(2, 1., step, 1e-8, ScipyBackend)
+    unit.state_event_list = [StateEvent('stop', stop_before_depletion, -1, True)]
+    grid = np.array([0., .25, 1., 10.])  # [s], well before A reaches 1e-6 kg
+    times, states = unit.solve_unit(time_grid=grid, verbose=False)
+    np.testing.assert_array_equal(times, grid)
+    # Same 100 local error budgets as the event-free quadratic test.
+    np.testing.assert_allclose(states[:, 0], 1. / (1. + grid), rtol=1e-6, atol=1e-12)
+
+
+def test_fixed_step_origin_allows_roundoff_only():
+    """Equivalent time expressions differ by one representable step at 0.3 s."""
+    unit, _ = power_vessel(1, 1., .1, 1e-8, ScipyBackend)
+    unit.integrator = FixedStepBackend()
+    unit.solve_unit(time_grid=[0., .3])
+    grid = np.array([.1 + .2, .5])  # [s], continuation after a decimal sum
+    original = grid.copy()  # [s]
+    with pytest.raises(ValueError, match='time_grid'):
+        unit.solve_unit(time_grid=[np.nextafter(grid[0], np.inf), .5])
+    times, states = unit.solve_unit(time_grid=grid)
+    np.testing.assert_array_equal(grid, original)
+    np.testing.assert_array_equal(times, [.3, .5])
+    # The two steps remove 30% and 20% of the remaining 1 kg charge.
+    assert states[-1, 0] == pytest.approx(.7 * .8)
+
+
+def test_fixed_step_rejects_invalid_calls_before_mutation():
+    """Check the time origin, continuity, unsupported events and cached options."""
+    unit, mechanism = power_vessel(1, 1., .1, 1e-8)
+    unit.integrator = FixedStepBackend()
+    with pytest.raises(RuntimeError, match='compiled'):
+        unit.integrator.fast_solve(unit, time_grid=[0., 1.])
+    for grid in ([1., 2.], [0., .5, np.nan], [0., .5, np.inf]):
+        with pytest.raises(ValueError, match='time_grid'):
+            unit.solve_unit(time_grid=grid)
+    assert np.isposinf(mechanism.minimum)
+    unit.solve_unit(time_grid=[0., .5])
+    with pytest.raises(ValueError, match='time_grid'):
+        unit.solve_unit(time_grid=[0., 1.])
+    for option in ('eval_sens', 'jac_v_prod'):
+        with pytest.raises(NotImplementedError, match='sensitivities'):
+            unit.solve_unit(time_grid=[.5, 1.], **{option: True})
+    _, states = unit.solve_unit(time_grid=[.5, 1.])
+    assert states[-1, 0] == pytest.approx(.25)  # [kg], two successive half steps
+    unit.state_event_list = [StateEvent('stop', stop_before_depletion, -1, True)]
+    unit.compile_events()
+    with pytest.raises(NotImplementedError, match='events'):
+        unit.solve_unit(time_grid=[1., 2.])
+
+
+def test_small_competing_transfers_preserve_both_shares():
+    """Two equal 1 kg/s requests share a donor below rounding precision at 1 kg."""
+    amount = 1e-17  # [kg], smaller than one double-precision ulp at 1 kg
+    unit, state, buffer = system([[amount], [0.], [0.]])
+    buffer.contributions[buffer.CROSSPHASE] = [-2., 1., 1.]  # [kg/s]
+    for receiver in (1, 2):
+        buffer.aux[buffer.CROSSPHASE].append({'material_writes': [
+            (slice(0, 1), np.array([-1.])), (slice(receiver, receiver+1), np.array([1.]))]})
+    assert limit(unit, state, buffer)
+    np.testing.assert_allclose(buffer.contributions[buffer.CROSSPHASE],
+                               amount * np.array([-1., .5, .5]), atol=0.)
+    unit.limiter_policy = 'typo'
+    with pytest.raises(ValueError, match='limiter_policy'):
+        unit.calculate_scale(buffer, state)
+
+@pytest.mark.integration
+@pytest.mark.parametrize('backend', [ScipyBackend,
+                                     pytest.param(AssimuloBackend, marks=pytest.mark.assimulo)])
+def test_nonfinite_trial_uses_solver_recovery(backend):
+    """Recover a half-order trial outside the real domain before depletion.
+
+    Parameters
+    ----------
+    backend : type
+        Real adaptive solver used for the initial overshoot.
+    """
+    if backend is AssimuloBackend:
+        pytest.importorskip('assimulo')
+    # A 1.25 s predictor is negative although exhaustion occurs at 2 s.
+    unit, source = power_vessel(.5, 1., 1.25, 1e-8, backend)
+    times = np.array([0., .5, 1.5])  # [s], all on the positive branch
+    _, states = unit.solve_unit(time_grid=times, verbose=False)
+    assert source.minimum < 0.
+    # Integrating dA/dt=-sqrt(A) gives sqrt(A)=1-t/2 in kg and seconds.
+    np.testing.assert_allclose(states[:, 0], (1.-times/2.)**2, rtol=1e-6, atol=0.)
+
+
+def test_signed_roundoff_survives_fixed_step_reporting():
+    """A one-second step retains the exact signed ulp separately from phase data."""
+    unit, _ = power_vessel(0, 0., .1, 1e-8)
+    unit.integrator = FixedStepBackend()
+    unit.intraphase_processes = [IntraPhaseProcess(PhaseRef("liquid", 0), RoundedBalance())]
+    _, states = unit.solve_unit(time_grid=[0., 1.])
+    residual = np.spacing(.3)  # [kg], one ulp of the integrated 0.3 kg supply
+    np.testing.assert_array_equal(states[-1, :2], [-residual, residual])
+    np.testing.assert_array_equal(unit.result.mass_j_liquid0[-1, :2], [0., residual])
+
+
+def test_zero_factors_preserve_orders_and_first_order_derivative():
+    """An absent zero-order product leaves the forward rate and Jacobian intact."""
+    exchange, _, _ = reaction_heat(1.)  # [1/s], first-order conversion
+    kinetics = exchange.reaction.kinetics
+    conc = np.array([[0., 2.], [3., 0.]])  # [mol/L], one absent species per row
+    extents, species = kinetics.get_rxn_rates(conc, return_both=True)  # [mol/L/s]
+    np.testing.assert_allclose(extents, [[0.], [3.]], atol=0.)
+    np.testing.assert_allclose(species, [[0., 0.], [-3., 9.]], atol=0.)
+    np.testing.assert_allclose(kinetics.elem_df_dstates(conc[0]), [[1., 0.]], atol=0.)
+
+def test_reversible_vessel_retains_reverse_rate_at_empty_reactant():
+    """Unit equilibrium constant and unit product activity drive only reverse flow."""
+    thermo = Path(__file__).parent / 'fixtures/native_four_species.json'
+    # Unit rate and equilibrium constants isolate the signed concentration terms.
+    kinetics = RxnKinetics(str(thermo), k_params=[1.], ea_params=[0.],  # [1/s], [J/mol]
+                           stoich_matrix=[[-1., 3.]], partic_species=['glucose', 'acetate'],
+                           keq_params=[1.], delta_hrxn=[0.])  # [-], [J/mol]
+    conc = np.array([[0., 0.], [0., 1.]])  # [mol/L], no species then only product
+    rates, _ = kinetics.get_rxn_rates(conc, return_both=True)  # [mol/L/s]
+    np.testing.assert_allclose(rates, [[0.], [-1.]], atol=0.)
+
+
+@pytest.mark.assimulo
+@pytest.mark.integration
+@pytest.mark.parametrize("backend", [AssimuloBackend, AssimuloDAEBackend])
+@pytest.mark.parametrize("direction", [-1, 0, 1])
+def test_solver_respects_terminal_direction(backend, direction):
+    """Check event direction on a strictly positive, falling inventory.
+
+    Parameters
+    ----------
+    backend : type
+        Native CVode or IDA integrator.
+    direction : int
+        Falling, either or rising crossing [-].
+    """
+    pytest.importorskip("assimulo")
+    # A constant 1 kg/s sink crosses the 1e-6 kg stop surface halfway
+    # through this microsecond and never reaches physical depletion.
+    unit, _ = power_vessel(0, 1.5e-6, 1.e-7, 1e-8, backend)
+    unit.state_event_list = [StateEvent('stop', stop_before_depletion, direction, True)]
+    times, states = unit.solve_unit(time_grid=[0., 1.e-6], verbose=False)
+    expected = 1.e-6 if direction > 0 else .5e-6  # [s], rising never occurs
+    # Unit sink rate maps the configured absolute mass tolerance to 1e-12 s.
+    assert times[-1] == pytest.approx(expected, rel=0., abs=1e-12)
+    assert states[-1, 0] == pytest.approx(1.5e-6 - expected, rel=0., abs=1e-12)

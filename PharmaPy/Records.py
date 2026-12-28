@@ -69,7 +69,7 @@ from PharmaPy.LevMarq import levenberg_marquardt
 from PharmaPy.ParamEstim import (Experiment, Measurement,
                                  ParameterEstimation, _compile_experiments,
                                  _float_vector, _frozen,
-                                 _labelled_weight_matrix,
+                                 _labelled_weight_matrix, _parameter_bounds,
                                  _validate_output_names)
 from PharmaPy.StatsModule import _require_defined_covariance
 
@@ -80,7 +80,9 @@ RECORD_SCHEMA = 'pharmapy.calibration-record'
 #: ``solver.default_options`` entry (issue #483) was added to version 1
 #: before any release shipped the format, so the version was kept; it may
 #: be absent when reading, which states that the defaulted options were
-#: not recorded.
+#: not recorded. The same v1 format now permits optional measurement
+#: event_side and an empty parameter list for forward records. Older
+#: records still load. Earlier strict v1 readers reject these extensions.
 RECORD_SCHEMA_VERSION = 1
 
 #: Kinds of stored model fields: differential states, algebraic variables,
@@ -3304,6 +3306,26 @@ def _check_callback_inputs(name: str, experiment: Experiment, args,
     return extra
 
 
+def _check_event_sides(fitted: frozenset, recorded: frozenset) -> None:
+    """Verify side identity even when fitted values agree across an event.
+
+    Parameters
+    ----------
+    fitted, recorded : frozenset
+        Declared (experiment, measurement, side) triples from each compilation.
+
+    Raises
+    ------
+    ValueError
+        A side was changed, added or removed.
+    """
+    changed = fitted.symmetric_difference(recorded)
+    if changed:
+        run, measurement, _ = min(changed)
+        raise ValueError(f"Experiment {run!r}, measurement {measurement!r}: "
+                         "event_side differs from the fitted declaration")
+
+
 def _check_estimator_data(estimator: ParameterEstimation,
                           experiments: Mapping) -> dict:
     """Verify that an estimator was compiled from the given experiments.
@@ -3328,7 +3350,7 @@ def _check_estimator_data(estimator: ParameterEstimation,
     ------
     ValueError
         Naming the experiment and quantity, if the measurement columns,
-        resolved model-output fields, model grids ``x_model``,
+        resolved model-output fields, event sides, model grids ``x_model``,
         observations ``y_data`` (NaN-aware, including dtype), measurement
         standard deviations or callback inputs differ from those obtained
         by compiling ``experiments`` with ``_compile_experiments``.
@@ -3352,6 +3374,7 @@ def _check_estimator_data(estimator: ParameterEstimation,
             f"The estimator model-output fields "
             f"{list(estimator._measured_fields)!r} differ from the "
             f"experiments' {compiled.fields!r}")
+    _check_event_sides(estimator._event_sides, compiled.event_sides)
     if (estimator._residual_std is None) != (compiled.residual_std is None):
         raise ValueError("The estimator and the experiments differ in "
                          "whether measurement uncertainties are declared")
@@ -3543,6 +3566,7 @@ class CalibrationRecord(_ImmutableRecord):
     """
 
     __slots__ = ('_case', '_description', '_experiments', '_output_names',
+                 '_event_sides',
                  '_parameters', '_sources', '_transformations', '_model',
                  '_solver', '_fields', '_weight_matrix', '_covariance',
                  '_covariance_include_mse', '_custom_optimizer')
@@ -3592,6 +3616,7 @@ covariance_include_mse
         # The same compile path as ParameterEstimation, so every stored
         # record can be rebuilt.
         compiled = _compile_experiments(dict(experiments), output_names)
+        self._set('_event_sides', compiled.event_sides)
         measurement_names = compiled.measurement_names
 
         parameters = _sequence(parameters, 'parameters')
@@ -4334,7 +4359,7 @@ covariance_include_mse
         ValueError
             If ``rtol`` or ``atol`` is negative or not finite, the record
             has no fitted values, or the estimator has not been fitted or
-            differs in experiment order, parameter names or optimize flags.
+            differs in experiment order, event sides, parameter names or flags.
         RerunMismatchError
             If a rerun value is not finite or
             ``|rerun - recorded| > atol + rtol * |recorded|`` for any
@@ -4363,6 +4388,7 @@ covariance_include_mse
             raise ValueError(
                 "The estimator was not built from this record: experiment "
                 "order, parameter names or optimize flags differ")
+        _check_event_sides(estimator._event_sides, self._event_sides)
         rerun = np.asarray(estimator.params_convg,
                            dtype=np.float64)  # [parameter units]
         difference = np.abs(rerun - recorded)  # [parameter units]
@@ -4512,7 +4538,7 @@ covariance_include_mse
             parameter units. Required for IPOPT fits: pass the ``bounds``
             given to ``optimize_fn`` (``(None, None)`` pairs for unbounded
             parameters). This explicit record-construction contract is
-            retained even when the fitted estimator stores bounds metadata.
+            checked against stored limits when the fit records them.
             For LM fits they are optional and recorded as declared parameter
             ranges; LM ignores bounds. SciPy bounds are captured automatically.
             For custom
@@ -4583,7 +4609,7 @@ covariance_include_mse
             those of the accepted parameters, it was not compiled from
             ``experiments`` (see Notes), its parameter names do not match
             its parameters, units are not given for exactly its parameters,
-            ``bounds`` is missing for IPOPT, has the wrong length or holds
+            ``bounds`` is missing or inconsistent for IPOPT, has the wrong length or holds
             a pair that is not ``(lower, upper)`` with ``lower <= upper``,
             the weight matrix is missing, unexpected or different from the
             estimator's, an IPOPT option is not UTF-8 text, a recorded
@@ -4598,10 +4624,10 @@ covariance_include_mse
         -----
         The experiments are compiled with the estimator's compile path and
         must reproduce exactly its measurement columns, resolved fields,
-        model grids, observations (NaN positions included) and standard
-        deviations. Callback inputs are compared exactly in type, value
-        and order: positional ``args`` must be equal, and every keyword of
-        an experiment must be passed with an equal value, in the
+        event-side declarations, model grids, observations (NaN positions
+        included) and standard deviations. Callback inputs are compared
+        exactly in type, value and order: positional ``args`` must be equal,
+        and each keyword must have the same value and position in the
         experiment's order. The estimator may pass additional keywords only
         if they are ``SimulationExec`` wrapper keywords (``modify_phase``,
         ``modify_controls``, ``run_args``), which ``SetParamEstimation``
@@ -4746,6 +4772,13 @@ covariance_include_mse
                 fitted=next(fitted) if flag else None))
 
         info = estimator.info_opt
+        if method == 'IPOPT' and 'bounds' in info:
+            # Normalize unbounded sides before comparing the declared constraints.
+            optimized = [name for name, flag in zip(names, flags) if flag]
+            applied = _parameter_bounds(info['bounds'], optimized)  # [parameter units]
+            declared = _parameter_bounds(bounds, optimized)  # [parameter units]
+            if not np.array_equal(applied, declared):
+                raise ValueError('Declared IPOPT bounds differ from the fitted constraints')
         outcome = {key: (str(info[key]) if key == 'stop_criterion'
                          else int(info[key]))
                    for key in ('stop_criterion', 'num_iter', 'num_fun_eval')
