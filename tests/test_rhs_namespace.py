@@ -45,7 +45,8 @@ RIGHT_HAND_SIDE_MODULES = (
     "PharmaPy.MixedPhases_Refactored",
     "PharmaPy.MultiPhaseVessel",
     "PharmaPy.Phases_Refactored",
-    "PharmaPy.ProcessControl_Refactored",
+    "PharmaPy.ProcessControl_Refactored.AdvancedControl.PID",
+    "PharmaPy.ProcessControl_Refactored.Basic",
     "PharmaPy.Streams_Refactored",
     "PharmaPy.ThermoModule",
 )
