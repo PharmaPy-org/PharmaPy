@@ -29,9 +29,9 @@ from . import hexamine_m6 as case_model
 NOMINAL_95_RISE = 0.5 * float(chi2.ppf(0.95, 1))  # [-], 1.92
 
 # Scan of sieved-seed plans with one final size sample. The paper's own runs
-# cover 1 and 3 g of seed and 0.2 and 0.3 C/min (Tables 2 and S3); the wider
-# values are those of hexamine_m6.CANDIDATE_PLANS and are design assumptions,
-# not limits of the vessel.
+# cover 1 and 3 g of seed and 0.2 and 0.3 C/min (Tables 2 and S3). The other
+# rates are those of hexamine_m6.CANDIDATE_PLANS, which Fig. 10 shows the vessel
+# can reach. 0.5 and 2 g, and 3 g of sieved seed, are design assumptions.
 SCAN_SEED_MASSES = (0.0005, 0.001, 0.002, 0.003)  # [kg]
 SCAN_COOLING_RATES = (0.15, 0.20, 0.30, 0.40, 0.45)  # [C/min]
 SCAN_SEEDING_C = 40.0  # [C], seeding temperature of runs A to D

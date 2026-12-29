@@ -338,6 +338,14 @@ Where the recommended run leaves the tested range:
   puts the peak undercooling of runs A and D 0.3 to 0.4 K too low (3.3 against
   3.7 K and 4.2 against 4.5 K), so 4.6 to 4.7 K is a more careful estimate.
 
+How well the seed must be measured: the forecast takes the seed size of the run as
+exactly known. At a fixed seed mass the product size follows the seed size almost
+in proportion, so a seed 9 % finer than assumed (5 % with the measured seed) gives
+the same product size as nucleation at the published limit, and a coarser seed can
+hide nucleation. The mean seed size should therefore be known to about 2 %. Counted
+as an added error of the run, a standard error of 2 % leaves the factor of 2.6 of
+the lognormal seed at about 2.5, while 5 % lowers it to 2.1 and 10 % to 1.6.
+
 Limits: these are forecasts, local to the fit and not confirmed by an
 experiment. The growth law is refitted to first order around the published fit,
 which assumes independent errors. 0.5 g is half the smallest seed mass of the
