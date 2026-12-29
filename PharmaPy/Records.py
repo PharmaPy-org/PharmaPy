@@ -69,7 +69,7 @@ from PharmaPy.LevMarq import levenberg_marquardt
 from PharmaPy.ParamEstim import (Experiment, Measurement,
                                  ParameterEstimation, _compile_experiments,
                                  _float_vector, _frozen,
-                                 _labelled_weight_matrix,
+                                 _labelled_weight_matrix, _parameter_bounds,
                                  _validate_output_names)
 from PharmaPy.StatsModule import _require_defined_covariance
 
@@ -4492,10 +4492,11 @@ covariance_include_mse
             One ``(lower, upper)`` pair per optimized parameter, in
             parameter units. Required for IPOPT fits: pass the ``bounds``
             given to ``optimize_fn`` (``(None, None)`` pairs for unbounded
-            parameters), because ``optimize_fn`` does not store them and
-            they cannot be verified against the fit. For LM fits they are
-            optional and recorded as declared parameter ranges; LM ignores
-            bounds. SciPy bounds are captured automatically. For custom
+            parameters). This explicit record-construction contract is
+            checked against stored limits when the fit records them.
+            For LM fits they are optional and recorded as declared parameter
+            ranges; LM ignores bounds. SciPy bounds are captured automatically.
+            For custom
             fits with stored bounds of shape ``(2, 2)``, explicit canonical
             pairs are required because the callable defines the layout.
             These are caller declarations, not verified solver constraints.
@@ -4563,7 +4564,7 @@ covariance_include_mse
             those of the accepted parameters, it was not compiled from
             ``experiments`` (see Notes), its parameter names do not match
             its parameters, units are not given for exactly its parameters,
-            ``bounds`` is missing for IPOPT, has the wrong length or holds
+            ``bounds`` is missing or inconsistent for IPOPT, has the wrong length or holds
             a pair that is not ``(lower, upper)`` with ``lower <= upper``,
             the weight matrix is missing, unexpected or different from the
             estimator's, an IPOPT option is not UTF-8 text, a recorded
@@ -4687,7 +4688,8 @@ covariance_include_mse
                 raise ValueError(
                     "bounds is required for IPOPT fits: pass the bounds "
                     "given to optimize_fn ((None, None) pairs for unbounded "
-                    "parameters); optimize_fn does not store them")
+                    "parameters); record construction requires this "
+                    "explicit declaration")
             if (method in ('scipy', 'least_squares', 'custom')
                     and stored_bounds is not None):
                 bounds = _stored_bounds_to_pairs(
@@ -4725,6 +4727,13 @@ covariance_include_mse
                 fitted=next(fitted) if flag else None))
 
         info = estimator.info_opt
+        if method == 'IPOPT' and 'bounds' in info:
+            # Normalize unbounded sides before comparing the declared constraints.
+            optimized = [name for name, flag in zip(names, flags) if flag]
+            applied = _parameter_bounds(info['bounds'], optimized)  # [parameter units]
+            declared = _parameter_bounds(bounds, optimized)  # [parameter units]
+            if not np.array_equal(applied, declared):
+                raise ValueError('Declared IPOPT bounds differ from the fitted constraints')
         outcome = {key: (str(info[key]) if key == 'stop_criterion'
                          else int(info[key]))
                    for key in ('stop_criterion', 'num_iter', 'num_fun_eval')

@@ -643,6 +643,36 @@ def _validate_field(field):
         f"output name; got {type(field).__name__}")
 
 
+def _information_array(values: npt.ArrayLike, name: str) -> np.ndarray:
+    """Validate real diagnostic inputs before conversion to floating point.
+
+    Parameters
+    ----------
+    values : array_like
+        Scales, tolerance or Jacobian in the units defined by assess_information.
+    name : str
+        Input label for errors.
+
+    Returns
+    -------
+    numpy.ndarray
+        Real values with the original shape and units.
+
+    Raises
+    ------
+    TypeError
+        If values include Boolean, complex or nonnumeric entries.
+    """
+    # NumPy promotes mixed Boolean and float sequences before dtype checks.
+    if isinstance(values, (list, tuple)):
+        if any(isinstance(item, (bool, np.bool_)) for item in np.asarray(values, dtype=object).flat):
+            raise TypeError(f'{name} must contain real numbers')
+    array = np.asarray(values)  # [input units]
+    if array.dtype.kind not in 'iuf':
+        raise TypeError(f'{name} must contain real numbers')
+    return array.astype(float, copy=False)
+
+
 def _float_vector(values, label: str) -> np.ndarray:
     """Return a private one-dimensional float copy of sample values.
 
@@ -4892,6 +4922,11 @@ class ParameterEstimation:
         attribute changes. ``opt_method``, ``optim_options``,
         ``params_convg`` and ``info_opt`` are assigned together after the
         solver returns, so they always describe the same fit.
+        ``info_opt['bounds']`` retains an independent copy of the effective
+        parameter bounds in the optimizer's input layout and parameter units
+        for interval diagnostics. Without caller bounds, custom optimizers
+        can report their own limits here. Bootstrap replays the original
+        custom options. LM does not enforce bounds and stores None.
         ``optimize_flag`` is set to ``not simulate`` during the solve,
         because ``get_objective`` reads it. A call that raises, during the
         solve or afterwards (for example when a ``get_covariance`` warning
@@ -5185,6 +5220,16 @@ class ParameterEstimation:
                 # (n_data, num_params) [residual unit / parameter unit]
                 self.sens = info['jac'].T
 
+            # Bounds belong to the accepted fit, not IPOPT's solver options.
+            fit_bounds = None  # [model parameter units], LM has no enforced bounds
+            if method_name == 'IPOPT':
+                fit_bounds = bounds  # [model parameter units], per-parameter pairs
+            elif method_name != 'LM':
+                fit_bounds = effective_options.get('bounds')  # [model parameter units]
+            if method_name == 'custom' and fit_bounds is None:
+                fit_bounds = info.get('bounds')  # [model parameter units]
+            info['bounds'] = copy.deepcopy(fit_bounds)  # [model parameter units]
+
             # Store
             self.opt_method = method_name
             if method_name == 'custom':
@@ -5465,6 +5510,89 @@ class ParameterEstimation:
 
         return intervals
 
+    def assess_information(self, parameter_scales: npt.ArrayLike,
+                           relative_tolerance: float,
+                           reference_jacobian: Optional[np.ndarray] = None) -> dict:
+        """Assess scaled local information at a declared derivative resolution.
+
+        Parameters
+        ----------
+        parameter_scales : array_like
+            Positive physical parameter scales, shape (num_params,), in each
+            parameter's units. Weighted residuals must use compatible scales.
+        relative_tolerance : float
+            Resolvable singular-value fraction [-], strictly between zero and
+            one. Choose from differentiation/integration refinement; machine
+            precision alone does not establish practical identifiability.
+        reference_jacobian : numpy.ndarray, optional
+            Independently refined weighted Jacobian, same parameter-by-residual
+            shape and units as info_opt['jac']. Its discrepancy sets an
+            additional spectral perturbation floor (Weyl's inequality).
+
+        Returns
+        -------
+        dict
+            Scaled singular values, derivative discrepancy [-], resolved rank,
+            and local full-rank assessment. A single Jacobian leaves derivative
+            reliability unverified; full rank is not structural identifiability
+            or evidence of calibrated confidence coverage.
+            Relative discrepancy is None without a reference or when the
+            fitted Jacobian has zero spectral norm.
+
+        Raises
+        ------
+        AttributeError
+            No fit has populated info_opt.
+        TypeError
+            Inputs must be real numeric values, excluding Booleans.
+        ValueError
+            Scales, tolerance or Jacobians are invalid, or scaled diagnostics
+            exceed the floating-point range.
+        """
+        scales = _information_array(parameter_scales, 'parameter_scales')  # [parameter units]
+        tolerance = _information_array(relative_tolerance, 'relative_tolerance')  # [-]
+        jac = _information_array(self.info_opt['jac'], 'weighted Jacobian')  # [weighted residual unit / parameter unit]
+        if scales.shape != (self.num_params,) or not np.isfinite(scales).all() or np.any(scales <= 0.):
+            raise ValueError('parameter_scales must be finite positive values, one per fitted parameter')
+        if tolerance.ndim != 0 or not 0. < tolerance < 1.:
+            raise ValueError('relative_tolerance must be finite and strictly between zero and one')
+        if jac.ndim != 2 or jac.shape[0] != self.num_params or not np.isfinite(jac).all():
+            raise ValueError('weighted Jacobian must be finite with one row per fitted parameter')
+        if reference_jacobian is not None:
+            reference = _information_array(reference_jacobian, 'reference_jacobian')  # [weighted residual unit / parameter unit]
+            if reference.shape != jac.shape or not np.isfinite(reference).all():
+                raise ValueError('reference_jacobian must be finite and match the fitted Jacobian shape')
+
+        # Even a finite matrix can have a spectral norm outside float range.
+        range_error = 'Information diagnostics exceed floating-point range; rescale the fit'
+        discrepancy = 0.  # [weighted residual units]
+        try:
+            with np.errstate(over='raise', invalid='raise'):
+                scaled = scales[:, None] * jac  # [weighted residual units]
+                singular = np.linalg.svd(scaled, compute_uv=False)  # [weighted residual units]
+                if reference_jacobian is not None:
+                    delta = scales[:, None] * (jac - reference)  # [weighted residual units]
+                    discrepancy = float(np.linalg.norm(delta, ord=2))  # [weighted residual units]
+        except FloatingPointError as error:
+            raise ValueError(range_error) from error
+        if not np.isfinite(singular).all() or not np.isfinite(discrepancy):
+            raise ValueError(range_error)
+
+        leading = float(singular[0]) if singular.size else 0.  # [weighted residual units]
+        relative_error = None  # [-] undefined without a reference or nonzero norm
+        if reference_jacobian is not None and leading:
+            relative_error = discrepancy / leading
+            if not np.isfinite(relative_error):
+                raise ValueError(range_error)
+        threshold = max(float(tolerance) * leading, discrepancy)  # [weighted residual units]
+        rank = int(np.count_nonzero(singular > threshold))
+        return dict(scaled_singular_values=singular.tolist(), resolved_rank=rank,
+                    full_rank=bool(rank == self.num_params),
+                    derivative_refinement_checked=reference_jacobian is not None,
+                    relative_derivative_discrepancy=relative_error,
+                    relative_tolerance=float(relative_tolerance),
+                    interpretation='Local information only; fit acceptance, noise assumptions and boundary coverage require separate qualification')
+
     def get_covariance(self, include_mse: bool = True) -> np.ndarray:
         """Estimate the parameter covariance at the accepted parameters.
 
@@ -5508,7 +5636,9 @@ class ParameterEstimation:
         Warns
         -----
         RuntimeWarning
-            If the covariance is undefined, with one of three diagnostics:
+            If the covariance is undefined: residual scaling requires positive
+            degrees of freedom (absolute-noise covariance does not); or one of
+            the following information-matrix diagnostics applies:
             the weighted residual Jacobian has non-finite entries (naming
             those parameters); the parameters are not (locally)
             identifiable from the observed data (naming every parameter
@@ -6109,8 +6239,7 @@ class ParameterEstimation:
         before it, so the refits follow one branch of the minimum. When no
         other parameter is optimized the objective is only evaluated.
 
-        IPOPT fits store no bounds and the options of a custom optimizer
-        cannot be shortened, so those fits are refused. Sensitivities
+        Profiling supports LM, scipy and least_squares fits. Sensitivities
         returned by the model or by ``jac_fun`` may hold one column per
         entry of ``param_seed`` or one per optimized parameter;
         ``get_gradient`` tells them apart by their column count, which is
