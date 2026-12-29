@@ -2334,20 +2334,21 @@ class MultiPhaseVessel():
         self._inlet_overrides_applied[workspace_key] = set(ops)
 
     def _mechanism_state_names(self):
-        """Names of solver states owned by a mechanism rather than a phase."""
+        """Names of the states that mechanisms carry in a stream.
+
+        Each is a mechanism's ``flow_state_name``, such as a crystal
+        population, which the mechanism owns rather than its phase.
+        """
         names = set()
 
         for phase in self.Phases.Phases:
 
             for mechanism in getattr(phase, 'mechanisms', None) or ():
 
-                for attr in ('distribution_state_name',
-                             'moments_state_name'):
+                name = getattr(mechanism, 'flow_state_name', None)
 
-                    name = getattr(mechanism, attr, None)
-
-                    if name:
-                        names.add(name)
+                if name:
+                    names.add(name)
 
         return names
 
@@ -2369,12 +2370,10 @@ class MultiPhaseVessel():
 
         for mechanism in getattr(stream_phase, 'mechanisms', None) or ():
 
-            for attr in ('distribution_state_name', 'moments_state_name'):
+            name = getattr(mechanism, 'flow_state_name', None)
 
-                name = getattr(mechanism, attr, None)
-
-                if name and name in values:
-                    owned[name] = mechanism
+            if name and name in values:
+                owned[name] = mechanism
 
         foreign = {name for name in values
                    if name in self._mechanism_state_names()

@@ -97,6 +97,27 @@ class Mechanism:
     output_states = ()
     owning_phase = None
     _solver_state_keys=()
+
+    # What a vessel, a link or a backend asks of a mechanism instead of
+    # testing its class. A mechanism overrides the defaults that do not hold
+    # for it.
+
+    # The state that travels with a stream, such as a crystal population, or
+    # None. PopulationBalanceMechanism names its own.
+    flow_state_name = None
+
+    # Whether Connection refuses crystals from a pre-refactor unit, which
+    # would arrive without this mechanism's model.
+    refuses_legacy_crystals = False
+
+    # Whether the crystallizer refuses a charge of crystals, which would
+    # replace the solid while the phase connections stay on this mechanism.
+    refuses_crystal_charge = False
+
+    # Whether ConcurrentVessel refuses a link that carries crystals out of or
+    # into a member holding this mechanism: a population that has not been
+    # tested over a link.
+    refuses_linked_crystals = False
     
 
     def __init__(self):
@@ -293,6 +314,22 @@ class Mechanism:
     def claims_legacy_phase(cls, legacy_phase):
         """Whether this mechanism is the one that owns that phase's state."""
         return False
+
+    def uncompiled_outputs_reason(self):
+        """
+        Return why a traced backend cannot compile this mechanism's outputs.
+
+        Returns
+        -------
+        str or None
+            None, the default, when its output states compile. Otherwise
+            the reason, which a traced backend's ``output_tangents`` gives
+            when it warns that the unit's output states get no
+            sensitivities.
+        """
+        return None
+
+
 class CrossPhaseTransferMechanism(Mechanism):
     """
     Computes material exchanged between two phases.
@@ -3224,6 +3261,56 @@ class MomentsPopulationBalance(PopulationBalanceMechanism):
                               net_vol_rate=vol_rate)
 
 
+# The mechanisms that can own the state of a pre-refactor phase, in the order
+# BasePhase.from_legacy asks them.
+LEGACY_PHASE_MECHANISMS = (OneDFVMMechanism, MomentsPopulationBalance)
+
+
+def mechanism_from_legacy_phase(legacy_phase, owning_phase,
+                                **mechanism_kwargs):
+    """
+    Rebuild the mechanism that owns a pre-refactor phase's state.
+
+    Parameters
+    ----------
+    legacy_phase : object
+        The pre-refactor phase, such as a ``PharmaPy.Phases.SolidPhase``.
+    owning_phase : BasePhase
+        The refactored phase built from it, which the mechanism is for.
+    **mechanism_kwargs
+        Passed to the mechanism's ``from_legacy_phase``.
+
+    Returns
+    -------
+    Mechanism or None
+        The first of ``LEGACY_PHASE_MECHANISMS`` that claims the phase, built
+        from it; None when none claims it.
+
+    Raises
+    ------
+    NotImplementedError
+        If a mechanism claims the phase but cannot rebuild itself from it.
+    """
+    for candidate in LEGACY_PHASE_MECHANISMS:
+
+        if not candidate.claims_legacy_phase(legacy_phase):
+            continue
+
+        built = candidate.from_legacy_phase(legacy_phase, owning_phase,
+                                            **mechanism_kwargs)
+
+        if built is None:
+            raise NotImplementedError(
+                f"{candidate.__name__} claims this "
+                f"{type(legacy_phase).__name__} but could not rebuild itself "
+                "from it"
+            )
+
+        return built
+
+    return None
+
+
 class QMOMPopulationBalance(MomentsPopulationBalance):
     """Quadrature method of moments (QMOM), for size-dependent growth.
 
@@ -3260,6 +3347,10 @@ class QMOMPopulationBalance(MomentsPopulationBalance):
     # A charge of crystals would replace the solid while the phase connections
     # stay on this mechanism (#559); the crystallizer refuses it.
     refuses_crystal_charge = True
+
+    # Its population has not been tested over a ConcurrentVessel link, so
+    # ConcurrentVessel refuses a link that would carry it in or out.
+    refuses_linked_crystals = True
 
     def __init__(
         self,
@@ -3386,6 +3477,21 @@ class QMOMPopulationBalance(MomentsPopulationBalance):
             self.output_states.append(
                 StateVariable(name='L43', dim=1, units='um', state_type='post',
                               compute_value=self.compute_l43_output))
+
+    def uncompiled_outputs_reason(self):
+        """
+        Return why a traced backend cannot compile this mechanism's outputs.
+
+        Returns
+        -------
+        str
+            The moment inversion behind the quadrature outputs is not traced
+            yet (issue 603), so the output states get no sensitivities; the
+            solver states still do.
+        """
+        return (f"the moment inversion of {type(self).__name__} cannot be "
+                "compiled yet "
+                "(https://github.com/PharmaPy-org/PharmaPy/issues/603)")
 
     def add_solver_state_variables(self, collection, overwrite=False,
                                    phase_ref=None):

@@ -540,6 +540,21 @@ def test_the_onset_warning_points_at_the_line_that_attached_the_kinetics(mechani
     assert _warning_files(caught, "#529") == [Path(__file__).resolve()]
 
 
+def test_only_qmom_declares_outputs_a_traced_backend_cannot_compile():
+    """Issue 603: a traced backend reads this rather than testing for QMOM."""
+    reasons = {}
+
+    for mechanism_cls in (MomentsPopulationBalance, QMOMPopulationBalance):
+        vessel, _, _ = _build(np.zeros(NUM_MOM), None,
+                              mechanism_cls=mechanism_cls)
+        reasons[mechanism_cls] = [mechanism.uncompiled_outputs_reason()
+                                  for mechanism in vessel.iter_mechanisms()]
+
+    assert not any(reasons[MomentsPopulationBalance])
+    assert any(reason and "issues/603" in reason
+               for reason in reasons[QMOMPopulationBalance])
+
+
 @pytest.mark.parametrize("num_mom", [2, 3, 5])
 def test_moment_counts_without_a_quadrature_are_refused(num_mom):
     solid = SolidPhase(DATA_PATH, mass=0.0, mass_frac=CRYSTAL_MASS_FRAC, temp=TEMP)

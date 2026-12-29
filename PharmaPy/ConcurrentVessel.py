@@ -104,7 +104,6 @@ from PharmaPy.Errors import (PharmaPyNonImplementedError,
                              PharmaPySpecificationError, PharmaPyTypeError,
                              PharmaPyValueError)
 from PharmaPy.IntegratorBackends import default_integrator
-from PharmaPy.Mechanisms import QMOMPopulationBalance
 from PharmaPy.MultiPhaseVessel import MultiPhaseVessel
 
 
@@ -1010,9 +1009,10 @@ class ConcurrentVessel:
             If the source is not a continuous unit with an outlet, or the
             sink is a batch unit.
         PharmaPyNonImplementedError
-            If the link would carry a QMOM population
-            (``QMOMPopulationBalance``) out of the source or into the sink,
-            which has never been exercised over a link.
+            If the link would carry crystals out of the source or into the
+            sink and a mechanism of that member sets
+            ``refuses_linked_crystals``: its population has not been tested
+            over a link.
         IndexError
             If ``link.inlet`` is not an inlet connection of the sink.
 
@@ -1065,7 +1065,7 @@ class ConcurrentVessel:
                 f"{link.source}: a flow has to be accumulated into a charge "
                 "first. Put a holding vessel between them.")
 
-        self._refuse_qmom_population(link, source, sink)
+        self._refuse_linked_crystals(link, source, sink)
 
         # The sink receives a copy of the source's outlet stream, as
         # Connections hands a downstream unit a copy of the upstream Outlet.
@@ -1107,32 +1107,9 @@ class ConcurrentVessel:
         return link
 
     @staticmethod
-    def _qmom_mechanisms(vessel):
+    def _refuse_linked_crystals(link, source, sink):
         """
-        Return the QMOM population balances on a vessel's solid phases.
-
-        Parameters
-        ----------
-        vessel : MultiPhaseVessel
-            A member.
-
-        Returns
-        -------
-        list of QMOMPopulationBalance
-            In phase order; empty for a vessel without one.
-        """
-
-        return [
-            mechanism
-            for phase in vessel.Phases.Phases
-            if phase.phase_family == 'solid'
-            for mechanism in getattr(phase, 'mechanisms', None) or ()
-            if isinstance(mechanism, QMOMPopulationBalance)
-        ]
-
-    def _refuse_qmom_population(self, link, source, sink):
-        """
-        Refuse a link that would carry a QMOM population.
+        Refuse a link that carries crystals a member's mechanism refuses.
 
         Parameters
         ----------
@@ -1145,12 +1122,11 @@ class ConcurrentVessel:
         ------
         PharmaPyNonImplementedError
             If the source publishes a population state
-            (``_population_state_names``) and either member carries it with
-            a ``QMOMPopulationBalance``. Moments and FVM populations are
-            exercised over links; QMOM has not been, so a link that would
-            move one is refused rather than trusted. A link that carries
-            only liquid into a QMOM crystallizer passes, as any liquid feed
-            does.
+            (``_population_state_names``) and a mechanism of either member
+            sets ``refuses_linked_crystals``: its population has not been
+            tested over a link, so a link that would move one is refused
+            rather than trusted. A link that carries only liquid passes, as
+            any liquid feed does.
         """
 
         if not source._population_state_names():
@@ -1159,18 +1135,21 @@ class ConcurrentVessel:
         for member_name, vessel, direction in (
                 (link.source, source, 'out of'), (link.sink, sink, 'into')):
 
-            qmom = self._qmom_mechanisms(vessel)
+            for phase in vessel.Phases.Phases:
 
-            if not qmom:
-                continue
+                for mechanism in getattr(phase, 'mechanisms', None) or ():
 
-            raise PharmaPyNonImplementedError(
-                f"Link {link.label} would carry a crystal population "
-                f"{direction} {member_name}, which carries its crystals with "
-                f"{type(qmom[0]).__name__}. A QMOM population has not been "
-                "tested over a ConcurrentVessel link; use "
-                "MomentsPopulationBalance or OneDFVMMechanism for crystals "
-                "that cross a link.")
+                    if not getattr(mechanism, 'refuses_linked_crystals',
+                                   False):
+                        continue
+
+                    raise PharmaPyNonImplementedError(
+                        f"Link {link.label} would carry a crystal population "
+                        f"{direction} {member_name}, which carries its "
+                        f"crystals with {type(mechanism).__name__}. That "
+                        "mechanism has not been tested over a "
+                        "ConcurrentVessel link; carry crystals that cross a "
+                        "link with a population balance that has.")
 
     def _coupled_inlet_indices(self, member_name):
         """

@@ -3106,23 +3106,26 @@ class _CompiledModelBackend:
         Warns
         -----
         RuntimeWarning
-            For a unit whose output states cannot be compiled yet, such as
-            QMOM's (issue 603): they then get no sensitivities.
+            For a unit with a mechanism whose output states cannot be
+            compiled yet (``Mechanism.uncompiled_outputs_reason``): they then
+            get no sensitivities.
         """
         from PharmaPy.ConcurrentVessel import ConcurrentVessel
-        from PharmaPy.Mechanisms import QMOMPopulationBalance
 
         if isinstance(unit, ConcurrentVessel):
             return None
 
-        qmom = [type(mechanism).__name__ for mechanism
-                in unit.iter_mechanisms()
-                if isinstance(mechanism, QMOMPopulationBalance)]
+        reasons = []
 
-        if qmom:
-            return self._no_output_tangents(
-                unit, f"the moment inversion of {qmom} cannot be compiled "
-                "yet (https://github.com/PharmaPy-org/PharmaPy/issues/603)")
+        for mechanism in unit.iter_mechanisms():
+
+            reason = mechanism.uncompiled_outputs_reason()
+
+            if reason and reason not in reasons:
+                reasons.append(reason)
+
+        if reasons:
+            return self._no_output_tangents(unit, "; ".join(reasons))
 
         backend = self
 
