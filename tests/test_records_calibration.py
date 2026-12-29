@@ -1280,6 +1280,40 @@ def test_weight_matrix_is_rejected_with_declared_uncertainties():
         capture(estimator, experiments, weight_matrix=weights)
 
 
+@pytest.mark.parametrize('side, replacement', [('pre', 'post'), ('post', None), (None, 'pre')])
+def test_capture_rejects_changed_event_side(side, replacement):
+    """Change only the hot concentration's side after fitting both runs.
+
+    Parameters
+    ----------
+    side, replacement : str or None
+        Original and substituted declarations for the same observations.
+    """
+    experiments = make_experiments()
+    hot = experiments['hot']
+    variants = []
+    for declaration in (side, replacement):
+        concentration = Measurement(
+            0, HOT_CA_TIME, HOT_CA, uncertainty=HOT_CA_STD, units='mol/L',
+            basis='molar concentration', event_side=declaration)
+        variants.append(Experiment(dict(hot.measurements, c_A=concentration),
+                                   args=hot.args, kwargs=hot.kwargs))
+
+    original, altered = variants
+    record, estimator, _ = fitted_record(dict(experiments, hot=original))
+    assert record.experiments['hot'].measurements['c_A'].event_side == side
+    with pytest.raises(ValueError, match="hot.*c_A.*event_side"):
+        capture(estimator, dict(experiments, hot=altered))
+
+    # The continuous decay model gives identical values on both sides.
+    # A matching parameter vector alone cannot establish measurement identity.
+    _, replay, _ = fitted_record(dict(experiments, hot=altered))
+    restored = CalibrationRecord.from_json(record.to_json())
+    restored.check_rerun(estimator, rtol=REPLAY_RTOL, atol=REPLAY_ATOL)
+    with pytest.raises(ValueError, match="hot.*c_A.*event_side"):
+        restored.check_rerun(replay, rtol=REPLAY_RTOL, atol=REPLAY_ATOL)
+
+
 def test_from_estimation_rejects_experiments_that_were_not_fitted():
     record, estimator, experiments = fitted_record()
     altered_values = make_experiments()
@@ -1612,7 +1646,6 @@ def test_experiment_sets_are_validated_as_parameter_estimation_does():
     ({'sources': ['guide']}, TypeError,
      "sources entries must be DataSource; got str"),
     ({'sources': SOURCES * 2}, ValueError, "DataSource names must be unique"),
-    ({'parameters': []}, ValueError, "parameters must hold at least one"),
     ({'parameters': [{'name': 'k'}]}, TypeError,
      "parameters entries must be ParameterRecord; got dict"),
     ({'parameters': [ParameterRecord('k', '1/s', 0.1),
@@ -2354,3 +2387,52 @@ def test_records_compare_by_exact_json(first, second):
     assert one != other
     assert CalibrationRecord.from_json(one.to_json()) == one
     assert CalibrationRecord.from_json(other.to_json()) == other
+
+
+# Parameter-free forward records retain provenance without inventing a fit.
+def test_parameter_free_forward_record_round_trip(tmp_path):
+    """Round-trip a forward record without inventing estimation parameters.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Isolated directory for the serialized native record.
+    """
+    field = prediction()
+    record = CalibrationRecord(**record_arguments(parameters=[], fields=[field]))
+    path = tmp_path / "forward.json"
+    record.save(path)
+    restored = CalibrationRecord.load(path)
+    assert restored.to_dict() == record.to_dict()
+    assert restored.parameters == ()
+    assert restored.fields == (field,)
+    estimator = ParameterEstimation(decay, [SEED_RATE], make_experiments())
+    with pytest.raises(ValueError, match="has no fitted values"):
+        restored.check_rerun(estimator, rtol=REPLAY_RTOL, atol=REPLAY_ATOL)
+    assert restored.fitted_values is None
+    assert restored.solver is None
+    np.testing.assert_array_equal(
+        restored.experiments["hot"].measurements["c_A"].values, HOT_CA)
+    with pytest.raises(ValueError, match="parameter-free forward record"):
+        restored.estimation_inputs()
+    with pytest.raises(ValueError, match="has no solver settings"):
+        restored.optimizer_inputs()
+    with pytest.raises(ValueError, match="has no solver settings"):
+        restored.rerun(decay, rtol=REPLAY_RTOL, atol=REPLAY_ATOL)
+
+
+@pytest.mark.parametrize("claims", [
+    {"solver": SolverSettings("LM")},
+    {"covariance": [], "covariance_include_mse": True},
+    {"covariance_include_mse": False},
+])
+def test_parameter_free_record_rejects_fit_claims(claims):
+    """Reject optimizer or parameter-covariance claims without parameters.
+
+    Parameters
+    ----------
+    claims : dict
+        Native solver settings or parameter covariance metadata to reject.
+    """
+    with pytest.raises(ValueError, match="parameter-free forward record"):
+        CalibrationRecord(**record_arguments(parameters=[], **claims))

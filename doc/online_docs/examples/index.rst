@@ -2,6 +2,10 @@
 Examples
 ===============
 
+Executed tutorial notebooks, downloadable PDFs, and reproducible standalone
+scripts are also published in the
+`PharmaPy Tutorial Gallery <https://pharmapy-org.github.io/PharmaPy-teaching/>`__.
+
 .. toctree::
    :maxdepth: 1
 

@@ -28,6 +28,7 @@ import test_paramestim_gls_weighting as gls
 import test_paramestim_observation_masks as masks
 import test_statistics_bootstrap_state as bootstrap
 import test_paramestim_optimize_fn_contract as contract
+from test_estimation_uncertainty_safeguards import mean_estimator
 
 
 # Tight termination for the synthetic linear models, whose true gradient is
@@ -335,3 +336,27 @@ def test_ipopt_outcome_through_estimate_parameters_points_at_caller():
     assert info['success'] is False
     assert info['tolerances'] == {'tol': CYIPOPT_DEFAULT_TOL,
                                   'max_iter': ONE_ITERATION['max_iter']}
+
+
+def test_ipopt_bounds_reach_intervals_and_bootstrap():
+    """Retain native IPOPT pairs across real constrained refits and reporting."""
+    estimator = mean_estimator([1., 2., 3., 4., 5.])
+    bounds = [(0., 3.1)]  # [g/L], interior original mean; bootstrap means can exceed the upper bound
+    estimator.optimize_fn(method='IPOPT', bounds=bounds,
+                          optim_options=dict(IPOPT_OPTIONS), verbose=False)
+    np.testing.assert_allclose(estimator.params_convg, [3.], rtol=FIT_RTOL)
+    assert estimator.info_opt['bounds'] == bounds
+    assert 'bounds' not in estimator.optim_options
+    assert b'bounds' not in estimator.optim_options
+    bounds[0] = (0., 6.)  # [g/L], caller mutation must not alter stored limits
+    with pytest.warns(RuntimeWarning, match='touch or cross a parameter bound'):
+        intervals = estimator.get_confidence_intervals(verbose=False)
+    assert intervals['mean'][1] > 3.1  # [g/L], no clipping of the diagnostic
+    statistics = StatisticsClass(estimator)
+    samples = bootstrap._seeded(statistics.get_bootsamples, 32)[0]  # [g/L]
+    means = np.mean(samples, axis=1)  # [g/L], exact unconstrained optima
+    assert np.any(means > 3.1)
+    expected = np.minimum(means, 3.1)  # [g/L], exact constrained quadratic minimum
+    draws = bootstrap._seeded(statistics.bootstrap_params, 32)  # [g/L]
+    np.testing.assert_allclose(draws, expected, rtol=FIT_RTOL, atol=FIT_ATOL)
+    assert estimator.info_opt['bounds'] == [(0., 3.1)]

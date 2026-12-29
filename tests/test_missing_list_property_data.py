@@ -91,9 +91,10 @@ PARSER_DATABASE = {
 
 # --------------------------------------------------------------------------
 # Liquid fixture. "inert" is a nitrogen-like gas (mw, t_crit and Henry
-# constant copied from data/evaporator/props_nitrogen.json; liquid density of
-# nitrogen at its normal boiling point, rounded) that supplies no cp_liq,
-# visc_liq, p_vap or diffusivity, while the other two species supply them.
+# constant copied from PharmaPy/data/evaporator/props_nitrogen.json; liquid
+# density of nitrogen at its normal boiling point, rounded) that supplies no
+# cp_liq, visc_liq, p_vap or diffusivity, while the other two species supply
+# them.
 # Units: mw [g/mol], t_crit [K], rho_liq [kg/m**3], henry_constant [Pa] on a
 # liquid mole-fraction basis, cp_liq [J/mol/K, J/mol/K**2], Antoine A [-],
 # B [K], C [K] for log10(p/[Pa]), visc_liq terms of log10(mu/[mPa*s]) =
@@ -2382,9 +2383,9 @@ def test_nitrogen_evaporator_on_shipped_database_ignores_missing_rows(
 
     ``Evaporator(include_nitrogen=True)`` merges the shipped
     ``tests/Flowsheet/data/compound_database.json`` with
-    ``data/evaporator/props_nitrogen.json``. The user species have no
-    ``cp_vapor`` and nitrogen has no ``visc_liq``, so the merged phases carry
-    NaN rows. The same run with explicit ``cp_vapor`` rows for the user
+    ``PharmaPy/data/evaporator/props_nitrogen.json``. The user species have
+    no ``cp_vapor`` and nitrogen has no ``visc_liq``, so the merged phases
+    carry NaN rows. The same run with explicit ``cp_vapor`` rows for the user
     species, either zero (the representation earlier releases parsed) or an
     arbitrary constant, must give an identical trajectory: rows that are
     never read cannot change any arithmetic, so equality is exact.

@@ -19,8 +19,8 @@ fraction, liquid and vapor mole fractions, vapor fraction, then the
 adiabatic temperature), whose blocks are matched to the published
 products; ``AdiabaticFlash`` drops species that are supercritical at the
 feed temperature from that vector, so a feed with 1 % nitrogen
-(data/evaporator/props_nitrogen.json, critical temperature 126.14 K)
-added to the database lists the five other species only. A summary
+(PharmaPy/data/evaporator/props_nitrogen.json, critical temperature
+126.14 K) added to the database lists the five other species only. A summary
 without units still prints its header instead of failing (issue #451).
 
 Fixture: the shipped five-species database
@@ -83,8 +83,8 @@ SUMMARY_ITEMS = 'Unit operation'
 # temperature of the adiabatic flash.
 FLASH_UNKNOWNS = {'isothermal-flash': (2, 2), 'adiabatic-flash': (2, 3)}
 # Packaged nitrogen properties, supercritical at TEMP (t_crit 126.14 K).
-NITROGEN_PATH = (Path(__file__).resolve().parents[1] / 'data' / 'evaporator'
-                 / 'props_nitrogen.json')
+NITROGEN_PATH = (Path(__file__).resolve().parents[1] / 'PharmaPy' / 'data'
+                 / 'evaporator' / 'props_nitrogen.json')
 NITROGEN_FRACTION = 0.01  # [-], trace nitrogen in the feed
 # [-], each of the five database species in the nitrogen-bearing feed
 NITROGEN_FEED_REST = (1 - NITROGEN_FRACTION) / 5

@@ -1,7 +1,7 @@
 """Capturing and rerunning an IPOPT fit in a calibration record (#351).
 
 Scope: ``CalibrationRecord.from_estimation`` for ``method='IPOPT'``, which
-requires explicit ``bounds`` because ``optimize_fn`` does not store them,
+retains its explicit ``bounds`` declaration contract,
 records the effective options that cyipopt leaves in the copy of the
 options that ``optimize_fn`` passes to it and stores (bytes entries
 decoded, ``print_level`` injected by ``optimize_fn`` omitted; issue #476)
@@ -41,6 +41,7 @@ IPOPT_OPTIONS = {'tol': 1e-10, 'max_iter': 100}  # [-], [-]
 
 
 def test_ipopt_capture_requires_bounds_and_reruns():
+    """Only the limits used for the IPOPT fit can be recorded and replayed."""
     experiments = case.make_experiments()
     estimator = ParameterEstimation(case.decay, [case.SEED_RATE],
                                     experiments, name_params=['k'])
@@ -48,6 +49,8 @@ def test_ipopt_capture_requires_bounds_and_reruns():
                           bounds=[RATE_BOUNDS], verbose=False)
     with pytest.raises(ValueError, match="bounds is required for IPOPT"):
         case.capture(estimator, experiments)
+    with pytest.raises(ValueError, match='IPOPT bounds'):
+        case.capture(estimator, experiments, bounds=[ABOVE_SEED_BOUNDS])
     record = case.capture(estimator, experiments, bounds=[RATE_BOUNDS])
 
     assert record.solver.method == 'IPOPT'

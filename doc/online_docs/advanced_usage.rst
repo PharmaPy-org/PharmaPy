@@ -155,6 +155,20 @@ the restore failure is reported as a :code:`RuntimeWarning`, which is dropped
 when warnings are turned into errors. A keyboard interrupt aborts without the
 extra evaluation.
 
+Unsuccessful solver terminations and singular linear solves retain a NaN row
+at the original sample index; :code:`bootstrap_failures` gives each rejected
+row's zero-based :code:`sample_index` and diagnostic. Successful refits with
+undefined covariance retain their estimates. Other model and validation errors,
+including a custom optimizer returning nonfinite parameters, propagate unchanged.
+No failed sample is silently dropped or replaced with a last iterate.
+
+Fits retain a private copy of effective bounds in :code:`info_opt['bounds']`,
+in the optimizer's parameter order, units and input layout. Interval diagnostics
+and bootstrap refits reuse them, including IPOPT bounds passed separately from
+its solver options. This entry is None for unbounded fits and LM, which ignores
+bounds. :code:`CalibrationRecord.from_estimation` still requires explicit
+IPOPT bounds under its existing record-construction contract.
+
 :code:`StatsModule.ParallelProblem(estimator).run_fit(sample)` fits one given
 dataset the same way: :code:`sample` holds one array per experiment in the
 layout of one :code:`get_bootsamples` dataset, shape
@@ -271,6 +285,36 @@ returned meaningless values, including negative variances, and
 :code:`plot_correlation` drew an empty heatmap. The final inverse of
 :code:`levenberg_marquardt` is NaN instead of raising for a singular matrix.
 Well-conditioned covariances are unchanged.
+
+Symmetric confidence intervals warn after an unsuccessful fit, for zero local
+variance, or when they touch or cross a parameter bound even if the fitted point
+is interior. They remain untruncated: clipping would conceal unsupported
+boundary coverage. An unknown custom-optimizer status is not convergence or
+failure evidence. Zero residual variance does not prove parameter certainty.
+
+:code:`estimator.assess_information(parameter_scales, relative_tolerance,
+reference_jacobian=None)` checks the fitted weighted Jacobian's locally resolved
+directions. Supply positive physical scales in fitted-parameter order and units;
+the dimensionless tolerance should come from differentiation and integration
+refinement. An independently refined Jacobian, with the same parameter-by-
+residual shape and weighting, supplies an additional spectral error floor.
+Singular values below either resolution are unresolved. The returned
+:code:`resolved_rank`, :code:`full_rank` and
+:code:`derivative_refinement_checked` separate local information from derivative
+reliability. Full rank is neither structural identifiability nor calibrated
+confidence coverage. For example, with a fitted single concentration parameter
+in g/L, a 1 g/L physical scale and a refinement-supported tolerance::
+
+    report = estimator.assess_information([1.0], 1e-5)
+    print(report['resolved_rank'], report['derivative_refinement_checked'])
+
+Without a reference or with zero spectral norm, the relative derivative
+discrepancy is :code:`None`. If scaling exceeds floating-point range,
+rescale the model and its parameter units before assessing rank.
+Use :code:`assess_information` for rank at physical parameter scales, even
+with zero residual degrees of freedom. Use :code:`check_derivatives` to
+evaluate derivative accuracy and :code:`get_identifiability` for a full
+fit report with uncertainty estimates and column-scaled diagnostics.
 
 IPOPT fits report Ipopt's termination outcome in :code:`info`:
 :code:`success`, :code:`status`, :code:`message` and the iteration count
@@ -1088,7 +1132,11 @@ Washing inventory
 
 Displacement washing uses the attached cake's packing porosity for flow, adsorption, retained liquid, and effluent balances. The washing-unit diameter sets cross-sectional area and cake height; it does not imply repacking the cake at a different porosity. The dispersion correlation now implements the thick-cake branch for heights above 0.10 m: for :math:`Re\,Sc>1`, its convective contribution is :math:`1.75 Re\,Sc`, compared with :math:`55.5 (Re\,Sc)^{0.96}` at or below 0.10 m. The stagnant contribution remains :math:`1/\sqrt{2}`. Particle sizes are converted from micrometers to meters before evaluation. See :code:`DisplacementWashing.get_diffusivity` for the source equations and applicability assumptions.
 
-Deliquoring checks inferred removal against initial and retained species inventories. Only arithmetic-scale negative roundoff is clipped. A larger negative removal emits a warning, preserves signed :code:`liquid_removed_species` and removal history, sets :code:`removal_diagnostics_valid=False`, and returns NaN removal composition. The transport-conservation defect tracked in `issue 29 <https://github.com/PharmaPy-org/PharmaPy/issues/29>`_ is not repaired by those diagnostics; invalid removal data must not be used as a physical effluent stream.
+Deliquoring checks inferred removal against initial and retained species inventories. Only arithmetic-scale negative roundoff is clipped. A larger negative removal emits a warning, preserves signed :code:`liquid_removed_species` and removal history, sets :code:`removal_diagnostics_valid=False`, and returns NaN removal composition. Since `issue 29 <https://github.com/PharmaPy-org/PharmaPy/issues/29>`_, saturation and every species use the same face flux, so the species balance is conservative at each right-hand-side evaluation. The solver advances saturation and concentration rather than solute holdup, so the integrated inventories are conservative only to the solver tolerance; invalid removal data must not be used as a physical effluent stream.
+
+Deliquoring drainage now converges as the axial mesh is refined. :code:`DeliquoringStep` evaluates the reduced Darcy flux from the liquid-pressure gradient in z/height; earlier releases used the pressure difference between neighboring cells, which made the flux, and so the drainage rate in physical time, 1/:code:`num_nodes` of its value (`issue 273 <https://github.com/PharmaPy-org/PharmaPy/issues/273>`_). Results change for every mesh with more than one cell: a given :code:`runtime` [s] now drains what the earlier model drained in :code:`num_nodes` times that duration, so saturation, retained liquid and removed liquid from earlier releases are not reproduced. For a 6 mm cake at 5e4 Pa and 0.5 s, the mean saturation was 0.533 with 10 cells and 0.880 with 80; it is now 0.305 and 0.294. The scheme is first-order upwind, so refine :code:`num_nodes` until the saturation profile stops changing.
+
+Deliquoring integrates the duration it is given. :code:`DeliquoringStep.solve_unit` raises :code:`ValueError` for a :code:`runtime` that is negative, NaN, infinite or not one real number, before changing any state. A zero :code:`runtime` returns the initialized cake as one result row at 0 s, with no liquid removed and no solver call. Earlier releases replaced a zero, negative or very short duration (non-dimensional time below machine epsilon) with one unit of non-dimensional time, so such a call drained the cake for :code:`1 / theta_conv` seconds (`issue 292 <https://github.com/PharmaPy-org/PharmaPy/issues/292>`_). CVode returns only the initial row for a non-dimensional span below about 1e-14, so such a run also reports 0 s. The unit also raises :code:`ValueError` when the cake and liquid properties give a nonfinite or nonpositive :code:`theta_conv` [1/s].
 
 
 Dynamic distillation initialization

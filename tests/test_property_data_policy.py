@@ -41,6 +41,7 @@ absent species, which must agree exactly. Core lane, no solver.
 import copy
 import json
 import re
+import sys
 import warnings
 from pathlib import Path
 
@@ -73,8 +74,9 @@ CLOSED_FORM_RTOL = 1e-12  # [-]
 # Units: mw [g/mol], t_crit [K], rho_liq and rho_solid [kg/m**3], Antoine
 # p_vap A [-], B [K], C [K] of log10(p/[Pa]) = A - B/(T + C), henry_constant
 # [Pa] on a liquid mole-fraction basis, surf_tension [N/m]. "gas" is
-# nitrogen-like (Henry constant of data/evaporator/props_nitrogen.json) and
-# "gas_without_henry" oxygen-like; both are supercritical at VLE_TEMP.
+# nitrogen-like (Henry constant of
+# PharmaPy/data/evaporator/props_nitrogen.json) and "gas_without_henry"
+# oxygen-like; both are supercritical at VLE_TEMP.
 ANTOINE = {
     "solvent": (10.24, 1595.8, -46.7),
     "solute": (9.0, 3000.0, -50.0),
@@ -506,6 +508,69 @@ def test_present_species_without_liquid_density_raises(tmp_path):
         manager.getDensityMix(mass_frac=SOLUTE_PRESENT)
     with pytest.raises(MissingPropertyError, match=message):
         manager.getDensityPure()
+
+
+def _composition_checks(evaluate):
+    """Count the composition checks that one call runs.
+
+    Parameters
+    ----------
+    evaluate : callable
+        Takes no argument.
+
+    Returns
+    -------
+    int
+        Calls of ``_needed_by_weights``, which decides from a composition
+        which species need data.
+    """
+    counted = ThermoPhysicalManager._needed_by_weights.__code__
+    calls = 0
+
+    def count(frame, event, _):
+        nonlocal calls
+        calls += event == "call" and frame.f_code is counted
+
+    previous = sys.getprofile()
+    sys.setprofile(count)
+    try:
+        evaluate()
+    finally:
+        sys.setprofile(previous)
+
+    return calls
+
+
+@pytest.mark.parametrize("method", ["getDensityMix", "frac_to_conc"])
+def test_complete_density_data_skips_the_composition_check(tmp_path, method):
+    """Only a missing density makes the composition matter (issue #596).
+
+    The vessels evaluate the mixture density many times per right-hand-side
+    call, so the check is skipped where it cannot refuse anything.
+    """
+    complete = ThermoPhysicalManager(_write(tmp_path, LIQUID_DATABASE))
+    lacking = ThermoPhysicalManager(
+        _write(tmp_path, _without(LIQUID_DATABASE, "solute", "rho_liq"),
+               "gap.json"))
+
+    assert _composition_checks(
+        lambda: getattr(complete, method)(mass_frac=SOLUTE_PRESENT)) == 0
+    assert _composition_checks(
+        lambda: getattr(lacking, method)(mass_frac=SOLUTE_ABSENT)) == 1
+
+
+def test_density_edited_in_place_is_read_at_the_next_call(tmp_path):
+    """No verdict on the data is kept between calls (issue #596)."""
+    manager = ThermoPhysicalManager(_write(tmp_path, LIQUID_DATABASE))
+    before = manager.getDensityMix(mass_frac=SOLUTE_PRESENT)  # [kg/m**3]
+
+    manager.rho_liq[:] = 2.0 * np.asarray(manager.rho_liq)  # [kg/m**3]
+    assert manager.getDensityMix(mass_frac=SOLUTE_PRESENT) == pytest.approx(
+        2.0 * before, rel=CLOSED_FORM_RTOL)
+
+    manager.rho_liq[LIQUID_NAMES.index("solute")] = np.nan
+    with pytest.raises(MissingPropertyError, match=r"\['solute'\].*'rho_liq'"):
+        manager.getDensityMix(mass_frac=SOLUTE_PRESENT)
 
 
 def test_absent_species_needs_no_solid_density(tmp_path):
@@ -1079,7 +1144,7 @@ def test_metadata_keys_do_not_warn(tmp_path):
 
 
 @pytest.mark.parametrize("relative_path, expected", [
-    ("data/evaporator/props_nitrogen.json", []),
+    ("PharmaPy/data/evaporator/props_nitrogen.json", []),
     ("tests/Flowsheet/data/compound_database.json", []),
     ("tests/integration/data/pfr_test_pure_comp.json", []),
     ("workshop_data/Case_study_1/compounds_ziegler.json", []),

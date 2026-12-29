@@ -19,7 +19,7 @@ import numpy as np
 import pytest
 
 pytestmark = [pytest.mark.assimulo, pytest.mark.integration]
-pytest.importorskip('assimulo')
+assimulo = pytest.importorskip('assimulo')
 
 from PharmaPy.Kinetics import RxnKinetics
 from PharmaPy.ParamEstim import Experiment, Measurement
@@ -60,6 +60,22 @@ FD_NOISE_ATOL = 1e-5  # [mol/L*s]
 # the t = 0 replicates have zero rate sensitivity, so their deliberate
 # errors do not move it. 1e-6 1/s keeps a factor of four.
 FIT_ATOL = 1e-6  # [1/s]
+# Default CVode sensitivity error weights use atol / abs(pbar), with
+# pbar = abs(k). Thus k = 0.2 1/s converts 1e-6 mol/L to 5e-6 mol*s/L.
+# Allow ten local-error budgets for accumulated error over 0 <= k*t <= 2;
+# this is a test-budget assumption, not a global solver-error theorem.
+# |dc/dk| peaks at c_A0/(e*k) = 0.184 mol*s/L. The relative allowance is
+# independently dimensionless. The refinement test below checks this budget.
+DEFAULT_SOLVER_RTOL = 1e-6  # [-], Assimulo CVode default
+DEFAULT_SOLVER_ATOL = 1e-6  # [mol/L], Assimulo CVode default
+SENSITIVITY_ERROR_BUDGET = 10.0  # [-], accumulated/local-error allowance
+DEFAULT_SENSITIVITY_RTOL = SENSITIVITY_ERROR_BUDGET * DEFAULT_SOLVER_RTOL  # [-]
+DEFAULT_SENSITIVITY_ATOL = (
+    SENSITIVITY_ERROR_BUDGET * DEFAULT_SOLVER_ATOL / TRUE_RATE)  # [mol*s/L]
+# Verified native-reporting contracts: 3.4.3 omits indices 48 and 49 without
+# sensitivities; 3.8.0 includes all points. Sensitivities force continuous
+# reporting in BatchReactor on both versions. Unknown versions require review.
+DEFAULT_OUTPUT_OMISSIONS = {'3.4.3': (48, 49), '3.8.0': ()}
 # Requested grids and, by hand, the rows of the raw solver output that hold
 # them: CVode prepends t = 0 and merges repeated initial times.
 GRIDS = {
@@ -236,26 +252,96 @@ def test_multiscale_grids_keep_distinct_samples(grid, return_sens):
             np.testing.assert_array_equal(block, raw_block[raw_rows])
 
 
-def test_points_omitted_by_default_output_are_reported():
-    times = np.linspace(0.0, 10.0, 51)  # [s], 0.2 s spacing
-    reactor = _reactor(TRUE_RATE, return_sens=False)
-    params = reactor.Kinetics.concat_params()  # [1/s], [J/mol]
-    # With CVode's default tolerances and non-continuous output, the points
-    # 9.6 s and 9.8 s inside its last internal step are not reported.
-    with pytest.raises(ValueError, match=(
-            r"^Requested time 9\.600000000000001 s is absent from the reactor "
-            r"solution, which reports 49 times from 0\.0 s to 10\.0 s\. "
-            r"CVode's default \(non-continuous\) output can omit requested "
-            r"points inside its last internal step before the end time; pass "
-            r"run_args=\{'sundials_opts': \{'report_continuously': True\}\}")):
-        reactor.paramest_wrapper(params, times)
+@pytest.mark.parametrize('return_sens', [False, True])
+def test_points_omitted_by_default_output_are_reported(return_sens):
+    """Pin the observed CVode grids on the explicitly qualified versions.
 
-    profile = reactor.paramest_wrapper(
+    Parameters
+    ----------
+    return_sens : bool
+        Whether the real CVodes solve also returns rate sensitivities.
+
+    Notes
+    -----
+    Assimulo 3.4.3 on Python 3.9 (NumPy 1.26.4) omits 9.6 and 9.8 s
+    without sensitivities; 3.8.0 on Python 3.11 (NumPy 2.4.6) reports all
+    points. Both report all points with sensitivities. Keep version-independent
+    omission coverage in ``test_reactor_requested_rows_contract.py``.
+    """
+    times = np.linspace(0.0, 10.0, 51)  # [s], 0.2 s spacing
+    reactor = _reactor(TRUE_RATE, return_sens)
+    params = reactor.Kinetics.concat_params()  # [1/s], [J/mol]
+    raw = reactor.solve_unit(time_grid=times, verbose=False,
+                             eval_sens=return_sens)
+    reported = raw[0]  # [s], independent evidence from the real solver
+    version = assimulo.__version__
+    assert version in DEFAULT_OUTPUT_OMISSIONS, (
+        f"Qualify CVode requested-point reporting for Assimulo {version}")
+    omitted_rows = () if return_sens else DEFAULT_OUTPUT_OMISSIONS[version]
+    expected_reported = np.delete(times, omitted_rows)  # [s]
+    np.testing.assert_array_equal(reported, expected_reported)
+    missing = times[list(omitted_rows)]  # [s]
+    if missing.size:
+        with pytest.raises(ValueError) as error:
+            reactor.paramest_wrapper(params, times)
+        assert str(error.value).startswith(
+            f"Requested time {float(missing[0])!r} s is absent from the reactor "
+            f"solution, which reports {len(reported)} times from "
+            f"{float(reported[0])!r} s to {float(reported[-1])!r} s.")
+        assert "'report_continuously': True" in str(error.value)
+    else:
+        result = reactor.paramest_wrapper(params, times)
+        profile = result[0] if return_sens else result  # [mol/L]
+        np.testing.assert_allclose(
+            profile, _analytic(BASE_A, TRUE_RATE, times)[0],
+            rtol=DEFAULT_PROFILE_RTOL, atol=DEFAULT_PROFILE_ATOL)
+
+    result = reactor.paramest_wrapper(
         params, times,
         run_args={'sundials_opts': {'report_continuously': True}})
-    np.testing.assert_allclose(
-        profile, _analytic(BASE_A, TRUE_RATE, times)[0],
-        rtol=DEFAULT_PROFILE_RTOL, atol=DEFAULT_PROFILE_ATOL)
+    profile = result[0] if return_sens else result  # [mol/L]
+    expected, sensitivity = _analytic(BASE_A, TRUE_RATE, times)
+    np.testing.assert_allclose(profile, expected,
+                               rtol=DEFAULT_PROFILE_RTOL,
+                               atol=DEFAULT_PROFILE_ATOL)
+    if return_sens:
+        np.testing.assert_allclose(result[1][:, 0], sensitivity.T.ravel(),
+                                   rtol=DEFAULT_SENSITIVITY_RTOL,
+                                   atol=DEFAULT_SENSITIVITY_ATOL)
+
+
+def test_default_sensitivities_converge_under_tolerance_refinement():
+    """Check the sensitivity budget against the independent decay derivative.
+
+    Notes
+    -----
+    Refine absolute and relative solver tolerances by two decades twice.
+    The default, 1e-8 and 1e-10 solves stay above floating-point resolution;
+    each must meet the default absolute budget. Require at least one decade
+    of global-error reduction for each two-decade tightening of local-error
+    controls. This conservative convergence criterion does not assume a linear
+    global/local error relationship for an adaptive solver. It is a numerical
+    check of this analytic fixture, not a bound on nonlinear sensitivities.
+    """
+    times = np.linspace(0.0, 10.0, 51)  # [s], includes peak at t = 1/k
+    expected = _analytic(BASE_A, TRUE_RATE, times)[1].T.ravel()  # [mol*s/L]
+    errors = []  # [mol*s/L]
+    minimum_improvement = 10.0  # [-], one decade per two-decade tightening
+    for factor in (1.0, 1e-2, 1e-4):  # [-], successive two-decade refinements
+        reactor = _reactor(TRUE_RATE, return_sens=True)
+        options = {'report_continuously': True,
+                   'rtol': DEFAULT_SOLVER_RTOL * factor,
+                   'atol': DEFAULT_SOLVER_ATOL * factor}  # [-], [mol/L]
+        result = reactor.paramest_wrapper(
+            reactor.Kinetics.concat_params(), times,
+            run_args={'sundials_opts': options})
+        sensitivity = result[1][:, 0]  # [mol*s/L]
+        np.testing.assert_allclose(
+            sensitivity, expected, rtol=DEFAULT_SENSITIVITY_RTOL,
+            atol=DEFAULT_SENSITIVITY_ATOL)
+        errors.append(np.max(np.abs(sensitivity - expected)))
+    assert errors[1] < errors[0] / minimum_improvement
+    assert errors[2] < errors[1] / minimum_improvement
 
 
 def _experiments():

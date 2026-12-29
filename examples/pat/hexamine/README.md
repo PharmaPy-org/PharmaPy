@@ -196,9 +196,16 @@ measurements matter for nucleation, which this design does not address.
 | --- | --- | --- |
 | Temperature | Seeding at 38 or 40 C, cooling to 7 C (Table 2, Sec. 2.6) | Same |
 | Seed mass | 1 g sieved or milled, 3 g milled (Table 2) | 0.5 g, and 3 g of sieved seed, are design assumptions |
-| Cooling rate | Runs at 0.2 and 0.3 C/min. Circulator maximum 0.6 C/min, stated for cooling from 50 to 40 C (Sec. 3.5) | 0.15, 0.40 and 0.45 C/min are design assumptions; the paper gives no maximum near 7 C |
+| Cooling rate | Runs at 0.2 and 0.3 C/min. Circulator maximum 0.6 C/min, stated for cooling from 50 to 40 C (Sec. 3.5). Supersaturation-controlled runs in the same vessel cooled from 40 C to about 5 C at varying rates (Sec. 3.5, Fig. 10) | 0.15, 0.40 and 0.45 C/min are design choices, not rates of runs A-E; Fig. 10 shows the vessel reaching them |
 | Undercooling | Metastable zone of 5 to 10 C in the 500 mL vessel, unseeded, at 0.3 C/min (Secs. 2.4 and 3.1) | Compared with the lower end, 5 C |
 | Supersaturation | No numerical maximum in kg/kg | Runs A-E peak at 0.0036, 0.0034, 0.0028, 0.0039 and 0.0035 kg/kg in the digitized curves |
+
+The support for the added cooling rates comes from the vessel temperature curves of
+Figure 10, digitized for this check. In the fastest of those runs (Fig. 10e) the
+vessel cooled at 0.44 C/min on average from 37 to 7 C, and at 0.48 C/min from 15 to
+7 C. In the slowest (Fig. 10a) it cooled at about 0.12 to 0.17 C/min. These runs
+used 1 g of seed and a controlled, not linear, ramp. They show what the vessel can
+do, not how a run with 0.5 g of seed would behave.
 
 The largest measured supersaturation is 0.0039 kg/kg, in run D (0.0037 on the 5-min
 grid). `low_seed_fast_cool` is predicted well above it and is the only candidate
