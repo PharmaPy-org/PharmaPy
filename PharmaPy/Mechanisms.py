@@ -344,6 +344,37 @@ class MechanismView:
             *args,
             **kwargs,
         ):
+        """Return the mechanism's rates if its net rate is on this view's side.
+
+        Parameters
+        ----------
+        *args, **kwargs
+            Passed unchanged to the wrapped mechanism's
+            ``get_solver_state_rates``: the source and sink phases, their
+            ``connection``, the ``completed_state`` and the ``time`` [s].
+
+        Returns
+        -------
+        TransferResult
+            The wrapped mechanism's result when its ``net_mass_rate`` [kg/s]
+            is on this view's side of zero: zero or above for the forward
+            (crystallization) view, below zero for the reverse (dissolution)
+            view. Otherwise ``zero_out`` of it: no state rates, the same
+            ``aux``, and zero net mass and volume rates.
+
+        Notes
+        -----
+        A ``ReversibleTransferMechanism`` puts both views of one population
+        balance on two phase connections, and the vessel adds what each
+        returns, so only one view may keep a net rate of exactly zero. The
+        forward view keeps it, so the balance is counted once, as the
+        original ``method_of_moments`` of ``Crystallizers.py`` evaluates it
+        once. Zero is a common state, not only a boundary: nuclei born at
+        zero size carry no mass, so a moment or QMOM crystallizer with its
+        default ``rad`` = 0, started from zero moments, has a net mass rate
+        of exactly zero while it nucleates. When both views kept that
+        result, mu_0 grew at twice the nucleation rate.
+        """
 
         result = self.mechanism.get_solver_state_rates(
             *args,
@@ -355,7 +386,7 @@ class MechanismView:
                 return self.zero_out(result)
 
         else:
-            if result.net_mass_rate > 0:
+            if result.net_mass_rate >= 0:
                 return self.zero_out(result)
 
         return result
@@ -853,7 +884,8 @@ class PopulationBalanceMechanism(CrossPhaseTransferMechanism):
 
         return rates
 
-    def transfer_volume_rate(self, crystal_mass_rate, species_rates, liquid):
+    def transfer_volume_rate(self, crystal_mass_rate, species_rates, liquid,
+                             density=None):
         """Rate at which the transfer changes the slurry volume.
 
         Parameters
@@ -865,6 +897,9 @@ class PopulationBalanceMechanism(CrossPhaseTransferMechanism):
             ``(num_species,)``, as ``compute_species_transfer`` returns them.
         liquid : BasePhase
             Liquid the crystals are suspended in.
+        density : float, optional
+            Crystal density [kg/m**3], from a caller that has it already.
+            None reads ``self.density``.
 
         Returns
         -------
@@ -885,8 +920,10 @@ class PopulationBalanceMechanism(CrossPhaseTransferMechanism):
         """
         rates = np.asarray(species_rates, dtype=float)  # [kg/s] per species
         active = rates != 0.0
-        vol_rate_solid = crystal_mass_rate / self.density  # [m**3/s]
-        if not np.any(active):
+        if density is None:
+            density = self.density  # [kg/m**3]
+        vol_rate_solid = crystal_mass_rate / density  # [m**3/s]
+        if not active.any():
             return float(vol_rate_solid)
 
         rho_liquid_pure, _ = liquid.getDensityPure(
@@ -2122,8 +2159,9 @@ class OneDFVMMechanism(PopulationBalanceMechanism):
         # This is a rate per m3 of slurry; vol_slurry makes it extensive.
         dissol_int = dissol * self.compute_second_moment(csd_true)
 
+        density = self.density  # [kg/m**3]
         mass_transfer = (
-            self.density * self.kv
+            density * self.kv
             * (3 * (growth_int + dissol_int) + nucl_intensive * self.rad**3)
             * self.VOLUME_UNIT_FACTOR
             * vol_slurry
@@ -2153,7 +2191,7 @@ class OneDFVMMechanism(PopulationBalanceMechanism):
         # The transfer changes the slurry volume, which dilutes the
         # per-volume population; the vessel adds it to the flow terms.
         vol_rate = self.transfer_volume_rate(
-            mass_transfer, species_rates_out, liquid)  # [m**3/s]
+            mass_transfer, species_rates_out, liquid, density)  # [m**3/s]
         t0 = perf_counter()
         state_rates = {StateKey(self.solver_states[0].name,self.owning_phase): dcsd_dt} #if phaseref is a phase instead of a PhaseRef, the vessel will determine the phaseref
         # Species leave or enter the LIQUID, which is the connection's source
@@ -2740,8 +2778,9 @@ class MomentsPopulationBalance(PopulationBalanceMechanism):
         # Per m3 of slurry, then made extensive. mu_2 is micron**2 and
         # growth micron/s, so (1e-6)**3 converts to m3/s. The true moments
         # and the unscaled nucleation rate, not the conditioned state.
+        density = self.density  # [kg/m**3]
         mass_transfer = float(np.atleast_1d(
-            self.density * self.kv
+            density * self.kv
             * (3 * (growth * growth_integrals[2] + dissol * mu_true[2])
                + nucl_intensive * self.rad ** 3)
         )[0]) * (1e-6) ** 3 * vol_slurry
@@ -2752,7 +2791,7 @@ class MomentsPopulationBalance(PopulationBalanceMechanism):
         # The transfer changes the slurry volume, which dilutes the
         # per-volume moments; the vessel adds it to the flow terms.
         vol_rate = self.transfer_volume_rate(
-            mass_transfer, species_rates_out, liquid)  # [m**3/s]
+            mass_transfer, species_rates_out, liquid, density)  # [m**3/s]
 
         aux = {
             'supersat': supersat,

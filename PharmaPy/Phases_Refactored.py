@@ -421,11 +421,21 @@ class BasePhase(ThermoPhysicalManager):
 
     @overridable_property
     def mass_j(self):
-        
-        if self.mass is None:
+        """Mass of each species [kg] (or mass flow [kg/s] on streams).
+
+        Returns
+        -------
+        numpy.ndarray or None
+            ``mass * mass_frac``, shape ``(num_species,)``. ``None`` when
+            ``self.mass`` is ``None``.
+        """
+        # Read once: a population balance computes a solid's mass on access.
+        mass = self.mass  # [kg]
+
+        if mass is None:
             return None
 
-        return self.mass * self.mass_frac
+        return mass * self.mass_frac  # [kg]
 
 
     @mass_j.setter
@@ -708,10 +718,12 @@ class BasePhase(ThermoPhysicalManager):
             ``mass * 1000 / mw_av`` (issue #156). ``None`` when ``self.mass``
             is ``None``.
         """
-        if self.mass is None:
+        mass = self.mass  # [kg], read once as in mass_j
+
+        if mass is None:
             return None
 
-        return self.mass * GRAMS_PER_KG / self.mw_av  # [mol]
+        return mass * GRAMS_PER_KG / self.mw_av  # [mol]
 
 
     @moles.setter
@@ -730,9 +742,19 @@ class BasePhase(ThermoPhysicalManager):
 
     @overridable_property
     def vol(self):
-        if self.mass is None:
+        """Volume of the phase [m**3] (or volumetric flow [m**3/s] on streams).
+
+        Returns
+        -------
+        float, numpy.ndarray, or None
+            ``mass / density``. ``None`` when ``self.mass`` is ``None``.
+        """
+        mass = self.mass  # [kg], read once as in mass_j
+
+        if mass is None:
             return None
-        return self.mass/self.density
+
+        return mass / self.density  # [m**3]
 
 
     @vol.setter
