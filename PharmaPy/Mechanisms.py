@@ -344,6 +344,37 @@ class MechanismView:
             *args,
             **kwargs,
         ):
+        """Return the mechanism's rates if its net rate is on this view's side.
+
+        Parameters
+        ----------
+        *args, **kwargs
+            Passed unchanged to the wrapped mechanism's
+            ``get_solver_state_rates``: the source and sink phases, their
+            ``connection``, the ``completed_state`` and the ``time`` [s].
+
+        Returns
+        -------
+        TransferResult
+            The wrapped mechanism's result when its ``net_mass_rate`` [kg/s]
+            is on this view's side of zero: zero or above for the forward
+            (crystallization) view, below zero for the reverse (dissolution)
+            view. Otherwise ``zero_out`` of it: no state rates, the same
+            ``aux``, and zero net mass and volume rates.
+
+        Notes
+        -----
+        A ``ReversibleTransferMechanism`` puts both views of one population
+        balance on two phase connections, and the vessel adds what each
+        returns, so only one view may keep a net rate of exactly zero. The
+        forward view keeps it, so the balance is counted once, as the
+        original ``method_of_moments`` of ``Crystallizers.py`` evaluates it
+        once. Zero is a common state, not only a boundary: nuclei born at
+        zero size carry no mass, so a moment or QMOM crystallizer with its
+        default ``rad`` = 0, started from zero moments, has a net mass rate
+        of exactly zero while it nucleates. When both views kept that
+        result, mu_0 grew at twice the nucleation rate.
+        """
 
         result = self.mechanism.get_solver_state_rates(
             *args,
@@ -355,7 +386,7 @@ class MechanismView:
                 return self.zero_out(result)
 
         else:
-            if result.net_mass_rate > 0:
+            if result.net_mass_rate >= 0:
                 return self.zero_out(result)
 
         return result
