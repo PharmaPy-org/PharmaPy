@@ -1474,7 +1474,7 @@ class ThermoPhysicalManager:
 
         return rhoMass, rhoMole
 
-    def _inverse_densities(self, phase: str, needed: np.ndarray,
+    def _inverse_densities(self, phase: str, weights: np.ndarray,
                            reason: str) -> tuple:
         """Return pure specific volumes, zero for unneeded missing data.
 
@@ -1482,9 +1482,11 @@ class ThermoPhysicalManager:
         ----------
         phase : {'liquid', 'solid'}
             Phase whose pure densities are inverted.
-        needed : ndarray of bool
-            True for a species whose volume the result uses, shape
-            ``(num_species,)``.
+        weights : ndarray
+            Weights of the pure volumes in the result [any basis, or a
+            boolean mask], shape ``(num_species,)`` or
+            ``(num_rows, num_species)``. A species whose weight is nonzero in
+            some row needs a density.
         reason : str
             Clause completing "Species [...] <reason> needs <property>".
 
@@ -1510,15 +1512,30 @@ class ThermoPhysicalManager:
         arrays, so a weighted sum in which its weight is zero stays exact
         instead of becoming NaN times zero. That zero is a placeholder, not a
         specific volume.
+
+        The weights only decide whether a missing density is refused, so with
+        complete data they are not looked at. The vessels ask for a mixture
+        density up to about 50 times per right-hand-side evaluation
+        (issue #596). The data itself is read on every call, because it may
+        have been edited in place since the last one.
         """
         prop_name = self._validate_density_phase(phase)
         rho_mass = self._scalar_values(prop_name)  # [kg/m**3]
-        missing = self._check_species_rows(
-            prop_name, rho_mass, np.arange(len(rho_mass)), needed, reason)
-        rho_mole = rho_mass / self.mw  # [kmol/m**3]
+        has_gaps = np.isnan(rho_mass).any()
 
-        inv_mass = np.where(missing, 0.0, 1 / rho_mass)  # [m**3/kg]
-        inv_mole = np.where(missing, 0.0, 1 / rho_mole)  # [m**3/kmol]
+        if has_gaps:
+            num_species = len(rho_mass)
+            missing = self._check_species_rows(
+                prop_name, rho_mass, np.arange(num_species),
+                self._needed_by_weights(weights, num_species), reason)
+
+        rho_mole = rho_mass / self.mw  # [kmol/m**3]
+        inv_mass = 1 / rho_mass  # [m**3/kg]
+        inv_mole = 1 / rho_mole  # [m**3/kmol]
+
+        if has_gaps:
+            inv_mass = np.where(missing, 0.0, inv_mass)  # [m**3/kg]
+            inv_mole = np.where(missing, 0.0, inv_mole)  # [m**3/kmol]
 
         return inv_mass, inv_mole
 
@@ -1616,15 +1633,14 @@ class ThermoPhysicalManager:
             frac = mole_frac  # [-]
 
         if weights is None:
-            needed = self._needed_by_weights(frac, self.num_species)
+            weights = frac
             reason = 'carry a nonzero fraction, so the mixture density'
         else:
             weights = self._validate_weights_shape(
                 weights, frac, 'mass_frac' if basis == 'mass' else 'mole_frac')
-            needed = self._needed_by_weights(weights, self.num_species)
             reason = 'carry a nonzero weight, so the mixture density'
         inv_mass, inv_mole = self._inverse_densities(
-            phase, needed, reason)  # [m**3/kg], [m**3/kmol]
+            phase, weights, reason)  # [m**3/kg], [m**3/kmol]
 
         if basis == 'mass':
             rhoMix = 1 / np.dot(mass_frac, inv_mass)  # [kg/m**3]
@@ -2005,7 +2021,7 @@ class ThermoPhysicalManager:
             mass_frac = np.asarray(mass_frac, dtype=float)  # [-]
             frac = mass_frac  # [-]
         invMass, invMole = self._inverse_densities(
-            'liquid', self._needed_by_weights(frac, self.num_species),
+            'liquid', frac,
             'carry a nonzero fraction, so their concentration')  # [m**3/kg], [m**3/kmol]
         if mass_frac is None:
             if mole_frac.ndim == 1:
