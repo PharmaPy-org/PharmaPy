@@ -7,7 +7,8 @@ star-import ``DataClasses``, which has no ``__all__``, so the star import
 rebinds their ``np`` to whatever ``DataClasses`` binds, after their own
 import. Checking those modules catches a ``DataClasses`` that goes back to
 ``import numpy as np``. A new module on the path joins
-``RIGHT_HAND_SIDE_MODULES``.
+``RIGHT_HAND_SIDE_MODULES``; a package is listed by the modules that hold
+its code, since its ``__init__`` only re-exports them.
 
 Importing these modules must not import JAX: ``xp`` only recognizes a tracer
 once something else has imported JAX. That check runs in a child process,
@@ -34,7 +35,13 @@ RIGHT_HAND_SIDE_MODULES = (
     "PharmaPy.ConcurrentVessel",
     "PharmaPy.DataClasses",
     "PharmaPy.Kinetics",
-    "PharmaPy.Mechanisms",
+    "PharmaPy.Mechanisms.Base",
+    "PharmaPy.Mechanisms.Crystallization.FVM",
+    "PharmaPy.Mechanisms.Crystallization.Kernels",
+    "PharmaPy.Mechanisms.Crystallization.Moments",
+    "PharmaPy.Mechanisms.Crystallization.PopulationBalance",
+    "PharmaPy.Mechanisms.Crystallization.QMOM",
+    "PharmaPy.Mechanisms.Reactions",
     "PharmaPy.MixedPhases_Refactored",
     "PharmaPy.MultiPhaseVessel",
     "PharmaPy.Phases_Refactored",
