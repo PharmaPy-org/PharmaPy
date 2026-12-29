@@ -2038,24 +2038,11 @@ class BasePhase(ThermoPhysicalManager):
         if mass:
             phase.mass = float(mass)
 
-        candidates = (mech.OneDFVMMechanism, mech.MomentsPopulationBalance)
+        built = mech.mechanism_from_legacy_phase(legacy_phase, phase,
+                                                 **mechanism_kwargs)
 
-        for candidate in candidates:
-
-            if not candidate.claims_legacy_phase(legacy_phase):
-                continue
-
-            built = candidate.from_legacy_phase(legacy_phase, phase,
-                                                **mechanism_kwargs)
-
-            if built is None:
-                raise NotImplementedError(
-                    f"{candidate.__name__} claims this {name} but could not "
-                    "rebuild itself from it"
-                )
-
+        if built is not None:
             phase.mechanisms = built
-            break
 
         return phase
 

@@ -722,6 +722,24 @@ def test_a_link_carrying_a_qmom_population_is_refused(source_cls, sink_cls,
         ConcurrentVessel(members, [StreamLink('U01', 'U02', inlet=0)])
 
 
+class _UnlinkedMoments(MomentsPopulationBalance):
+    """Moments that declare, as QMOM does, that they cannot cross a link."""
+
+    refuses_linked_crystals = True
+
+
+@pytest.mark.unit
+def test_a_link_is_refused_by_what_the_mechanism_declares():
+    """The vessel asks the mechanism; it does not test for a class."""
+    members = {'U01': _moment_crystallizer(MomentsPopulationBalance),
+               'U02': _moment_crystallizer(_UnlinkedMoments)}
+
+    with pytest.raises(PharmaPyNonImplementedError,
+                       match=r"into U02, which carries its crystals with "
+                             r"_UnlinkedMoments"):
+        ConcurrentVessel(members, [StreamLink('U01', 'U02', inlet=0)])
+
+
 @pytest.mark.unit
 def test_a_liquid_link_into_a_qmom_crystallizer_is_accepted():
     """A reactor's outlet carries no population, as any liquid feed."""
