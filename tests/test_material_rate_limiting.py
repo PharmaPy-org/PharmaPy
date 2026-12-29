@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from functools import partial
 
 from PharmaPy.DataClasses import (IntraPhaseProcess, MaterialContributionBuffer,
                                   PhaseConnection, PhaseMapping, PhaseRef, ResolvedPhaseTransfer,
@@ -406,7 +407,7 @@ def limit(unit, state, buffer, dt=1.):
     return unit.apply_rate_scaling(buffer, state, dt)
 
 
-def stop_before_depletion(time, state, unit) -> float:
+def stop_before_depletion(time, state, unit, *, threshold=1e-6) -> float:
     """Locate a terminal surface just above exhaustion.
 
     Parameters
@@ -417,13 +418,15 @@ def stop_before_depletion(time, state, unit) -> float:
         Completed species inventories [kg].
     unit : MultiPhaseVessel
         Vessel supplying the event.
+    threshold : float, optional
+        Stop inventory [kg], by default one part per million of 1 kg.
 
     Returns
     -------
     float
-        Mass [kg] above one part per million of the initial kilogram.
+        Mass [kg] above the stop inventory.
     """
-    return state[StateKey('mass_j', PhaseRef('liquid', 0))][0] - 1e-6
+    return state[StateKey('mass_j', PhaseRef('liquid', 0))][0] - threshold
 
 
 def test_no_depletion_and_bypass_leave_all_rates_unchanged():
@@ -656,7 +659,7 @@ def test_independent_transfers_keep_their_own_material_and_heat_factors():
     assert energy["crossphase"] == pytest.approx(225.)
 
 
-@pytest.mark.parametrize("available", [0., .25])
+@pytest.mark.parametrize("available", [0., 1e-17, .25])
 @pytest.mark.parametrize("temperature_difference", [0., 10.])
 def test_outlet_species_volume_composition_and_energy_stay_consistent(available, temperature_difference):
     """Check limited outflow and its relative sensible-heat contribution.
@@ -683,7 +686,7 @@ def test_outlet_species_volume_composition_and_energy_stay_consistent(available,
     buffer.aux[buffer.OUTLET].append(transfer)
     buffer.contributions[buffer.OUTLET] = -transfer.species_flow
     limit(unit, state, buffer)
-    np.testing.assert_allclose(-buffer.contributions[buffer.OUTLET], stream.mass_j_flow)
+    np.testing.assert_allclose(-buffer.contributions[buffer.OUTLET], stream.mass_j_flow, atol=0.)
     np.testing.assert_allclose(transfer.species_flow, stream.mass_j_flow)
     np.testing.assert_allclose(stream.mass_frac, [.25] * 4)
     assert transfer.vol_flow == pytest.approx(original_volume * available)
@@ -993,6 +996,35 @@ def test_terminal_surface_precedes_empty_pool(backend, step):
     assert states[-1, 0] == pytest.approx(1e-6, rel=0., abs=1e-12)
 
 
+@pytest.mark.assimulo
+@pytest.mark.integration
+@pytest.mark.parametrize('threshold, direction', [(0., -1), (0., 1), (-.1, -1), (-5e-13, -1)])
+def test_cvode_terminal_inventory_crossing(threshold, direction):
+    """Only a falling zero root may terminate the constant drain at exhaustion.
+
+    Parameters
+    ----------
+    threshold : float
+        Stop mass [kg]. Both a 10% deficit and half the absolute error
+        budget below zero are deliberately infeasible.
+    direction : int
+        Signed crossing direction [-].
+    """
+    pytest.importorskip('assimulo')
+    unit, _ = power_vessel(0, 1., .5, 1e-8)  # [kg], [s], [-], first step halves the charge
+    stop = partial(stop_before_depletion, threshold=threshold)
+    unit.state_event_list = [StateEvent('stop', stop, direction, True)]
+    grid = [0., 2.]  # [s], twice the analytical depletion time
+    if direction > 0 or threshold < 0.:
+        with pytest.raises(RuntimeError, match='Inventory depletion'):
+            unit.solve_unit(time_grid=grid, verbose=False)
+        return
+    times, states = unit.solve_unit(time_grid=grid, verbose=False)
+    # At 1 kg/s the specified 1e-12 kg absolute budget also gives 1e-12 s.
+    assert times[-1] == pytest.approx(1., rel=0., abs=1e-12)
+    np.testing.assert_allclose(states[-1, :2], [0., 1.], rtol=0., atol=1e-12)
+
+
 def test_wrong_direction_terminal_event_cannot_excuse_overdraft():
     """A rising event cannot stop a falling inventory."""
     unit, _ = power_vessel(0, 1., .1, 1e-8, ScipyBackend)
@@ -1155,3 +1187,139 @@ def test_solver_respects_terminal_direction(backend, direction):
     # Unit sink rate maps the configured absolute mass tolerance to 1e-12 s.
     assert times[-1] == pytest.approx(expected, rel=0., abs=1e-12)
     assert states[-1, 0] == pytest.approx(1.5e-6 - expected, rel=0., abs=1e-12)
+
+
+# Solver trials may cross the domain before an accepted state does.
+@pytest.mark.parametrize('method,order,end', [
+    ('RK45', .5, 1.99), ('BDF', .5, 1.9999),
+    ('BDF', 2, 1e6), ('Radau', 2, 1e6), ('RK45', 2, 1e6)])
+def test_automatic_step_recovery(method, order, end):
+    """Approach extinction or the quadratic tail without imposing a step.
+
+    Parameters
+    ----------
+    method : str
+        SciPy integration method.
+    order : float
+        Power-law exponent [-].
+    end : float
+        Endpoint [s] just before extinction or deep in the asymptotic tail.
+    """
+    unit, _ = power_vessel(order, 1., None, 1e-8, ScipyBackend)
+    unit.integrator = ScipyBackend(method=method)
+    _, states = unit.solve_unit(time_grid=[0., end], verbose=False)
+    expected = (1. - end / 2.)**2 if order == .5 else 1. / (1. + end)  # [kg]
+    # Default SciPy error scales for these small terminal masses.
+    assert states[-1, 0] == pytest.approx(expected, abs=1e-6, rel=1e-3)
+    np.testing.assert_allclose(states.sum(axis=1), 2., rtol=0., atol=1e-12)
+
+
+class ReversingSink(Conversion):
+    """Drain for one second then refill, hiding an overdraft between reports."""
+
+    def get_solver_state_rates(self, process, time, **kwargs):
+        """Return the prescribed conservative transfer.
+
+        Parameters
+        ----------
+        process : IntraPhaseProcess
+            Native phase owner.
+        time : float
+            Integration time [s].
+        **kwargs : dict
+            Other native arguments.
+
+        Returns
+        -------
+        TransferResult
+            Species rates [kg/s] with zero total rate.
+        """
+        rate = -1. if time < 1. else 2.  # [kg/s], switch after 1 s
+        key = StateKey('mass_j', process.phaseref)
+        return TransferResult({key: np.array([rate, -rate, 0., 0.])}, {}, 0.)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("method, charge, steps", [
+    ("RK45", 1., None), ("RK45", .1, 4), ("Radau", 2., None),
+    ("Radau", 1e-5, None), ("BDF", 1e-5, 4), ("LSODA", .1, 4)])
+def test_sparse_grid_distinguishes_exhaustion_from_overdraft(method, charge, steps):
+    """A unit sink stops at exhaustion even when a step lands on the root.
+
+    Parameters
+    ----------
+    method : str
+        SciPy integrator.
+    charge : float
+        Initial reactant mass [kg] spanning trace and bulk inventories.
+    steps : int or None
+        Equal subdivisions of the depletion time, or automatic steps.
+    """
+    rate = 1.  # [kg/s], zero-order power_vessel fixture
+    stop = charge / rate  # [s]
+    unit, _ = power_vessel(0, charge, None, 1e-8, ScipyBackend)
+    options = {} if steps is None else {'max_step': stop / steps}  # [s]
+    unit.integrator = ScipyBackend(options, method=method)
+    unit.state_event_list = [StateEvent('stop', partial(stop_before_depletion, threshold=0.), -1, True)]
+    # The middle request lies between steps. The last request is beyond exhaustion.
+    grid = np.array([0., stop / 3., 2. * stop])  # [s]
+    times, states = unit.solve_unit(time_grid=grid, verbose=False)
+    np.testing.assert_array_equal(times[:-1], grid[:-1])
+    # Brent's absolute and relative time resolutions in solve_event_equation.
+    resolution = 4 * np.finfo(float).eps * (1. + stop)  # [s]
+    assert times[-1] == pytest.approx(stop, abs=resolution, rel=0.)
+    np.testing.assert_allclose(states[:, 0], [charge, 2. * charge / 3., 0.],
+                               atol=rate * resolution, rtol=0.)
+    np.testing.assert_allclose(states[:, :2].sum(axis=1), charge, atol=rate * resolution, rtol=0.)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("runtime", [False, True])
+def test_root_on_step_boundary_is_reported_once(runtime):
+    """A 0.1 kg charge drains in four equal steps at 1 kg/s.
+
+    Parameters
+    ----------
+    runtime : bool
+        Return native step times or request the exact terminal row.
+    """
+    unit, _ = power_vessel(0, .1, None, 1e-8, ScipyBackend)
+    unit.integrator = ScipyBackend({'max_step': .025}, method='RK45')  # [s], quarter of drain time
+    unit.state_event_list = [StateEvent('stop', partial(stop_before_depletion, threshold=0.), -1, True)]
+    request = {'runtime': .2} if runtime else {'time_grid': [0., .1, .2]}  # [s], twice drain time
+    times, states = unit.solve_unit(**request, verbose=False)
+    assert np.all(np.diff(times) > 0.)
+    assert times[-1] == pytest.approx(.1, rel=0., abs=1e-12)  # [s], original analytical stop budget
+    assert states[-1, 0] == pytest.approx(0., abs=1e-12)  # [kg], unit sink over the same budget
+
+
+def test_negative_target_cannot_excuse_an_overdraft():
+    """A stop below zero is infeasible even inside the root time uncertainty."""
+    unit, _ = power_vessel(0, 2., None, 1e-8, ScipyBackend)
+    unit.integrator = ScipyBackend(method='Radau')
+    threshold = -2 * np.spacing(2.)  # [kg], just beyond one spacing at the initial charge
+    unit.state_event_list = [StateEvent('late', partial(stop_before_depletion, threshold=threshold), -1, True)]
+    with pytest.raises(RuntimeError, match='Inventory depletion'):
+        unit.solve_unit(time_grid=[0., 4.], verbose=False)  # [s], spans the 2 s exhaustion time
+
+
+@pytest.mark.parametrize("backend", [
+    ScipyBackend, pytest.param(AssimuloBackend, marks=pytest.mark.assimulo)])
+def test_sparse_grid_detects_interior_overdraft(backend):
+    """An unrelated terminal event cannot authorize a half-kilogram overdraft.
+
+    Parameters
+    ----------
+    backend : type
+        Adaptive solver checking the accepted steps between reports.
+    """
+    if backend is AssimuloBackend:
+        pytest.importorskip('assimulo')
+    unit, _ = power_vessel(0, .5, None, 1e-8, ScipyBackend)
+    unit.Phases[0].updatePhase(mass=3., mass_frac=[1/6, .5, 0., 1/3])  # [kg], [-], ample B
+    unit.intraphase_processes = [IntraPhaseProcess(PhaseRef('liquid', 0), ReversingSink())]
+    unit.integrator = (ScipyBackend({'max_step': .05}, method='RK45') if backend is ScipyBackend
+                       else AssimuloBackend({'maxh': .05}))  # [s], resolve switch
+    unit.state_event_list = [StateEvent('unused', partial(stop_before_depletion, threshold=10.), 1, True)]
+    with pytest.raises(RuntimeError, match='Inventory depletion'):
+        unit.solve_unit(time_grid=[0., 2.], verbose=False)
