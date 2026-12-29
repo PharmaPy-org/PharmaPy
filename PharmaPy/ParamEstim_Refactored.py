@@ -38,6 +38,7 @@ One reactor per temperature, B and C measured::
 holds ``Measurement`` objects for a model function; this one holds a unit.
 """
 
+import contextlib
 import time as clock
 
 import numpy as np
@@ -604,22 +605,37 @@ class ParameterEstimation:
         The fitted values are left assigned to every experiment's unit, and
         each unit is solved at them again with sensitivities, because the
         optimizer's last solve may have been a step it rejected.
+
+        Between the optimizer's solves only the declared parameters change,
+        so a compiled model (``JaxAssimuloBackend``, ``CasadiBackend``) is
+        compared with its unit at the unit's first solve of the estimation
+        only (``compared_once``), not before every solve. A number changed
+        before ``estimate`` is still found then.
         """
-        tic = clock.perf_counter()  # [s]
+        backends = {id(experiment.unit.integrator): experiment.unit.integrator
+                    for experiment in self.experiments}
 
-        result = self.estimation.optimize_fn(optim_options=optim_options,
-                                             method=method, verbose=verbose)
+        with contextlib.ExitStack() as stack:
+            for backend in backends.values():
+                if hasattr(backend, 'compared_once'):
+                    stack.enter_context(backend.compared_once())
 
-        self.seconds = clock.perf_counter() - tic  # [s]
+            tic = clock.perf_counter()  # [s]
 
-        if verbose:
-            print(f"Optimization time: {self.seconds:.2e} s.")
+            result = self.estimation.optimize_fn(optim_options=optim_options,
+                                                 method=method,
+                                                 verbose=verbose)
 
-        fitted = self.estimation.reconstruct_params(
-            self.estimation.params_convg)
+            self.seconds = clock.perf_counter() - tic  # [s]
 
-        for experiment in self.experiments:
-            experiment.solve(fitted)
+            if verbose:
+                print(f"Optimization time: {self.seconds:.2e} s.")
+
+            fitted = self.estimation.reconstruct_params(
+                self.estimation.params_convg)
+
+            for experiment in self.experiments:
+                experiment.solve(fitted)
 
         return result
 
