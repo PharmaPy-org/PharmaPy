@@ -593,7 +593,8 @@ def test_each_experiment_compiles_once():
     model is compiled at its first solve, the synthetic one, and every
     iterate after it only assigns the new values, as declared parameters.
     The constants are recovered, so each experiment was solved at its own
-    temperature with the values given to it."""
+    temperature with the values given to it. Each model is compared with
+    its unit once in the estimation, at its first solve."""
     experiments, truths = zip(*(
         synthetic(reactor(jax_assimulo(REACTOR_SOLVER), temp), REACTOR_GRID,
                   ("mole_conc_liquid0", ["A", "C", "D"]), REACTOR_START)
@@ -606,6 +607,10 @@ def test_each_experiment_compiles_once():
     assert params == pytest.approx(truths[0][:2], rel=RECOVERY_RTOL)
     assert len(estimation.objfun_iter) > 2
     assert [experiment.unit.integrator.compilations
+            for experiment in experiments] == [1, 1]
+
+    # Compared with its unit at the first solve of the estimation only.
+    assert [experiment.unit.integrator.statistics["undeclared_checks"]
             for experiment in experiments] == [1, 1]
 
 

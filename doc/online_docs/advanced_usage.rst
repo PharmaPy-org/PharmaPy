@@ -1301,6 +1301,18 @@ compiles again. A loop that declares everything it changes can leave the
 comparison out with :code:`JaxAssimuloBackend(check_undeclared=False)`, or
 :code:`reactor.integrator.check_undeclared = False`. A change of any other
 number, or an object replaced on the unit, is then ignored without a warning.
+The comparison costs some 35 evaluations of the unit, several milliseconds
+for a reactor. A loop that declares what it changes can also compare once,
+at its first solve, and trust the model for the rest:
+
+.. code-block:: python
+
+    with reactor.integrator.compared_once():
+        for flow in flows:
+            ...  # solves that change declared numbers only
+
+A number changed before the block is found at its first solve; one changed
+inside it is ignored, as with :code:`check_undeclared=False`.
 :code:`reactor.integrator.invalidate()` makes the next solve compile again,
 from the initial state.
 
@@ -1637,9 +1649,10 @@ regions and bootstrap methods.
 then only takes the new values, as declared parameters:
 :code:`reactor.integrator.compilations` is still 1 after the whole
 estimation, and the sensitivities are exact. An estimation changes
-declared numbers only, so :code:`JaxAssimuloBackend(check_undeclared=False)`
-may leave out the comparison with the unit before each solve, about a
-sixth of the time of the example. :code:`CasadiBackend` works the same
+declared numbers only, so it compares each unit's compiled model with the
+unit at the unit's first solve and trusts it for the rest of the fit
+(:code:`compared_once`); a number changed before :code:`estimate` is still
+found. :code:`CasadiBackend` works the same
 way: one compilation per unit, and CasADi's integrator for the
 sensitivities is built at the first iterate and then takes each iterate's
 values as its input. Its solves cost about what they cost on

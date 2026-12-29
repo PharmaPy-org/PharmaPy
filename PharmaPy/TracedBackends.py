@@ -25,7 +25,9 @@ compiling takes about a second and a call takes well under a millisecond.
 - Every other number the right-hand side reads is frozen when the model is
   compiled. ``TracedModel.reusable_for`` compares the compiled model with the
   unit before each solve, and compiles again with a warning if one has
-  changed. ``check_undeclared=False`` on a backend leaves the comparison out.
+  changed. ``check_undeclared=False`` on a backend leaves the comparison out,
+  and inside the backend's ``compared_once()``, as during
+  ``ParameterEstimation.estimate``, only the first solve is compared.
 
 Sensitivities
 -------------
@@ -38,6 +40,7 @@ JAX and CasADi are optional. They are imported when a backend is built or a
 model is compiled, not when this module is imported.
 """
 
+import contextlib
 import warnings
 from time import perf_counter
 
@@ -2612,7 +2615,8 @@ class _CompiledModelBackend:
     check_undeclared : bool, optional
         Compare the compiled model with the unit before every solve after the
         first, to find a changed number that was not declared. Default True.
-        May also be set between solves.
+        May also be set between solves. Inside ``compared_once()`` only the
+        first solve of the block is compared.
     allow_hidden_state : bool, optional
         Compile a unit that keeps or changes state where the compiled model
         cannot see it, instead of refusing it: one whose rates depend on
@@ -2695,10 +2699,52 @@ class _CompiledModelBackend:
         self._stale = False
         # Comparisons made during solves, and those that found a difference.
         self._guards = {'checks': 0, 'differences': 0}
+        # Comparisons made before solves (check_undeclared).
+        self._undeclared_checks = 0
+        # Inside compared_once, and whether its first solve has been compared.
+        self._compare_once = False
+        self._compared = False
         # The Jacobians of the last solve (``_count_jacobians``).
         self._jacobians = {}
         # The boundary just found was an event, not a re-arm (JaxBackend).
         self._handled = False
+
+    @contextlib.contextmanager
+    def compared_once(self):
+        """
+        Compare the compiled model with the unit at the first solve only.
+
+        For a loop of solves between which only the declared parameters
+        change, such as ``ParameterEstimation.estimate`` or a control loop
+        that declares what it sets: the first solve inside the block is
+        compared as always (``check_undeclared``), and the others trust the
+        model. Leaving the block restores the comparison before every solve.
+
+        Yields
+        ------
+        _CompiledModelBackend
+            This backend.
+
+        Warnings
+        --------
+        A number changed before the block is found at its first solve. One
+        changed inside it, by anything other than the declared parameters,
+        is not: the solves give the answer for the old value without a
+        warning, as with ``check_undeclared=False``.
+
+        Notes
+        -----
+        The comparison costs some 35 evaluations of the unit's own
+        right-hand side, several milliseconds for a reactor; a short solve of
+        a compiled model can cost less.
+        """
+        saved = self._compare_once, self._compared
+        self._compare_once, self._compared = True, False
+
+        try:
+            yield self
+        finally:
+            self._compare_once, self._compared = saved
 
     def _refuse_unsupported(self, unit, eval_sens, jac_v_prod):
         """
@@ -2928,7 +2974,8 @@ class _CompiledModelBackend:
         -----
         Every solve passes here. After the first it reads the declared
         numbers again and, with ``check_undeclared``, compares the model with
-        the unit. A model a guard found out of date during the last solve is
+        the unit, inside ``compared_once`` at the block's first solve only.
+        A model a guard found out of date during the last solve is
         compiled again. With ``allow_hidden_state`` the end of the
         solve is guarded (``_guard``).
         """
@@ -2943,15 +2990,20 @@ class _CompiledModelBackend:
                 self.parameters, end_time,
                 self.model.allow_hidden_state)
         elif not self._fresh:
+            check = self.check_undeclared and not (self._compare_once
+                                                   and self._compared)
+            self._undeclared_checks += bool(check)
             model = self.model.reusable_for(
                 unit, unit.elapsed_time, unit.create_solver_init_states(),
-                self.parameters, end_time, check=self.check_undeclared)
+                self.parameters, end_time, check=check)
         else:
             model = self.model
 
         self.compilations += model is not self.model
         self.model = model
         self._fresh = self._stale = False
+        # Compared now, or when the model was compiled for this solve.
+        self._compared = True
         before = (model.counts['jac'], model.patched_columns)
 
         time, states = super().fast_solve(unit, runtime=runtime,
@@ -3072,9 +3124,10 @@ class _CompiledModelBackend:
             solve: ``jacobian_evaluations`` of the compiled Jacobian,
             ``jacobian_columns`` evaluated and ``patched_columns``, those that
             were difference quotients (``TracedModel.jac``). Since the
-            backend was built: ``hidden_state_guards``, the comparisons made
-            during solves, and ``hidden_state_differences``, those that found a
-            difference.
+            backend was built: ``undeclared_checks``, the comparisons made
+            before solves (``check_undeclared``); ``hidden_state_guards``,
+            those made during solves; and ``hidden_state_differences``, those
+            that found a difference.
         """
         try:
             counters = dict(super().statistics)
@@ -3082,7 +3135,8 @@ class _CompiledModelBackend:
             counters = {}
 
         counters.update(self._jacobians)
-        counters.update(hidden_state_guards=self._guards['checks'],
+        counters.update(undeclared_checks=self._undeclared_checks,
+                        hidden_state_guards=self._guards['checks'],
                         hidden_state_differences=self._guards['differences'])
 
         return counters

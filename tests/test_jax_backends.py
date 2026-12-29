@@ -417,6 +417,48 @@ def test_an_undeclared_change_is_found_or_ignored(backends):
     assert unit.integrator.compilations == 2
 
 
+@pytest.mark.parametrize("backends", BACKENDS)
+def test_compared_once_compares_the_first_solve_of_the_block(backends):
+    """A change before the block is found, one inside it is not, and leaving
+    the block restores the comparison before every solve."""
+    require_assimulo(backends)
+    _, child = backends
+    unit = forms.reactor()
+    unit.integrator = child(OPTIONS)
+    solve(unit, runtime=STEP)
+    backend = unit.integrator
+
+    declared.scaled_kinetics(unit, 1.02)
+    unit.reset()
+
+    with backend.compared_once():
+        with pytest.warns(RuntimeWarning, match="changed since"):
+            solve(unit, runtime=STEP)
+
+        assert backend.compilations == 2
+        unit.reset()
+        _, inside = solve(unit, runtime=STEP)
+
+        declared.scaled_kinetics(unit, 1.02)
+        unit.reset()
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            _, ignored = solve(unit, runtime=STEP)
+
+    assert backend.compilations == 2
+    assert backend.statistics["undeclared_checks"] == 1
+    assert_same_states(unit, ignored[-1], inside[-1])
+
+    unit.reset()
+
+    with pytest.warns(RuntimeWarning, match="changed since"):
+        solve(unit, runtime=STEP)
+
+    assert backend.compilations == 3
+    assert backend.statistics["undeclared_checks"] == 2
+
+
 def test_the_defaults():
     """LSODA, as default_integrator chooses without Assimulo; check on."""
     assert JaxBackend().method == "LSODA"
