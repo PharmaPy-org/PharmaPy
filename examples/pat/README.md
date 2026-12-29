@@ -74,7 +74,10 @@ product size distribution all reported (Leeming et al. 2023, open access, CC BY 
 refactored crystallizer with `ParameterEstimation`, and shows step by step what a
 measured crystal size adds to a concentration curve. `hexamine_m6.py` wraps that case
 in the shared WP1 calibration-record, replay, derivative/refinement check, profile
-bound, and experiment-design (`rank_experiments`) CLI workflow. Its data were read
+bound, and experiment-design (`rank_experiments`) CLI workflow. `hexamine_design.py`
+then asks which run would lower the limit on nucleation, with correlated
+concentration errors and the paper's metastable zone as a feasibility limit. The
+data of the case were read
 from the figures of the paper and are in the folder with the scripts that read them;
 see `hexamine/README.md`.
 
