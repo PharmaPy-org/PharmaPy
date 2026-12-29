@@ -853,6 +853,11 @@ class Measurement:
     unit_x : str or None, optional
         Keyword alias for ``x_units``; normalized to ``x_units``. Cannot be
         combined with ``x_units``.
+    event_side : {'pre', 'post', None}, optional
+        Side of a scheduled discontinuity represented by every sample of this
+        field. None preserves the existing undeclared convention. This is
+        metadata: the model callback must select the corresponding state;
+        the estimator does not interpolate or reinterpret solver output.
 
     Raises
     ------
@@ -864,8 +869,8 @@ class Measurement:
         ``unit_y``, ``x_units`` and ``unit_x``, or ``uncertainty`` and
         ``std``) are given together, ``x`` is empty, non-finite or decreasing,
         ``values`` does not match ``x`` in shape, contains infinities or has
-        no observation, or
-        ``uncertainty`` is not finite and positive at an observed sample.
+        no observation, ``uncertainty`` is not finite and positive at an
+        observed sample, or ``event_side`` is not None, 'pre' or 'post'.
 
     Notes
     -----
@@ -884,12 +889,13 @@ class Measurement:
                  std: Optional[Union[float, Sequence[float],
                                      np.ndarray]] = _MISSING,
                  units=_MISSING, unit_y=_MISSING, basis=None,
-                 x_units=_MISSING, unit_x=_MISSING) -> None:
+                 x_units=_MISSING, unit_x=_MISSING,
+                 event_side: Optional[str] = None) -> None:
         """Validate and store a private copy of one measurement.
 
         Parameters
         ----------
-        field, x, values, y, uncertainty, std, units, unit_y, basis, x_units, unit_x
+        field, x, values, y, uncertainty, std, units, unit_y, basis, x_units, unit_x, event_side
             See the class docstring.
 
         Raises
@@ -897,6 +903,10 @@ class Measurement:
         TypeError, ValueError
             See the class docstring.
         """
+        if event_side is not None and (not isinstance(event_side, str)
+                                       or event_side not in ('pre', 'post')):
+            raise ValueError("Measurement event_side must be None, pre or post")
+        self._event_side = event_side
         self._field = None if field is None else _validate_field(field)
 
         if x is _MISSING:
@@ -1024,6 +1034,7 @@ class Measurement:
         """
         clone = object.__new__(Measurement)
         clone._field = _validate_field(field)
+        clone._event_side = self._event_side
         clone._x = self._x
         clone._values = self._values
         clone._uncertainty = self._uncertainty
@@ -1031,6 +1042,18 @@ class Measurement:
         clone._basis = self._basis
         clone._x_units = self._x_units
         return clone
+
+    @property
+    def event_side(self) -> Optional[str]:
+        """Side of a discontinuity represented by each sample.
+
+        Returns
+        -------
+        str or None
+            ``'pre'`` or ``'post'``; None leaves event selection undeclared.
+            Model callbacks must implement the declared selection.
+        """
+        return self._event_side
 
     @property
     def field(self):
@@ -1427,6 +1450,8 @@ class _AlignedColumn(NamedTuple):
     uncertainty : numpy.ndarray or None
         Measurement-error standard deviations, shape ``(n_m,)``, in the
         measurement units, or None if undeclared.
+    event_side : str or None
+        Declared observation side at a discontinuity, if specified.
     """
 
     name: str
@@ -1437,6 +1462,7 @@ class _AlignedColumn(NamedTuple):
     rows: np.ndarray
     values: np.ndarray
     uncertainty: Optional[np.ndarray]
+    event_side: Optional[str] = None
 
 
 class _AlignedExperiment(NamedTuple):
@@ -1502,6 +1528,8 @@ class _CompiledExperiments(NamedTuple):
     measurement_units : list of str or None
         Declared unit of each measurement column (``Measurement.units``),
         None where no measurement of that name declares one.
+    event_sides : frozenset
+        Declared (experiment name, measurement name, side) triples.
     """
 
     measurement_names: list
@@ -1514,6 +1542,7 @@ class _CompiledExperiments(NamedTuple):
     kwargs_fun: list
     num_data: list
     measurement_units: list
+    event_sides: frozenset
 
 
 def _validate_output_names(output_names) -> Optional[tuple]:
@@ -1690,7 +1719,8 @@ def _align_experiment(experiment: 'Experiment') -> _AlignedExperiment:
         _AlignedColumn(name, measurement.field, measurement.units,
                        measurement.basis, measurement.x_units,
                        _grid_rows(measurement.x, distinct, first_rows),
-                       measurement.values, measurement.uncertainty)
+                       measurement.values, measurement.uncertainty,
+                       measurement.event_side)
         for name, measurement in measurements.items()]
     return _AlignedExperiment(grid, grid.size, columns, experiment.args,
                               dict(experiment.kwargs))
@@ -1781,9 +1811,12 @@ def _compile_experiments(experiments: dict,
     column_fields = {}  # name -> (field, first experiment)
     declared = {}
     with_std, without_std = [], []
+    event_sides = set()
     for experiment_name, spec in aligned.items():
         for column in spec.columns:
             name = column.name
+            if column.event_side is not None:
+                event_sides.add((experiment_name, name, column.event_side))
             field = _resolve_field(column.field, name, experiment_name,
                                    output_names)
             if name in column_fields:
@@ -1872,6 +1905,7 @@ def _compile_experiments(experiments: dict,
 
     return _CompiledExperiments(
         measurement_names=measurement_names,
+        event_sides=frozenset(event_sides),
         fields=[column_fields[name][0] for name in measurement_names],
         x_model=x_model, x_masks=x_masks, y_data=y_data,
         residual_std=residual_std if with_std else None,
@@ -3583,6 +3617,7 @@ class ParameterEstimation:
         self._params_sens_second = None
 
         # Compiled layout; None for the analyze_data layout.
+        self._event_sides = frozenset() if compiled is None else compiled.event_sides
         self._measurement_names = (None if compiled is None
                                    else list(compiled.measurement_names))
         # Declared unit (str) or None per measurement column, read by
