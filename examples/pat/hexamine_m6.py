@@ -265,11 +265,14 @@ MAX_VALID_JACOBIAN_RTOL = 1.0 - 1.0e-6  # [-]
 # - Seeding at 38 or 40 C, cooling to 7 C, and 1 or 3 g of seed are the settings
 #   of runs A-E (Table 2, Sec. 2.6). The 3 g run used milled, not sieved, seed.
 # - Runs A-E cooled at 0.2 or 0.3 C/min. The circulator reached at most
-#   0.6 C/min, stated for cooling from 50 to 40 C (Sec. 3.5); the paper gives no
-#   maximum rate near 7 C.
-# Design assumptions, not stated in the paper: 0.5 g of seed (half the smallest
-# charge used) and the 0.15, 0.40, and 0.45 C/min rates, which extend the tested
-# rates to either side and stay below 0.6 C/min.
+#   0.6 C/min, stated for cooling from 50 to 40 C (Sec. 3.5).
+# - The supersaturation-controlled runs of Fig. 10 cooled the same vessel from
+#   40 C to about 5 C. Read from the figure, the vessel averaged 0.44 C/min from
+#   37 to 7 C in Fig. 10e and cooled at about 0.12 to 0.17 C/min in Fig. 10a.
+# Design choices: the 0.15, 0.40, and 0.45 C/min linear ramps, which extend the
+# rates of runs A-E to either side and which Fig. 10 shows the vessel can reach.
+# Design assumption, not stated in the paper: 0.5 g of seed (half the smallest
+# charge used).
 # Units: seeding_c [C], seed_mass [kg], ramp_start_min [min],
 # cooling_rate_c_min [C/min], size_schedule ('end' or 'mid_and_end').
 CANDIDATE_PLANS: dict[str, dict[str, Any]] = {
