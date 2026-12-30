@@ -1438,9 +1438,18 @@ class MultiPhaseVessel():
 
     def compile_structure(self):
 
-        """Compiles the array-based representation of the unit operation's state variables and their relationships to the underlying phases and mechanisms.
-        This method should be called after the unit operation's phases, mechanisms, and state variables have been defined, but before any simulation is run.
-        It prepares the internal data structures for efficient numerical computation."""
+        """Compile the array layout of the vessel's states, phases and mechanisms.
+
+        Call it after the phases, phase connections, mechanisms and state
+        variables are defined and before a simulation runs; ``solve_unit``
+        calls it at the start of every solve. It prepares the index layouts
+        and buffers that every right-hand side evaluation reuses.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If a phase connection has no mechanism.
+        """
 
         # State layouts
         self.solver_state_collection.compile()
@@ -1476,10 +1485,18 @@ class MultiPhaseVessel():
             if key.name == self.basis:
                 self._material_slice_by_phase[key.phaseref] = material_slice
 
-        # Default cross-phase transfer mechanisms
+        # Every phase connection must say how material moves. (A connection
+        # with no mechanism used to be handed a DirectTransfer with no rate
+        # law, which could never run.)
         for connection in self._phase_connections:
             if connection.mechanism is None:
-                connection.mechanism = DirectTransfer()
+                raise PharmaPyValueError(
+                    "The PhaseConnection from "
+                    f"{connection.source_phaseref} to "
+                    f"{connection.sink_phaseref} has no mechanism. Give it "
+                    "one, such as DirectTransfer(rate) or "
+                    "DirectTransfer.first_order(rate_constant) from "
+                    "PharmaPy.Mechanisms.")
 
         self._compile_stream_workspaces()
         self._compile_positivity_layout()
@@ -2353,6 +2370,19 @@ class MultiPhaseVessel():
         drain also throttles what arrives in the sink. Scaling the flat
         contribution rows independently would credit the sink with material
         the source never gave up.
+
+        Parameters
+        ----------
+        buffer : MaterialContributionBuffer
+            Material contributions of the current evaluation. Its cross-phase
+            row, ``transfer_vol_rate`` [m**3/s] and each transfer's
+            ``aux['net_vol_rate']`` [m**3/s] are scaled in place. A throttled
+            transfer's factor [-] is recorded as ``aux['limiter_factor']``,
+            so that its mechanism's heat term can count only the mass that
+            moved (``DirectTransfer.get_heat_generation``).
+        scales : numpy.ndarray
+            Throttling factors [-] from ``calculate_scale``, shape
+            ``(material_dim,)``.
         """
 
         row = buffer.contributions[buffer.CROSSPHASE]
@@ -2376,6 +2406,10 @@ class MultiPhaseVessel():
             if net_vol_rate:
                 buffer.transfer_vol_rate -= (1.0 - factor) * net_vol_rate  # [m**3/s]
                 aux["net_vol_rate"] = factor * net_vol_rate  # [m**3/s]
+
+            # What moves is now factor times the rates the mechanism reported
+            # in aux; a heat term computed from those must scale with it.
+            aux["limiter_factor"] = factor  # [-]
 
     def scale_outlet_transfers(self, buffer, scales):
         """Scale outlet draws, and the streams that report them, together."""
