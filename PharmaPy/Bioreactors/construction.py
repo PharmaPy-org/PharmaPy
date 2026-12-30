@@ -18,13 +18,12 @@ import numpy as np
 from PharmaPy.DataClasses import IntraPhaseProcess, PhaseRef
 from PharmaPy.IntegratorBackends import AssimuloBackend, FixedStepBackend, ScipyBackend
 from PharmaPy.Phases_Refactored import LiquidPhase
-from PharmaPy.Reactors_Refactored import BatchReactor, SemiBatchReactor, ContinuousReactor
-from PharmaPy.Streams_Refactored import LiquidStream
+from PharmaPy.Reactors_Refactored import BatchReactor
 
-from .mechanisms import ConfiguredRates, WorkingVolume, DeclaredStreamDensity
-from .input_format import _finite_number, normalize_forward_inputs
+from .mechanisms import ConfiguredRates, WorkingVolume
+from .input_format import _finite_number, _numeric_vector, normalize_forward_inputs
 from .numerical import inventory_limits
-from .construction_checks import consistent_quantity, density_contract, reaction_contract
+from .construction_checks import density_contract, reaction_contract
 from .BioreactorUnitConverter import BioreactorUnitConverter
 
 
@@ -304,7 +303,7 @@ def _integrator(numerics):
     if backend == "fixed-step":
         _require_keys(numerics, {"backend", "step"}, "fixed-step numerics")
         return FixedStepBackend()
-    if backend in {"scipy", "assimulo"}:
+    if backend in ("scipy", "assimulo"):
         optional = {"maximum_step", "inventory_acceptance"}
         if backend == "scipy":
             optional.update({"method", "jacobian_relative_step", "jacobian_state_scale"})
@@ -324,14 +323,21 @@ def _integrator(numerics):
             )
         for name in ("jacobian_relative_step", "jacobian_state_scale"):
             if name in numerics:
-                options[name] = numerics[name]
+                value = numerics[name]  # [-] relative step or [native state units] scale
+                if name == 'jacobian_state_scale' and np.ndim(value):
+                    value = _numeric_vector(value, name)
+                    if np.any(value <= 0.):
+                        raise ValueError(f'{name} must be positive')
+                else:
+                    value = _positive_number(value, name)
+                options[name] = value
         if backend == "assimulo":
             # Native CVode's continuous reporting retains every requested row;
             # otherwise Assimulo 3.4.3 can omit a point near the final step.
             options['report_continuously'] = True
             return AssimuloBackend(options, inventory_boundaries=True)
         method = numerics.get("method", "BDF")
-        if method not in {"BDF", "Radau", "LSODA", "RK45", "RK23", "DOP853"}:
+        if method not in ("BDF", "Radau", "LSODA", "RK45", "RK23", "DOP853"):
             raise ValueError("scipy method must be BDF, Radau, LSODA, RK45, RK23 or DOP853")
         return ScipyBackend(options, method=method, inventory_boundaries=True)
     raise ValueError(f"unsupported native bioreactor backend {backend!r}")
@@ -449,9 +455,8 @@ def _report_grid(time_grid, report_times, fixed_step):
     """
     if report_times is None:
         return time_grid
-    times = np.asarray(report_times, dtype=float).reshape(-1)  # [s]
-    if not np.isfinite(times).all():
-        raise ValueError("report times must be finite")
+    requested = np.asarray(report_times, dtype=object)  # [s] preserve mixed Boolean entries
+    times = _numeric_vector(np.atleast_1d(requested), 'report times')  # [s]
     if np.any(times < time_grid[0]) or np.any(times > time_grid[-1]):
         raise ValueError("report times must lie within the simulated time grid")
     new = np.setdiff1d(times, time_grid)  # [s], exact identity preserves distinct observations
@@ -703,6 +708,7 @@ def build_bioreactor(case: Mapping, definition: Optional[Mapping] = None,
     if policy == "working-volume":
         initial_volume_m3 = BioreactorUnitConverter.convert(initial_volume_l, 'L', 'm3')  # [m3]
         mechanisms.append(WorkingVolume(phase, initial_volume_m3, allow_outlets=mode == "continuous"))
+    native_volume_l = BioreactorUnitConverter.convert(phase.vol, 'm3', 'L')  # [L], before overrides
     phase.mechanisms = mechanisms
     unit = _REACTORS[mode](integrator=_integrator(case["numerics"]),
                            isothermal=True, limiter_policy=operation.get("material_limiter", "smooth"))
@@ -732,7 +738,7 @@ def build_bioreactor(case: Mapping, definition: Optional[Mapping] = None,
                                          'working volume does not certify mass or elemental closure.'),
             'density': density_report, 'volume_policy': policy,
             'initial_mass_kg': mass_kg, 'initial_volume_l': initial_volume_l,
-            'native_initial_volume_l': BioreactorUnitConverter.convert(phase.vol, 'm3', 'L'),  # [L]
+            'native_initial_volume_l': native_volume_l,  # [L]
             'temperature_k': temperature_k,
             'material_limiter': unit.limiter_policy,
             'thermal_mode': 'isothermal',

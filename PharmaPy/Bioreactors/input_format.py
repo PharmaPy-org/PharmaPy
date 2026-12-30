@@ -3,8 +3,8 @@
 from copy import deepcopy
 from math import isfinite
 from numbers import Real
-from .BioreactorUnitConverter import BioreactorUnitConverter
-from .relationships import expand_relationships
+
+import numpy as np
 
 
 MECHANISM_FIELDS = (
@@ -41,6 +41,32 @@ def _finite_number(value):
         Whether the value is a finite real number other than a Boolean.
     """
     return isinstance(value, Real) and not isinstance(value, bool) and isfinite(value)
+
+
+def _numeric_vector(values, name: str) -> np.ndarray:
+    """Validate a vector before mixed Boolean and numeric inputs lose their types.
+
+    Parameters
+    ----------
+    values : array_like
+        One-dimensional samples in the declared field unit.
+    name : str
+        Field name for diagnostics.
+
+    Returns
+    -------
+    ndarray
+        Finite floating-point samples in the original units and order.
+
+    Raises
+    ------
+    ValueError
+        The input is not a vector of finite real quantities.
+    """
+    samples = np.asarray(values, dtype=object)  # [field unit]
+    if samples.ndim != 1 or not all(_finite_number(value) for value in samples):
+        raise ValueError(f"{name} must be a one-dimensional vector of finite numbers")
+    return samples.astype(float)
 
 
 def _parameters(values, prefix=""):
@@ -122,7 +148,7 @@ def _provider_input(value):
     unknown = set(value) - allowed
     if unknown:
         raise ValueError(f'unsupported rule-graph provider fields: {sorted(unknown)}')
-    result = {key: item for key, item in value.items() if not _blank(item)}
+    result = {key: item for key, item in value.items() if item is not None}
     return result
 
 
@@ -232,6 +258,8 @@ def normalize_forward_inputs(document: dict, definition=None) -> tuple[dict, dic
         The declaration uses a removed layout, unknown fields, inactive model
         values, invalid parameter groups or unsupported molecular units.
     """
+    from .relationships import expand_relationships
+
     if definition is not None:
         raise ValueError('pass one combined schema-3 input alone; migrate separate case and mechanism inputs')
     if not isinstance(document, dict) or document.get('schema_version') != 3:
@@ -304,6 +332,6 @@ def normalize_forward_inputs(document: dict, definition=None) -> tuple[dict, dic
         model = expand_relationships(model, parameters)
         result['model'] = model
     case = dict(biology=dict(conditions=conditions, mechanism=kind),
-                numerics={key: value for key, value in numerical.items() if not _blank(value)},
+                numerics={key: value for key, value in numerical.items() if value is not None},
                 operation=operation, recipe=recipe)
     return case, result
