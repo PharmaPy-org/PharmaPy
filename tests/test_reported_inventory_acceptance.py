@@ -37,15 +37,15 @@ def acceptance_vessel():
     -------
     MultiPhaseVessel
         Two constrained mass states (two and one components [kg]) and an
-        unconstrained diagnostic [-], without replacing native collaborators.
+        nonmaterial diagnostic [-], without replacing native collaborators.
     """
     unit = MultiPhaseVessel(isothermal=True)
     collection = StateCollection()
-    collection.add(StateVariable('mass_j', 2, 'kg', phaseref=MASS_KEY.phaseref,
+    collection.add(StateVariable('mass_j', 2, 'kg', state_type='diff', phaseref=MASS_KEY.phaseref,
                                  index=['substrate', 'product']))
-    collection.add(StateVariable('mass_j', 1, 'kg', phaseref=OTHER_KEY.phaseref,
+    collection.add(StateVariable('mass_j', 1, 'kg', state_type='diff', phaseref=OTHER_KEY.phaseref,
                                  index=['carrier']))
-    collection.add(StateVariable('diagnostic', 1, '-', limit_negative_inventory=False))
+    collection.add(StateVariable('diagnostic', 1, '-', state_type='diff'))
     unit.solver_state_collection = collection
     return unit
 
@@ -159,9 +159,12 @@ def test_scalar_budget_and_unspecified_state_default_are_independent():
     states[1, :2] = -1.e-8  # [kg], scalar budget applies to both components
     unit = acceptance_vessel()
     check_inventory(unit, TIMES, states, {MASS_KEY: 1.e-8})
-    states[1, 2] = -2.e-12  # [kg], twice the documented legacy 1e-12 kg budget
+    states[1, 2] = -2.e-12  # [kg], twice the synthetic carrier tolerance
+    atol = np.array([0., 0., 1.e-12, 0.])  # [kg, kg, kg, -], independent carrier limit
     with pytest.raises(RuntimeError, match='component carrier, time 2 s'):
-        check_inventory(unit, TIMES, states, {MASS_KEY: 1.e-8})
+        check_inventory(unit, TIMES, states, {MASS_KEY: 1.e-8}, atol=atol)
+    states[1, 2] = -atol[2]  # [kg], inclusive acceptance boundary
+    check_inventory(unit, TIMES, states, {MASS_KEY: 1.e-8}, atol=atol)
 
 
 

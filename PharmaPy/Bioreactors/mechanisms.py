@@ -7,7 +7,6 @@ species, or fitted-parameter assumptions.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import Optional
 import numpy as np
@@ -15,9 +14,10 @@ import numpy as np
 from PharmaPy.DataClasses import StateKey, StateVariable, TransferResult
 from PharmaPy.Mechanisms import Mechanism
 from PharmaPy.Phases_Refactored import LiquidPhase
-from .culture import _validate_graph
+from .culture import _references, _validate_graph
 from .BioreactorUnitConverter import BioreactorUnitConverter
-from .rate_providers import RateProviderResult, build_rate_provider
+from .input_format import _finite_number
+from .rate_providers import build_rate_provider
 
 
 
@@ -43,8 +43,8 @@ class DeclaredStreamDensity(Mechanism):
         source_phase : PhaseRef, optional
             Vessel phase whose working-volume state sets outlet density.
         owning_phase : LiquidPhase, optional
-            Reactor mixture using the fixed density. Its concentration getters
-            use the same inventory/volume basis as its volume property.
+            Optional source reference retained for compatibility. The receiving
+            phase computes concentrations from its own composition.
 
         Raises
         ------
@@ -67,10 +67,7 @@ class DeclaredStreamDensity(Mechanism):
             Density property override; volume/flow setters remain native.
             Reactor mixtures also keep mass/molar concentrations consistent.
         """
-        overrides = {'density': self.get_density}
-        if self.owning_phase is not None:
-            overrides.update(mass_conc=self.get_mass_conc, mole_conc=self.get_mole_conc)
-        return overrides
+        return {'density': self.get_density}
 
     def get_density(self) -> float:
         """Return the current stream density.
@@ -102,28 +99,6 @@ class DeclaredStreamDensity(Mechanism):
             Density changes a property, never creates mass or energy.
         """
         return TransferResult({}, {'process': process}, 0.)
-
-    def get_mass_conc(self) -> np.ndarray:
-        """Return reactor concentrations on the declared mixture-volume basis.
-
-        Returns
-        -------
-        ndarray
-            Species concentrations [kg/m3], in the owning phase's species order.
-            Shape follows the native species inventory array.
-        """
-        return self.owning_phase.mass_frac * self.density
-
-    def get_mole_conc(self) -> np.ndarray:
-        """Return native molar concentrations using the same physical volume.
-
-        Returns
-        -------
-        ndarray
-            Species concentrations [mol/L], same shape/order as mass_conc.
-            Dividing kg/m3 by molecular weight [g/mol] yields mol/L exactly.
-        """
-        return self.get_mass_conc() / self.owning_phase.mw
 
     def update_state(self, completed_state, **kwargs):
         """Refresh an outlet from accepted/trial vessel state before resolution.
@@ -195,9 +170,25 @@ class WorkingVolume(Mechanism):
             Overrides for ``vol``, ``set_vol``, ``mass_conc``, ``mole_conc``,
             ``set_mass_conc`` and ``set_mole_conc``.
         """
-        return {"vol": self.get_volume, "set_vol": self.set_volume,
+        return {"stream_mechanisms": self.stream_mechanisms,
+                "vol": self.get_volume, "set_vol": self.set_volume,
                 "mass_conc": self.get_mass_conc, "mole_conc": self.get_mole_conc,
                 "set_mass_conc": self.set_mass_conc, "set_mole_conc": self.set_mole_conc}
+
+    def stream_mechanisms(self) -> list:
+        """Replace the vessel volume with the density of the withdrawn liquid.
+
+        Returns
+        -------
+        list
+            Mechanisms for a stream with the current mass-to-volume ratio
+            [kg/m3]. Changing its flow must not change the reactor volume.
+        """
+        phase = self.owning_phase
+        density = phase.mass / self.get_volume()  # [kg/m3]
+        mechanisms = [item for item in phase.mechanisms
+                      if item is not self and not isinstance(item, DeclaredStreamDensity)]
+        return [*mechanisms, DeclaredStreamDensity(density)]
 
     # Keep explicit volume and native concentration properties consistent.
     def get_volume(self):
@@ -400,6 +391,8 @@ class ConfiguredRates(Mechanism):
         """
         super().__init__()
         self.owning_phase = phase
+        if not all(_finite_number(value) for value in conditions.values()):
+            raise ValueError('conditions must be finite real numbers')
         self.conditions = dict(conditions)
         self.definition = SimpleNamespace(rule_graph=model['rule_graph'],
                                           parameters=parameters, constants=model.get('constants', {}))
@@ -417,7 +410,6 @@ class ConfiguredRates(Mechanism):
             raise ValueError('Rate outputs must map phase species to declared rules.')
         self.rate_scale = BioreactorUnitConverter.convert(  # [kg/(m3 s) per rate_unit]
             np.ones(len(phase.mw)), model['rate_unit'], 'kg/(m3 s)', molecular_weight_g_mol=phase.mw)
-        self.last_solution = None
 
         units = {name: model['rate_unit'] for name in self.outputs.values()}
         for entry in self.reported_rates.values():
@@ -427,6 +419,15 @@ class ConfiguredRates(Mechanism):
         declaration = rate_provider if rate_provider is not None else {
             'type': 'rule-graph', 'output_units': units}
         self.rate_provider = build_rate_provider(declaration, self.definition, tuple(units))
+        # Only the built-in direct graph consumes this fixed snapshot contract.
+        if declaration['type'] == 'rule-graph':
+            fields = {'concentration': set(phase.name_species), 'condition': set(conditions),
+                      'state': {'volume_l'}}
+            for rule in self.definition.rule_graph:
+                for field, names in fields.items():
+                    missing = _references(rule['expression'], field) - names
+                    if missing:
+                        raise ValueError(f"unknown {field} names {sorted(missing)}")
         self.expected_rate_units = units
         self.last_provider_result = None
 
@@ -470,7 +471,14 @@ class ConfiguredRates(Mechanism):
         process : IntraPhaseProcess
             Owner supplying the phase reference.
         """
+        phase = self.owning_phase
+        reserved = phase.amount_names | phase.composition_names | set(state_collection.names())
+        reserved.update(state.name for mechanism in phase.mechanisms
+                        for state in mechanism.solver_states)
+        suffix = f"_{process.phaseref.phase_type}{process.phaseref.index}"
         for name, entry in self.reported_rates.items():
+            if name.removesuffix(suffix) in reserved:
+                raise ValueError(f"reported_rates name {name!r} conflicts with a native state")
             state_collection.add(StateVariable(
                 name, 1, entry['unit'], state_type='post', phaseref=process.phaseref,
                 compute_value=self.compute_reported_rate), overwrite)

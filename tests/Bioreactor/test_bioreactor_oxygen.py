@@ -17,8 +17,9 @@ import pytest
 from PharmaPy.Bioreactors import build_bioreactor
 
 
+pytestmark = pytest.mark.integration
+
 INPUTS = Path(__file__).parents[2] / 'examples/bioreactors/ecoli_ye_fed_batch/direct/inputs'
-THERMO = Path(__file__).parents[2] / 'examples/bioreactors/ecoli_ye_fed_batch/inputs/thermo.json'
 
 
 # Real fixture construction and independent qualification helpers.
@@ -35,12 +36,12 @@ def _inputs(run='F10'):
     tuple
         Case, mechanism and thermo path, retaining all original physical units.
     """
-    folder = INPUTS if run == 'F10' else INPUTS / run
+    folder = INPUTS / run
     case = read_input_json(folder / 'case.json')
     mechanism = read_input_json(folder / 'mechanism.json')
     case['operation']['runtime']['value'] = 0.2  # [h]; short pre-feed qualification
     mechanism['recipes'][case['recipe']['name']] = []
-    return case, mechanism, THERMO
+    return case, mechanism, folder / 'thermo.json'
 
 
 def _specific_demand(concentrations, parameters):
@@ -75,9 +76,9 @@ def _specific_demand(concentrations, parameters):
     growth_a = acetate_uptake * p['Y_XA']  # [1/h]
     growth_ye = uptake_a * p['Y_XYEF_A'] + uptake_b * p['Y_XYEF_B']  # [1/h]
     # S3 oxygen yields [g O2/g substrate] and carbon contents [C-mol/g].
-    return (1.067 * (oxidative - growth_s * 0.041 * 30.)
-            + 1.067 * (acetate_uptake - growth_a)
-            + 1.163 * (uptake_a + uptake_b - growth_ye * 0.0364 * 30.))
+    return (p['Y_OS'] * (oxidative - growth_s * 0.041 * 30.)
+            + p['Y_OA'] * (acetate_uptake - growth_a * 0.041 * 30.)
+            + p['Y_OYE'] * (uptake_a + uptake_b - growth_ye * 0.041 / 0.0364))
 
 
 # Public-path regressions, independent balances, and failure qualification.
@@ -128,7 +129,7 @@ def test_oxygen_replay_uses_both_sides_of_a_dilution_event():
     """Well-mixed dilution changes volumetric demand without a stale live phase."""
     case, mechanism, thermo = _inputs()
     mechanism['recipes'][case['recipe']['name']] = [
-        {'event_type': 'feed', 'time': 0.1, 'volume_l': 0.1, 'volume_basis': 'solution',
+        {'event_type': 'feed', 'time': 0.1, 'volume_l': 0.1, 'volume_basis': 'solution', 'composition': 'nutrient-free',
          'concentrations_g_l': {}, 'density_kg_l': 1.}]
     # Synthetic 0.1 L carrier addition at 0.1 h to the 1 L source fixture.
     assembly = build_bioreactor(canonical_input(case, mechanism), thermo_path=thermo)

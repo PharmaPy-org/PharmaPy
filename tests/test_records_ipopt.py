@@ -41,6 +41,7 @@ IPOPT_OPTIONS = {'tol': 1e-10, 'max_iter': 100}  # [-], [-]
 
 
 def test_ipopt_capture_requires_bounds_and_reruns():
+    """Only the limits used for the IPOPT fit can be recorded and replayed."""
     experiments = case.make_experiments()
     estimator = ParameterEstimation(case.decay, [case.SEED_RATE],
                                     experiments, name_params=['k'])
@@ -48,6 +49,8 @@ def test_ipopt_capture_requires_bounds_and_reruns():
                           bounds=[RATE_BOUNDS], verbose=False)
     with pytest.raises(ValueError, match="bounds is required for IPOPT"):
         case.capture(estimator, experiments)
+    with pytest.raises(ValueError, match='IPOPT bounds'):
+        case.capture(estimator, experiments, bounds=[ABOVE_SEED_BOUNDS])
     record = case.capture(estimator, experiments, bounds=[RATE_BOUNDS])
 
     assert record.solver.method == 'IPOPT'

@@ -16,37 +16,6 @@ _REDUCTIONS = {'add', 'multiply', 'minimum', 'maximum'}
 _LEAVES = {'ref', 'parameter', 'constant', 'concentration', 'state', 'condition', 'accepted_flux'}
 
 
-# Flatten configured parameter groups without changing their values.
-def _flatten(values, prefix=""):
-    """Flatten nested parameter or constant groups into dotted scalar names.
-
-    Parameters
-    ----------
-    values : Mapping
-        Nested mapping of numbers, lists of numbers, or further mappings.
-    prefix : str, optional
-        Name prefix for this level. Default ``''``.
-
-    Returns
-    -------
-    dict[str, float]
-        Scalars keyed by dotted path, such as ``'rates.mu_max'`` or
-        ``'yields.0'``. Units are those declared by the input.
-    """
-    result = {}
-    for key, value in dict(values).items():
-        name = f"{prefix}.{key}" if prefix else str(key)
-        if isinstance(value, dict):
-            result.update(_flatten(value, name))
-        elif isinstance(value, (list, tuple)):
-            result.update(
-                {f"{name}.{i}": float(item) for i, item in enumerate(value)}
-            )
-        else:
-            result[name] = float(value)  # [per-entry declared units]
-    return result
-
-
 # Declare ordered biological inputs and the live-state snapshot contract.
 
 
@@ -163,6 +132,13 @@ def _validate_graph(definition, outputs=None):
     for rule in definition.rule_graph:
         if not isinstance(rule, Mapping) or set(rule) != {"identifier", "expression"}:
             raise ValueError("rules require only identifier and expression")
+        name = rule['identifier']
+        if not isinstance(name, str) or not name.strip() or name in available:
+            raise ValueError("rule identifiers must be unique nonempty strings")
+        for field, values in (('parameter', definition.parameters), ('constant', definition.constants)):
+            missing = _references(rule['expression'], field) - values.keys()
+            if missing:
+                raise ValueError(f"unknown {field} names {sorted(missing)}")
         if _references(rule['expression'], 'accepted_flux'):
             raise ValueError('accepted fluxes are only available after reconciliation')
         unknown = _references(rule["expression"]) - available
@@ -206,7 +182,8 @@ def _evaluate(expr, values, definition, state, conditions, accepted_fluxes=None)
     Raises
     ------
     ValueError
-        The operator is unsupported, or accepted fluxes are referenced before
+        The operator is unsupported, a Monod half-saturation constant is not
+        finite and positive, or accepted fluxes are referenced before
         reconciliation.
 
     Notes
@@ -215,7 +192,7 @@ def _evaluate(expr, values, definition, state, conditions, accepted_fluxes=None)
     negative concentration does not create negative uptake. ``quadratic``
     evaluates ``a x^2 + b x + c`` with ``args = (a, b, c, x)``.
     """
-    if isinstance(expr, (int, float)):
+    if _finite_number(expr):
         return float(expr)
     if set(expr) == {"ref"}:
         return values[expr["ref"]]
@@ -250,6 +227,8 @@ def _evaluate(expr, values, definition, state, conditions, accepted_fluxes=None)
     if op == "subtract":
         return args[0] - args[1]
     if op == "divide":
+        if args[1] == 0.:
+            raise ValueError('rule graph division by zero')
         return args[0] / args[1]
     if op == "negate":
         return -args[0]
@@ -261,7 +240,16 @@ def _evaluate(expr, values, definition, state, conditions, accepted_fluxes=None)
         return min(args)
     if op == "monod":
         concentration = max(args[0], 0.0)  # [concentration unit shared by both Monod operands]
-        return concentration / (args[1] + concentration)
+        half_saturation = args[1]  # [same concentration unit as substrate]
+        if not np.isfinite(args[0]):
+            raise ValueError('Monod substrate must be finite')
+        if not _finite_number(half_saturation) or half_saturation <= 0.:
+            raise ValueError('Monod half-saturation must be finite and positive')
+        # Divide by the larger operand before adding to avoid overflow.
+        if concentration > half_saturation:
+            return 1. / (1. + half_saturation / concentration)
+        ratio = concentration / half_saturation  # [-]
+        return ratio / (1. + ratio)
     if op == "quadratic":
         return args[0] * args[3] ** 2 + args[1] * args[3] + args[2]
     raise ValueError(f"unsupported kinetic operator {op!r}")

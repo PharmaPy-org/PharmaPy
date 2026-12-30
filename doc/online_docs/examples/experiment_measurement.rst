@@ -17,7 +17,8 @@ Measurement schema
 ------------------
 
 ``Measurement(field=None, x=None, values=None, *, y=None, uncertainty=None,
-std=None, units=None, unit_y=None, basis=None, x_units='s', unit_x=None)``
+std=None, units=None, unit_y=None, basis=None, x_units='s', unit_x=None,
+event_side=None)``
 describes one observed model-output field in one experiment.
 
 ``field``
@@ -57,6 +58,13 @@ describes one observed model-output field in one experiment.
    the same name and of the same model-output field; ``None`` (undeclared)
    agrees with anything. Passing both ``units`` and ``unit_y`` raises
    ``ValueError``.
+
+``event_side``
+   Use ``'pre'`` or ``'post'`` to label observations before or after a
+   discontinuity. The default ``None`` leaves the side undeclared. The
+   estimator retains this label for each named measurement. The model
+   callback is responsible for selecting the state. Two measurements
+   mapped to the same output column and grid row share its prediction.
 
 The arrays are stored as private, read-only float copies: changing the
 caller's arrays afterwards does not affect the measurement, and fitting,

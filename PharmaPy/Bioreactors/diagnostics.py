@@ -9,13 +9,15 @@ from collections.abc import Mapping
 import numpy as np
 from scipy.integrate import trapezoid
 
+from .BioreactorUnitConverter import BioreactorUnitConverter, _numbers
+from .input_format import _finite_number
 from .culture import CultureSnapshot, evaluate_rule_graph
 from .rate_providers import RuleGraphRateProvider
 from .observations import predict_measurements, _validate_declaration
 
 
 # Normalize real native result segments for the reporting calculations.
-def _segments(histories, field):
+def _segments(histories, field, species=None):
     """Validate native time/state arrays without merging event sides.
 
     Parameters
@@ -24,6 +26,8 @@ def _segments(histories, field):
         Native DynamicResult segments; times [s].
     field : str
         Native state attribute, with its declared physical units.
+    species : sequence of str, optional
+        Expected mass columns in native order.
 
     Returns
     -------
@@ -37,11 +41,19 @@ def _segments(histories, field):
     """
     result = []
     for history in histories:
-        times = np.asarray(history.time, dtype=float).reshape(-1)  # [s]
-        values = np.asarray(getattr(history, field), dtype=float)  # [field unit]
+        times = _numbers(history.time)  # [s]
+        values = _numbers(getattr(history, field))  # [field unit]
         if values.ndim == 1:
             values = values[:, None]
-        if (not times.size or values.ndim != 2 or len(values) != len(times)
+        if field == 'mass_j_liquid0':
+            index = tuple(history.di_states[field]['index'])
+            if species is None:
+                species = index
+            if values.ndim != 2 or index != tuple(species) or len(index) != values.shape[1]:
+                raise ValueError('species column order and count must match the native history')
+        elif field == 'vessel_vol' and (values.ndim != 2 or values.shape[1] != 1 or np.any(values <= 0.)):
+            raise ValueError('accepted volumes must be positive scalars')
+        if (times.ndim != 1 or not times.size or values.ndim != 2 or len(values) != len(times)
                 or not np.isfinite(times).all() or not np.isfinite(values).all()
                 or np.any(np.diff(times) <= 0.)):
             raise ValueError(f'invalid accepted history for {field}')
@@ -53,6 +65,37 @@ def _segments(histories, field):
     if not result:
         raise ValueError('at least one accepted history is required')
     return result
+
+
+def _boundary_rows(histories, segments) -> dict:
+    """Index recorded event sides without counting duplicate restart rows.
+
+    Parameters
+    ----------
+    histories : sequence
+        Native results, including explicitly labelled one-row snapshots.
+    segments : sequence
+        Validated time [s] and state arrays in history order.
+
+    Returns
+    -------
+    dict
+        (Time [s], side) to row in the concatenated history. An integration
+        starts after operations at its left boundary and ends before those
+        at its right boundary. An unlabelled singleton proves neither side.
+    """
+    rows = {}
+    offset = 0
+    for history, (times, _) in zip(histories, segments):
+        if len(times) > 1:
+            rows[times[0], 'post'] = offset
+            rows[times[-1], 'pre'] = offset + len(times) - 1
+        else:
+            side = getattr(history, 'event_side', None)
+            if side in ('pre', 'post'):
+                rows[times[0], side] = offset
+        offset += len(times)
+    return rows
 
 
 # Report represented inventories and numerical balance defects explicitly.
@@ -93,7 +136,9 @@ def inventory_report(assembly, histories, *, ledger=None, jumps_kg=None,
     -------
     dict
         Accounting residuals [kg], observed/declared jumps, and optional invariant
-        residuals excluding biological sources from external supply. Status is
+        residuals excluding biological sources from external supply. The
+        top-level status covers species accounting only. Inspect each
+        invariant status independently. Species status is
         passed, failed, unresolved_quadrature or not_assessable. Equality of a
         supplied ledger to the trajectory is not independent biological validation.
 
@@ -102,11 +147,13 @@ def inventory_report(assembly, histories, *, ledger=None, jumps_kg=None,
     ValueError
         Ledger shapes, signs, units-by-contract or budgets are invalid.
     """
-    segments = _segments(histories, 'mass_j_liquid0')
+    segments = _segments(histories, 'mass_j_liquid0', assembly.phase.name_species)
     names = tuple(assembly.phase.name_species)
     shape = (len(names),)
     if segments[0][1].shape[1] != len(names):
         raise ValueError('phase species do not align with histories')
+    if invariants is None and invariant_budget is not None:
+        raise ValueError('invariant budgets require invariants')
     if ledger is None:
         return {'status': 'not_assessable', 'reason': 'native source ledger not supplied'}
     if not isinstance(ledger, Mapping) or set(ledger) != {'inlet', 'outlet', 'transfer', 'biological'}:
@@ -117,7 +164,7 @@ def inventory_report(assembly, histories, *, ledger=None, jumps_kg=None,
             raise ValueError('ledger segment count differs from histories')
         totals = []  # Per-segment integrals [kg].
         for (times, masses), record in zip(segments, records):
-            rates = np.asarray(record, dtype=float)  # [kg/s]
+            rates = _numbers(record)  # [kg/s]
             if rates.shape != masses.shape or not np.isfinite(rates).all():
                 raise ValueError('ledger must contain finite aligned rate arrays')
             if (name == 'inlet' and np.any(rates < 0.)) or (name == 'outlet' and np.any(rates > 0.)):
@@ -126,7 +173,7 @@ def inventory_report(assembly, histories, *, ledger=None, jumps_kg=None,
         integrated[name] = np.asarray(totals)  # [kg]
     if jumps_kg is None and len(segments) > 1:
         return {'status': 'not_assessable', 'reason': 'independent scheduled jumps not supplied'}
-    jumps = np.zeros((0, len(names))) if jumps_kg is None else np.asarray(jumps_kg, dtype=float)  # [kg]
+    jumps = np.zeros((0, len(names))) if jumps_kg is None else _numbers(jumps_kg)  # [kg]
     if jumps.shape != (len(segments)-1, len(names)) or not np.isfinite(jumps).all():
         raise ValueError('scheduled jumps must align with segment boundaries and species')
     observed_jumps = np.array([right[1][0] - left[1][-1]
@@ -142,11 +189,11 @@ def inventory_report(assembly, histories, *, ledger=None, jumps_kg=None,
               'invariants': {'status': 'not_assessable', 'reason': 'composition/invariants not supplied'}}
     error = None  # [kg]; absent integration-error evidence is not zero error.
     if quadrature_error_kg is not None:
-        error = np.asarray(quadrature_error_kg, dtype=float)  # [kg]
+        error = _numbers(quadrature_error_kg)  # [kg]
         if error.shape != shape or not np.isfinite(error).all() or np.any(error < 0.):
             raise ValueError('quadrature error must be finite nonnegative per-species values')
     if budget_kg is not None:
-        budget = np.asarray(budget_kg, dtype=float)  # [kg]
+        budget = _numbers(budget_kg)  # [kg]
         if budget.shape != shape or not np.isfinite(budget).all() or np.any(budget <= 0.):
             raise ValueError('budgets must be finite positive per-species values')
     if budget_kg is not None and error is not None:
@@ -165,14 +212,18 @@ def inventory_report(assembly, histories, *, ledger=None, jumps_kg=None,
         for name, coefficients in invariants.items():
             if not isinstance(coefficients, Mapping) or not coefficients or set(coefficients) - set(names):
                 raise ValueError('invariant coefficients must name known phase species')
-            row = np.array([coefficients.get(species, 0.) for species in names], dtype=float)  # [invariant/kg]
-            if not np.isfinite(row).all() or not np.any(row):
+            if not all(_finite_number(value) for value in coefficients.values()):
+                raise ValueError('invariant coefficients must be finite real scalars')
+            row = _numbers([coefficients.get(species, 0.) for species in names])  # [invariant/kg]
+            if not np.any(row):
                 raise ValueError('invariant coefficients must be finite and nonzero')
             external = integrated['inlet'] + integrated['outlet'] + integrated['transfer']  # [kg]
             defect = float(row @ (change - external.sum(axis=0) - jumps.sum(axis=0)))  # [invariant]
             segment_defects = (segment_change - external) @ row  # [invariant]
             item = {'residual': defect, 'segment_residual': segment_defects.tolist(), 'status': 'not_assessable'}
             if invariant_budget is not None:
+                if not _finite_number(invariant_budget[name]):
+                    raise ValueError('invariant budget must be a finite number')
                 allowance = float(invariant_budget[name])  # [invariant]
                 if not np.isfinite(allowance) or allowance <= 0.:
                     raise ValueError('invariant budget must be finite and positive')
@@ -215,14 +266,17 @@ def refinement_report(coarse, medium, fine, *, scales: Mapping, tolerance: float
     ValueError
         Fields, scales, budget, time grids or event segmentation are incompatible.
     """
-    if not scales or not np.isfinite(tolerance) or tolerance <= 0.:
+    if not scales or not _finite_number(tolerance) or tolerance <= 0.:
         raise ValueError('positive refinement budget and field scales required')
     report = {}
     for field, declared_scale in scales.items():
-        levels = [_segments(run, field) for run in (coarse, medium, fine)]
+        species = None
+        if field == 'mass_j_liquid0' and len(coarse):
+            species = coarse[0].di_states[field]['index']
+        levels = [_segments(run, field, species) for run in (coarse, medium, fine)]
         if len({len(level) for level in levels}) != 1:
             raise ValueError('refinement must retain event segmentation')
-        scale = np.atleast_1d(np.asarray(declared_scale, dtype=float))  # [field unit]
+        scale = np.atleast_1d(_numbers(declared_scale))  # [field unit]
         if scale.shape != (levels[0][0][1].shape[1],) or not np.isfinite(scale).all() or np.any(scale <= 0.):
             raise ValueError('positive per-column field scales required')
         differences = []
@@ -274,20 +328,26 @@ def validity_report(assembly, histories) -> dict:
         return {'status': 'not_assessable', 'reason': 'no built-in rule-domain contract'}
     if not provider.validity_domain:
         return {'status': 'unspecified', 'reason': 'no validity domain supplied'}
-    segments = _segments(histories, 'mass_j_liquid0')
+    segments = _segments(histories, 'mass_j_liquid0', assembly.phase.name_species)
     volumes = _segments(histories, 'vessel_vol')  # [m3]
     population_fields = ('viable_cells_million', 'dead_cells_million', 'product_g',
                          'ivcd_million_cell_day_per_ml', 'biomass_kg')
     violations = []
     for segment, ((times, masses), (_, volume)) in enumerate(zip(segments, volumes)):
-        if np.any(volume <= 0.):
-            raise ValueError('accepted volumes must be positive')
+        population = {}
+        for name in population_fields:
+            field = name + '_liquid0'
+            if hasattr(histories[segment], field):
+                values = _numbers(getattr(histories[segment], field))  # [snapshot field unit]
+                if values.shape not in {(len(times),), (len(times), 1)} or not np.isfinite(values).all():
+                    raise ValueError(f'invalid accepted history for {field}')
+                population[name] = values.reshape(-1)
         for index, time in enumerate(times):
-            concentrations = masses[index] / assembly.phase.mw * 1e6 / (volume[index, 0]*1000.)  # [mmol/L]
-            populations = {name: float(np.asarray(getattr(histories[segment], name+'_liquid0'))[index].item())
-                           if hasattr(histories[segment], name+'_liquid0') else 0. for name in population_fields}
-            snapshot = CultureSnapshot(dict(zip(assembly.phase.name_species, concentrations)),
-                                       volume[index, 0]*1000., **populations)
+            liters = BioreactorUnitConverter.convert(volume[index, 0], 'm3', 'L')  # [L]
+            concentrations = BioreactorUnitConverter.convert(  # [mmol/L]
+                masses[index] / volume[index, 0], 'kg/m3', 'mmol/L', molecular_weight_g_mol=assembly.phase.mw)
+            populations = {name: population[name][index] if name in population else 0. for name in population_fields}
+            snapshot = CultureSnapshot(dict(zip(assembly.phase.name_species, concentrations)), liters, **populations)
             graph = evaluate_rule_graph(provider.definition, snapshot, mechanism.conditions)
             outside = [name for name, bounds in provider.validity_domain.items()
                        if not bounds[0] <= graph[name] <= bounds[1]]
@@ -329,7 +389,7 @@ def observation_report(assembly, histories, declaration, observations, *, window
     if 'all' in intervals:
         raise ValueError("comparison window name 'all' is reserved")
     for endpoints in intervals.values():
-        if len(endpoints) != 2 or not np.isfinite(endpoints).all() or endpoints[0] > endpoints[1]:
+        if len(endpoints) != 2 or not all(_finite_number(value) for value in endpoints) or endpoints[0] > endpoints[1]:
             raise ValueError('comparison windows must be finite ordered time pairs')
     reports = {}
     for name, field in fields.items():

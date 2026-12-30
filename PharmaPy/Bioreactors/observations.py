@@ -42,8 +42,8 @@ def _validate_declaration(declaration, species_names=None):
         sampling times) and ``fields``: an ordered mapping from field name to
         ``species``, ``quantity`` (``'concentration'``), ``unit`` (an
         amount-per-volume unit such as ``'g/L'`` or ``'mmol/L'``),
-        ``event_side`` (``'pre'`` or ``'post'``), and the source-file column
-        names ``time_key`` and ``value_key``. A ``$comment`` entry is ignored.
+        ``event_side`` (``'pre'`` or ``'post'``), and distinct nonempty source
+        column names ``time_key`` and ``value_key``. A ``$comment`` entry is ignored.
     species_names : Sequence[str], optional
         Phase species; when given, every field must measure one of them.
 
@@ -64,7 +64,7 @@ def _validate_declaration(declaration, species_names=None):
     keys = set(declaration) - {"$comment"}
     if keys != _DECLARATION_FIELDS:
         raise ValueError(f"measurement declaration requires exactly {sorted(_DECLARATION_FIELDS)}")
-    if declaration["schema_version"] != 1:
+    if type(declaration["schema_version"]) is not int or declaration["schema_version"] != 1:
         raise ValueError("unsupported measurement schema_version")
     if declaration["time_unit"] not in BioreactorUnitConverter.TIME:
         raise ValueError("measurement time_unit must be s, min, h or day")
@@ -77,6 +77,9 @@ def _validate_declaration(declaration, species_names=None):
             raise ValueError("measurement field names must be nonempty strings")
         if not isinstance(field, Mapping) or set(field) != _FIELD_KEYS:
             raise ValueError(f"measurement field {name!r} requires exactly {sorted(_FIELD_KEYS)}")
+        columns = field['time_key'], field['value_key']
+        if not all(isinstance(key, str) and key.strip() for key in columns) or columns[0] == columns[1]:
+            raise ValueError(f"measurement field {name!r} requires distinct nonempty time and value keys")
         if field["quantity"] not in _QUANTITIES:
             raise ValueError(f"measurement field {name!r} quantity must be concentration")
         if field["event_side"] not in _EVENT_SIDES:
@@ -192,7 +195,8 @@ def predict_measurements(assembly, histories, declaration: Mapping,
     ------
     ValueError
         The declaration is invalid for the assembly's phase, or the
-        observations do not cover exactly the declared fields.
+        observations do not cover exactly the declared fields, or the
+        requested side of an operation is absent.
     RuntimeError
         A sampling time is absent from the solution, which means the assembly
         was solved without these report times.
@@ -201,23 +205,35 @@ def predict_measurements(assembly, histories, declaration: Mapping,
     -----
     A concentration is the species inventory divided by the recorded liquid
     volume, ``mass_j / vessel_vol`` [kg/m3], converted to the declared unit
-    with the phase molecular weight. At an event time the solution holds two
-    states; ``event_side`` selects the last state before (``'pre'``) or the
-    first state after (``'post'``) the event.
+    with the phase molecular weight. At a material event, ``event_side``
+    selects the recorded state before (``'pre'``) or after (``'post'``)
+    the operation. Repeated timestamps alone do not identify these sides.
     """
     names = list(assembly.phase.name_species)
     fields = _validate_declaration(declaration, names)
     if list(observations.measurements) != list(fields):
         raise ValueError("observations must cover exactly the declared fields in order")
-    times = np.concatenate([np.asarray(h.time, dtype=float) for h in histories])  # [s]
-    masses = np.concatenate([np.asarray(h.mass_j_liquid0, dtype=float) for h in histories])  # [kg]
-    volumes = np.concatenate([np.asarray(h.vessel_vol, dtype=float).reshape(-1)
-                              for h in histories])  # [m3]
+    from .construction import _ordered_events
+    from .diagnostics import _boundary_rows, _segments
+
+    original = observations.kwargs.get('declaration')
+    if original is not None and original['fields'] != fields:
+        raise ValueError('measurement identity differs from the retained declaration')
+    segments = _segments(histories, 'mass_j_liquid0', names)
+    times = np.concatenate([time for time, _ in segments])  # [s]
+    masses = np.concatenate([values for _, values in segments])  # [kg]
+    volumes = np.concatenate([values[:, 0] for _, values in _segments(histories, 'vessel_vol')])  # [m3]
+    # A saved history may precede the assembly's current solve window.
+    recipe = _ordered_events(assembly.events, assembly.event_time_unit)
+    jumps = {time for time, event in recipe if event['event_type'] != 'flow'}
+    boundaries = _boundary_rows(histories, segments)
     sampling_times(observations)
     predicted = {}
     for name, field in fields.items():
         index = names.index(field["species"])
         measurement = observations.measurements[name]
+        if measurement.basis != 'concentration':
+            raise ValueError('measurement identity requires concentration basis')
         if measurement.event_side != field['event_side'] or measurement.units != field['unit']:
             raise ValueError('measurement event side and units must match the declaration')
         rows = []
@@ -226,7 +242,13 @@ def predict_measurements(assembly, histories, declaration: Mapping,
             if not matches.size:
                 raise RuntimeError(f"sampling time {time} s for {name!r} is absent from the solution; "
                                    "solve with report_times=sampling_times(observations)")
-            rows.append(matches[0] if field["event_side"] == "pre" else matches[-1])
+            if time in jumps:
+                key = (time, measurement.event_side)
+                if key not in boundaries:
+                    raise ValueError(f"requested event side unavailable at {time} s")
+                rows.append(boundaries[key])
+            else:
+                rows.append(matches[0] if measurement.event_side == 'pre' else matches[-1])
         concentration = masses[rows, index] / volumes[rows]  # [kg/m3]
         values = BioreactorUnitConverter.convert(
             concentration, "kg/m3", field["unit"],
