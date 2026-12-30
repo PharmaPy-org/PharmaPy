@@ -9,7 +9,9 @@ from PharmaPy.Bioreactors import BioreactorUnitConverter as Units
 
 from PharmaPy.Bioreactors.culture import CultureSnapshot
 from PharmaPy.Bioreactors.input_format import normalize_forward_inputs
-from PharmaPy.Bioreactors.rate_providers import build_rate_provider
+from PharmaPy.Bioreactors.rate_providers import (
+    RuleGraphRateProvider, build_rate_provider, register_rate_provider,
+)
 
 EXAMPLE = Path(__file__).parents[2] / 'examples/bioreactors/direct_kinetics/batch/inputs/mechanism.json'
 
@@ -34,6 +36,19 @@ def test_unknown_numerical_field_is_rejected_without_mutating_inputs():
     with pytest.raises(ValueError, match='numerical'):
         normalize_forward_inputs(declaration)
     assert declaration == original
+
+
+@pytest.mark.parametrize("name", [None, False, "", "  "])
+def test_registration_rejects_invalid_provider_names(name):
+    """Reject missing, Boolean and blank names before changing the registry.
+
+    Parameters
+    ----------
+    name : object
+        Invalid provider identifier.
+    """
+    with pytest.raises(ValueError, match="provider registration requires"):
+        register_rate_provider(name, RuleGraphRateProvider)
 
 
 def test_real_rule_provider_preserves_named_units_and_value():
