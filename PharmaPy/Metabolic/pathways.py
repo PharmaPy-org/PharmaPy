@@ -171,15 +171,18 @@ def _identifier_tuple(values, name: str) -> tuple:
     Raises
     ------
     ValueError
-        The field is scalar or unordered.
+        The field is scalar, unordered or contains a blank or non-string name.
     """
     if isinstance(values, (str, bytes, Mapping, set, frozenset)) or not hasattr(values, '__iter__'):
         raise ValueError(f"{name} must be an ordered collection of identifiers.")
-    return tuple(values)
+    names = tuple(values)
+    if any(not isinstance(item, str) or not item.strip() for item in names):
+        raise ValueError(f"{name} must contain nonblank string identifiers.")
+    return names
 
 
-def _reject_booleans(values, name: str) -> None:
-    """Reject logical values before numeric conversion loses their type.
+def _check_real_values(values, name: str) -> None:
+    """Reject Boolean and complex values before conversion to real numbers.
 
     Parameters
     ----------
@@ -191,12 +194,13 @@ def _reject_booleans(values, name: str) -> None:
     Raises
     ------
     ValueError
-        A quantity is Boolean.
+        A quantity is Boolean or complex.
     """
     if isinstance(values, np.ndarray) and values.dtype.kind in 'iuf':
         return
-    if any(isinstance(item, (bool, np.bool_)) for item in np.asarray(values, dtype=object).flat):
-        raise ValueError(f"{name} must contain numbers, not booleans.")
+    if any(isinstance(item, (bool, np.bool_, complex, np.complexfloating))
+           for item in np.asarray(values, dtype=object).flat):
+        raise ValueError(f"{name} must contain real numbers without booleans or complex values.")
 
 
 def _readonly_array(values, name: str, shape: tuple) -> np.ndarray:
@@ -221,7 +225,7 @@ def _readonly_array(values, name: str, shape: tuple) -> np.ndarray:
     ValueError
         Values are boolean, nonfinite or inconsistent with the declared shape.
     """
-    _reject_booleans(values, name)
+    _check_real_values(values, name)
     result = np.asarray(values, dtype=float)  # [field-specific units, unchanged]
     if result.ndim != len(shape) or not np.all(np.isfinite(result)):
         kind = "one-dimensional sequence" if len(shape) == 1 else "two-dimensional array"
@@ -302,19 +306,11 @@ class PathwayModelDefinition:
             parameters, tolerance or problem name are invalid; the secondary policy
             is malformed; or a rule references unknown names.
         """
-        states = tuple(map(str, _identifier_tuple(self.state_ids, "state_ids")))
-        pathways = tuple(map(str, _identifier_tuple(self.pathway_ids, "pathway_ids")))
-        if (
-            not states
-            or len(states) != len(set(states))
-            or any(not item for item in states)
-        ):
+        states = _identifier_tuple(self.state_ids, "state_ids")
+        pathways = _identifier_tuple(self.pathway_ids, "pathway_ids")
+        if not states or len(states) != len(set(states)):
             raise ValueError("state_ids must be unique nonempty identifiers.")
-        if (
-            not pathways
-            or len(pathways) != len(set(pathways))
-            or any(not item for item in pathways)
-        ):
+        if not pathways or len(pathways) != len(set(pathways)):
             raise ValueError("pathway_ids must be unique nonempty identifiers.")
         matrix = _readonly_array(  # [state source unit/pathway flux unit]
             self.exchange_matrix, "exchange_matrix", (len(states), len(pathways))
@@ -325,17 +321,18 @@ class PathwayModelDefinition:
         objective = _readonly_array(  # [-]
             self.objective_coefficients, "objective_coefficients", (len(pathways),)
         )
-        _reject_booleans(list(self.parameters.values()), "parameters")
-        _reject_booleans(self.depletion_tolerance, "depletion_tolerance")
-        parameters = {str(key): float(value) for key, value in self.parameters.items()}  # [declared parameter units]
-        if any(not key for key in parameters) or not np.isfinite(
-            list(parameters.values())
-        ).all():
+        if not isinstance(self.parameters, Mapping):
+            raise ValueError("parameters must be a mapping.")
+        _identifier_tuple(self.parameters.keys(), "parameters")
+        _check_real_values(list(self.parameters.values()), "parameters")
+        _check_real_values(self.depletion_tolerance, "depletion_tolerance")
+        parameters = {key: float(value) for key, value in self.parameters.items()}  # [declared parameter units]
+        if not np.isfinite(list(parameters.values())).all():
             raise ValueError("parameters must contain named finite values.")
         tolerance = float(self.depletion_tolerance)  # [mol/m3]
         if not np.isfinite(tolerance) or tolerance < 0.0:
             raise ValueError("depletion_tolerance must be finite and nonnegative.")
-        if not isinstance(self.problem_name, str) or not self.problem_name:
+        if not isinstance(self.problem_name, str) or not self.problem_name.strip():
             raise ValueError("problem_name must be a nonempty string.")
         object.__setattr__(self, "state_ids", states)
         object.__setattr__(self, "pathway_ids", pathways)
@@ -373,14 +370,14 @@ class PathwayModelDefinition:
         ------
         ValueError
             A rule has an unknown type or reference, missing or extra fields,
-            or a negative constant capacity.
+            or a parameter outside its uptake law’s physical domain.
         """
         state_set = set(self.state_ids)
         pathway_set = set(self.pathway_ids)
         parameter_set = set(self.parameters)
         uptake_types = {"constant", "monod", "transfer-cap", "provider"}
         identifiers = tuple(rule.get("identifier") for rule in self.uptake_constraints)
-        if any(not isinstance(item, str) or not item for item in identifiers) or len(
+        if any(not isinstance(item, str) or not item.strip() for item in identifiers) or len(
             identifiers
         ) != len(set(identifiers)):
             raise ValueError("uptake constraint identifiers must be unique nonempty strings.")
@@ -394,7 +391,7 @@ class PathwayModelDefinition:
                     f"{rule['species']!r}."
                 )
             if rule['type'] == 'provider':
-                if set(rule) != required | {'output'} or not isinstance(rule['output'], str) or not rule['output']:
+                if set(rule) != required | {'output'} or not isinstance(rule['output'], str) or not rule['output'].strip():
                     raise ValueError('provider uptake requires a named output')
                 continue
             parameter_fields = {
@@ -416,8 +413,16 @@ class PathwayModelDefinition:
             ]
             if missing:
                 raise ValueError(f"uptake constraint has unknown parameter references: {missing}")
-            if rule["type"] == "constant" and self.parameters[rule["maximum_parameter"]] < 0.:
+            maximum = self.parameters[rule["maximum_parameter"]]  # [flux unit]
+            if rule["type"] == "constant" and maximum < 0.:
                 raise ValueError("constant uptake capacity must be nonnegative")
+            if rule["type"] == "monod":
+                if maximum <= 0. or self.parameters[rule["half_saturation_parameter"]] <= 0.:
+                    raise ValueError("Monod parameters must be positive.")
+            if rule["type"] == "transfer-cap":
+                if (maximum <= 0. or self.parameters[rule["mass_transfer_parameter"]] < 0.
+                        or self.parameters[rule["saturation_parameter"]] < 0.):
+                    raise ValueError("transfer-cap parameters have invalid signs.")
         for rule in self.pathway_bound_rules:
             if (
                 set(rule) != {"type", "species", "pathways"}
@@ -521,6 +526,33 @@ class PathwayOptimizationResult(FluxSolution):
         """
         return self.solver_message
 # Evaluate the explicitly selected secondary minimum-norm objective.
+def _finite_score(coefficients: np.ndarray, fluxes: np.ndarray) -> float:
+    """Evaluate a scalar output at a bounded solution.
+
+    Parameters
+    ----------
+    coefficients : ndarray
+        Output weights [output unit/flux unit], in pathway order.
+    fluxes : ndarray
+        Pathway activities [flux unit] in the same order.
+
+    Returns
+    -------
+    float
+        Weighted sum [declared output unit].
+
+    Raises
+    ------
+    MetabolicNumericalError
+        A finite solution yields a nonfinite output.
+    """
+    with np.errstate(over='ignore', invalid='ignore'):
+        value = float(coefficients @ fluxes)  # [declared output unit]
+    if not np.isfinite(value):
+        raise MetabolicNumericalError('Pathway solution produced a nonfinite output.')
+    return value
+
+
 def _squared_norm(z: np.ndarray) -> float:
     """Evaluate the selected minimum-norm secondary objective.
 
@@ -586,7 +618,7 @@ class ConfiguredPathwayModel:
         self.source_matrix = definition.exchange_matrix
         self.growth_coefficients = definition.growth_coefficients  # [growth units per pathway flux unit]
         self.depletion_tolerance = definition.depletion_tolerance  # [mol/m3]
-        _reject_booleans(exchange_scale, "exchange_scale")
+        _check_real_values(exchange_scale, "exchange_scale")
         if not np.isfinite(exchange_scale) or exchange_scale <= 0.:
             raise ValueError('exchange_scale must be finite and positive')
         self.exchange_scale = float(exchange_scale)  # [mol/(kgDW time) per declared flux unit]
@@ -613,8 +645,7 @@ class ConfiguredPathwayModel:
         Raises
         ------
         ValueError
-            Monod parameters are not positive, transfer-cap parameters have invalid
-            signs, or biomass is not positive for a transfer cap.
+            Biomass is not positive for a transfer cap.
         """
         parameters = self.definition.parameters
         concentration = float(concentrations[rule["species"]])  # [mol/m3]
@@ -626,17 +657,18 @@ class ConfiguredPathwayModel:
             return maximum
         if rule["type"] == "monod":
             half = parameters[rule["half_saturation_parameter"]]  # [mol/m3]
-            if maximum <= 0.0 or half <= 0.0:
-                raise ValueError("Monod parameters must be positive.")
             if concentration <= self.depletion_tolerance:
                 return 0.0
-            return maximum * concentration / (half + concentration)
+            # Normalize before adding so equal large inputs still give half capacity.
+            ratio = half / concentration  # [-]
+            if np.isfinite(ratio):
+                return maximum / (1. + ratio)
+            # Here concentration < 1 and adding it to half cannot affect rounding.
+            return maximum * concentration / half
         if biomass <= 0.0:
             raise ValueError("transfer-cap uptake requires positive biomass concentration.")
         mass_transfer = parameters[rule["mass_transfer_parameter"]]  # [1/declared flux time unit]
         saturation = parameters[rule["saturation_parameter"]]  # [mol/m3]
-        if maximum <= 0.0 or mass_transfer < 0.0 or saturation < 0.0:
-            raise ValueError("transfer-cap parameters have invalid signs.")
         return min(maximum, mass_transfer * saturation / biomass / self.exchange_scale)
 
     # Solve the declared primary pathway objective.
@@ -673,8 +705,8 @@ class ConfiguredPathwayModel:
         MetabolicInfeasibleError
             The LP is infeasible.
         MetabolicNumericalError
-            HiGHS fails, the tie-break fails, or the returned fluxes violate the
-            constraints by more than 1e-8.
+            HiGHS fails, the tie-break fails, or a bounded output is nonfinite, or the
+            returned fluxes violate the constraints by more than 1e-8.
 
         Notes
         -----
@@ -697,7 +729,7 @@ class ConfiguredPathwayModel:
         if isinstance(concentrations, Mapping):
             if set(concentrations) != set(self.state_names):
                 raise ValueError("concentration identifiers must exactly match state_ids.")
-            _reject_booleans(list(concentrations.values()), "concentrations")
+            _check_real_values(list(concentrations.values()), "concentrations")
             state = {name: float(concentrations[name]) for name in self.state_names}  # [mol/m3]
         else:
             values = _readonly_array(  # [declared state concentration units]
@@ -706,7 +738,7 @@ class ConfiguredPathwayModel:
             state = dict(zip(self.state_names, values))
         if not np.isfinite(list(state.values())).all():
             raise ValueError("concentrations must be finite.")
-        _reject_booleans(biomass, "biomass")
+        _check_real_values(biomass, "biomass")
         biomass_value = float(biomass) if biomass is not None else np.nan  # [kgDW/m3]
         if not np.isfinite(biomass_value) or biomass_value <= 0.0:
             raise ValueError("biomass must be finite and positive.")
@@ -717,7 +749,7 @@ class ConfiguredPathwayModel:
         state_index = {name: index for index, name in enumerate(self.state_names)}
         expected = {r['output'] for r in self.definition.uptake_constraints if r['type'] == 'provider'}
         supplied = dict(uptake_limits or {})
-        _reject_booleans(list(supplied.values()), "uptake_limits")
+        _check_real_values(list(supplied.values()), "uptake_limits")
         if set(supplied) != expected or any(not np.isfinite(v) or v < 0. for v in supplied.values()):
             raise ValueError('provider uptake limits must match declared outputs and be finite nonnegative capacities')
         for rule in self.definition.uptake_constraints:
@@ -774,8 +806,8 @@ class ConfiguredPathwayModel:
             )
 
         _check_flux_constraints(result.x, lower, upper, a_ub, b_ub)
-        optimum = float(self.definition.objective_coefficients @ result.x)  # [objective units]
-        normalized_optimum = float(objective_row @ result.x)  # [flux unit]
+        optimum = _finite_score(self.definition.objective_coefficients, result.x)  # [objective units]
+        normalized_optimum = _finite_score(objective_row, result.x)  # [flux unit]
         equality = objective_row[None, :] if objective_scale else None  # [-]
         equality_rhs = np.array([normalized_optimum]) if objective_scale else None  # [flux unit]
         deterministic_bounds = list(bounds)  # [declared pathway flux units]
@@ -821,7 +853,7 @@ class ConfiguredPathwayModel:
         if not source_ranges and result.unique_face:
             source_values = dict(zip(('exchange:' + name for name in self.state_names),
                                      self.source_matrix @ result.x))
-            source_values['growth'] = float(self.growth_coefficients @ result.x)  # [declared specific-growth units]
+            source_values['growth'] = _finite_score(self.growth_coefficients, result.x)  # [declared specific-growth units]
             intervals = MappingProxyType({name: (float(value), float(value))
                                           for name, value in source_values.items()})
         else:
@@ -839,8 +871,8 @@ class ConfiguredPathwayModel:
                               UserWarning, stacklevel=2)
         return PathwayOptimizationResult(
             reaction_ids=self.pathway_ids, fluxes=fluxes,
-            primary_objective=float(self.definition.objective_coefficients @ fluxes),
-            secondary_objective=secondary_value, growth_rate=float(self.growth_coefficients @ fluxes),
+            primary_objective=_finite_score(self.definition.objective_coefficients, fluxes),
+            secondary_objective=secondary_value, growth_rate=_finite_score(self.growth_coefficients, fluxes),
             lower_bounds=lower, upper_bounds=upper,
             active_lower=tuple(name for name, value in zip(self.pathway_ids, fluxes) if value == 0.),
             active_upper=tuple(name for name, value, bound in zip(self.pathway_ids, fluxes, upper)
@@ -931,7 +963,7 @@ class ConfiguredPathwayModel:
                 lower = np.array([pair[0] for pair in bounds])  # [flux unit]
                 upper = np.array([np.inf if pair[1] is None else pair[1] for pair in bounds])  # [flux unit]
                 _check_flux_constraints(solved.x, lower, upper, matrix, capacity)
-                endpoints.append(float(row @ solved.x))  # [reported source unit]
+                endpoints.append(_finite_score(row, solved.x))  # [reported source unit]
             intervals[name] = tuple(endpoints)
         return MappingProxyType(intervals)
 
@@ -1006,7 +1038,8 @@ class ConfiguredPathwayModel:
                                  lower / coordinates, upper / coordinates)
         result.x = z * coordinates  # [declared pathway flux units]
         # FluxSolution records secondary scores in maximization convention.
-        return result, -float(np.sum((result.x / scales) ** 2))
+        relative_flux = result.x / scales  # [-]
+        return result, -_finite_score(relative_flux, relative_flux)
 
     @staticmethod
     def _check_minimum_norm(result, inequality, capacity, equality, rhs, lower, upper):

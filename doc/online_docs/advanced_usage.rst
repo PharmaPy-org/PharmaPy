@@ -308,9 +308,13 @@ in g/L, a 1 g/L physical scale and a refinement-supported tolerance::
     report = estimator.assess_information([1.0], 1e-5)
     print(report['resolved_rank'], report['derivative_refinement_checked'])
 
-This call leaves derivative reliability unchecked until an independent
-:code:`reference_jacobian` is supplied; the example tolerance is illustrative,
-not a universal simulator accuracy specification.
+Without a reference or with zero spectral norm, the relative derivative
+discrepancy is :code:`None`. If scaling exceeds floating-point range,
+rescale the model and its parameter units before assessing rank.
+Use :code:`assess_information` for rank at physical parameter scales, even
+with zero residual degrees of freedom. Use :code:`check_derivatives` to
+evaluate derivative accuracy and :code:`get_identifiability` for a full
+fit report with uncertainty estimates and column-scaled diagnostics.
 
 IPOPT fits report Ipopt's termination outcome in :code:`info`:
 :code:`success`, :code:`status`, :code:`message` and the iteration count

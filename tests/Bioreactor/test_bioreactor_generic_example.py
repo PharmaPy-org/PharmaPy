@@ -50,12 +50,12 @@ def _check_notebook(tmp_path, name, uptake, feed_volume):
         added = np.zeros(len(rows)) if feed_volume is None else np.array([row['feed_applied'] for row in rows])
         feed = 0. if feed_volume is None else feed_volume
         nutrient = 10. + added * 50. * feed - 10. * (biomass - .1)
-        total_mass = 1.0001 + added * 1.005 * feed
+        total_mass = 1.0001 + added * feed
         np.testing.assert_allclose([r['biomass_gdw'] for r in rows], biomass, rtol=1e-6, atol=1e-8)
         np.testing.assert_allclose([r['nutrient_mmol'] for r in rows], nutrient, rtol=1e-6, atol=1e-6)
         np.testing.assert_allclose([r['liquid_plus_biomass_kg'] for r in rows], total_mass, atol=1e-10, rtol=0)
-        # Carrier-basis stock adds 1 L carrier + 5 g solute / (1000 g/L) per declared L.
-        np.testing.assert_allclose([r['liquid_volume_l'] for r in rows], 1. + added * 1.005 * feed, rtol=1e-6)
+        # The feed volume includes solute at a solution density of 1 kg/L.
+        np.testing.assert_allclose([r['liquid_volume_l'] for r in rows], 1. + added * feed, rtol=1e-6)
         assert len(rows) == (61 if feed_volume is None else 62)
         assert (tmp_path / 'trajectories.csv').is_file()
     finally:

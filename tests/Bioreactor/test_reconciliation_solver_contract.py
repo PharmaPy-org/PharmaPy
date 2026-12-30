@@ -87,6 +87,22 @@ def test_target_rejects_invalid_physical_residual_scale(scale):
         ReconciliationTarget('inlet', 2., scale)  # [mmol/h], target and matching residual scale
 
 
+@pytest.mark.parametrize('invalid', [True, np.bool_(False), np.complex128(1+1j)])
+def test_nonreal_quantities_cannot_change_the_declared_problem(invalid):
+    with pytest.raises(ValueError, match='stoichiometry'):
+        ReactionDefinition('input', {'pool': invalid}, 0., 1.)
+    with pytest.raises(ValueError, match='bound'):
+        chain_network().bounds({'inlet': (0., invalid)})
+    with pytest.raises(ValueError, match='target'):
+        ReconciliationTarget('inlet', invalid, 1.)
+    with pytest.raises(ValueError, match='tolerance'):
+        RateReconciledMFAClosure(chain_network(), ('outlet',), tolerance=invalid)
+    closure = RateReconciledMFAClosure(chain_network(), ('outlet',))
+    with pytest.raises(ValueError, match='internal_scale'):
+        closure.solve(MetabolicEnvironment({}), targets=[ReconciliationTarget('inlet', 1., 1.)],
+                      internal_scale=invalid)
+
+
 # With inlet=outlet=v, the objective is (v-2)^2+v^2=2(v-1)^2+2.
 def test_certificate_distinguishes_exact_optimum_from_feasible_wrong_answer():
     network = chain_network()

@@ -2,6 +2,47 @@
 
 import numpy as np
 
+from PharmaPy.Metabolic.pathways import _check_real_values
+
+
+def _inventory_rows(amounts, source_matrix, other_increment, growth_index):
+    """Validate the full source map before selecting depleted rows.
+
+    Parameters
+    ----------
+    amounts, other_increment : array_like
+        Inventory and external contribution [row quantity], one per pool.
+    source_matrix : array_like
+        Source coefficients [row quantity/flux], pools by fluxes.
+    growth_index : int or None
+        Optional growth column.
+
+    Returns
+    -------
+    tuple of ndarray
+        Inventory, source matrix and external contribution in input units.
+
+    Raises
+    ------
+    ValueError
+        Empty, misaligned, nonreal or nonfinite data, or invalid growth column.
+    """
+    for values in (amounts, source_matrix, other_increment):
+        _check_real_values(values, 'inventory')
+    amounts = np.asarray(amounts, dtype=float)  # [row quantity]
+    matrix = np.asarray(source_matrix, dtype=float)  # [row quantity/flux]
+    other = np.asarray(other_increment, dtype=float)  # [row quantity]
+    if (amounts.ndim != 1 or matrix.ndim != 2
+            or not amounts.size or not matrix.shape[1]
+            or matrix.shape[0] != amounts.size
+            or other.shape != amounts.shape
+            or not all(np.isfinite(x).all() for x in
+                       (amounts, matrix, other))):
+        raise ValueError('inventory amounts and source mappings must be finite and aligned')
+    if growth_index is not None and not 0 <= growth_index < matrix.shape[1]:
+        raise ValueError('growth index is outside the declared flux vector')
+    return amounts, matrix, other
+
 
 # Represent finite-step linear inventory constraints on their declared bases.
 class LinearInventoryAvailability:
@@ -53,18 +94,10 @@ class LinearInventoryAvailability:
             of range, or finite inputs overflow the physical conditioning scale.
         """
         # A row represents amount over a step, or amount/time at depletion.
-        self.amounts = np.asarray(amounts, dtype=float).copy()  # [row quantity]
-        self.matrix = np.asarray(source_matrix, dtype=float).copy()  # [row quantity/flux]
-        self.other = np.asarray(other_increment, dtype=float).copy()  # [row quantity]
-        if (self.amounts.ndim != 1 or self.matrix.ndim != 2
-                or not self.amounts.size or not self.matrix.shape[1]
-                or self.matrix.shape[0] != self.amounts.size
-                or self.other.shape != self.amounts.shape
-                or not all(np.isfinite(x).all() for x in
-                           (self.amounts, self.matrix, self.other))):
-            raise ValueError('inventory amounts and source mappings must be finite and aligned')
-        if growth_index is not None and not 0 <= growth_index < self.matrix.shape[1]:
-            raise ValueError('growth index is outside the declared flux vector')
+        amounts, matrix, other = _inventory_rows(amounts, source_matrix, other_increment, growth_index)
+        self.amounts = amounts.copy()  # [row quantity]
+        self.matrix = matrix.copy()  # [row quantity/flux]
+        self.other = other.copy()  # [row quantity]
         self.growth_index = growth_index
         # Initial numerical coordinates use one unit of each declared flux;
         # closures replace this reference with their existing objective scales.
@@ -203,11 +236,12 @@ class LinearInventoryAvailability:
         LinearInventoryAvailability or None
             Rate constraint for exhausted rows only, or None when no pool is empty.
         """
-        rows = np.asarray(amounts) <= 0.
+        amounts, matrix, rates = _inventory_rows(amounts, source_matrix, other_rates, growth_index)
+        rows = amounts <= 0.
         if not rows.any():
             return None
-        return cls(np.zeros(rows.sum()), np.asarray(source_matrix)[rows],
-                   np.asarray(other_rates)[rows], growth_index=growth_index)
+        return cls(np.zeros(rows.sum()), matrix[rows],
+                   rates[rows], growth_index=growth_index)
 
     # Evaluate the original scaled inventory margins and derivatives.
     def residual(self, fluxes):
