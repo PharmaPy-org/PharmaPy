@@ -9,9 +9,9 @@ molecular weight gives the explicit 0.1 g/mmol factor in the rate rule.
 Run from the repository root:
 
 ```sh
-python examples/bioreactors/direct_kinetics/run.py examples/bioreactors/direct_kinetics/batch.json
-python examples/bioreactors/direct_kinetics/run.py examples/bioreactors/direct_kinetics/fed-batch.json
-python examples/bioreactors/direct_kinetics/run.py examples/bioreactors/direct_kinetics/continuous.json
+python examples/bioreactors/direct_kinetics/run.py examples/bioreactors/direct_kinetics/batch/inputs/mechanism.json
+python examples/bioreactors/direct_kinetics/run.py examples/bioreactors/direct_kinetics/fed_batch/inputs/mechanism.json
+python examples/bioreactors/direct_kinetics/run.py examples/bioreactors/direct_kinetics/continuous/inputs/mechanism.json
 ```
 
 Each run uses the same native species, rate rule and explicit additive working
@@ -24,8 +24,8 @@ Independent balances give:
 - Continuous: D = 0.1/h, V(t) = 1, and M(t) = q/(k+D) +
   (1 - q/(k+D)) exp(-(k+D)t).
 
-Concentration is M/V in g/L. The continuous example explicitly selects the hard
-native outlet limiter so equal feed and outlet retain this exact constant-volume
-oracle; the ordinary native default remains smooth. Output-grid spacing is a
+Concentration is M/V in g/L. The continuous example selects the hard
+native limiter. Both limiter settings agree for these undepleted inventories.
+Output-grid spacing is a
 numerical setting and does not determine recipe time units. These cases are
 isothermal and certify balances over the represented species only.

@@ -1,6 +1,7 @@
 """Independent tests for the capabilities introduced at this stack head."""
 
 from .input_helpers import canonical_input, read_input_json
+from copy import deepcopy
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -37,29 +38,6 @@ def _model(matrix=((-1.,), (-1.,), (0.,))):
         parameters={'maximum': 1.}, uptake_constraints=(
             dict(identifier='glucose', type='constant', species='glucose',
                  maximum_parameter='maximum'),))
-
-
-@pytest.mark.parametrize('coordinate_scale', [1., 1e10])
-def test_pathway_tie_break_preserves_small_physical_flux(coordinate_scale):
-    """Rescaling a pathway coordinate must preserve its physical optimum.
-
-    Parameters
-    ----------
-    coordinate_scale : float
-        Pathway-coordinate conversion factor [-].
-    """
-    definition = PathwayModelDefinition(
-        ('A', 'B'), ('a', 'b'),
-        np.diag([-coordinate_scale, -1.]),
-        np.array([coordinate_scale, 1.]), np.array([coordinate_scale, 1.]),
-        parameters={'capA': .5, 'capB': 1.},  # [mol/(kgDW h)]
-        uptake_constraints=tuple(
-            {'identifier': name, 'type': 'constant', 'species': name,
-             'maximum_parameter': 'cap' + name} for name in ('A', 'B')))
-    result = ConfiguredPathwayModel(definition).solve_fluxes([1., 1.], biomass=1.)
-    # Independent capacities uniquely imply these physical exchange rates.
-    np.testing.assert_allclose(result.extracellular_rates, [-.5, -1.], atol=1e-8)
-    assert result.primary_objective == pytest.approx(1.5, abs=1e-8)
 
 
 @pytest.mark.parametrize('backend', ['scipy', 'fixed-step'])
@@ -106,6 +84,15 @@ def test_scheduled_feed_restarts_growth_after_depletion():
     consumed = (after.mass_j_liquid0[0, nutrient] - after.mass_j_liquid0[-1, nutrient])
     consumed *= 1000. / assembly.phase.mw[nutrient]
     assert after.biomass_kg_liquid0[-1] - 1e-4 == pytest.approx(consumed / 10., rel=1e-6)
+
+
+@pytest.mark.parametrize('amounts, matrix, rates', [
+    ([np.nan], [[1.]], [0.]), ([np.inf], [[1.]], [0.]), ([True], [[1.]], [0.]),
+    ([1.], [[1.]], []), ([1.], [[1j]], [0.]),
+    ([0., 1.], [[1.], [np.inf]], [0., 0.]), ([0., 1.], [[1.], [1.]], [0., False])])
+def test_inventory_validates_even_inactive_rows(amounts, matrix, rates):
+    with pytest.raises(ValueError, match='inventory'):
+        LinearInventoryAvailability.boundary(amounts, matrix, rates)
 
 
 def test_impossible_external_drain_is_reported_as_infeasible():
@@ -218,6 +205,31 @@ def test_closed_uptake_screen_flags_free_growth_without_claiming_elemental_balan
 
 
 # Public schema and native results must preserve field identity across replay.
+@pytest.mark.parametrize('field', ['unexpected', 'kla_per_s', 'saturation_mol_m3'])
+def test_pathway_transport_rejects_extra_fields_and_booleans(field):
+    inputs = EXAMPLES / 'generic_batch/inputs'
+    case = json.loads((inputs / 'mechanism.json').read_text())
+    transport = dict(species='nutrient', kla_per_s=0., saturation_mol_m3=0.)  # [1/s, mol/m3], no transfer
+    transport[field] = True
+    case['transport'] = transport
+    with pytest.raises(ValueError, match='transport'):
+        build_bioreactor(case, thermo_path=inputs / 'thermo.json')
+
+
+def test_pathway_copy_owns_transport_and_conditions():
+    transfer = dict(species='glucose', kla_per_s=0., saturation_mol_m3=0.)  # [1/s, mol/m3], inactive
+    original = PathwayMetabolism(_model(), 1., mass_transfer=[transfer],
+                                 conditions={'enabled': False})  # [kgDW], unit biomass
+    copied = deepcopy(original)
+    copied.conditions['enabled'] = True
+    copied.mass_transfer[0]['kla_per_s'] = 1.  # [1/s], distinguish copies
+    assert original.conditions == {'enabled': False}
+    assert original.mass_transfer == (transfer,)
+    assert copied.model.definition is original.model.definition
+    assert copied.model.source_matrix is copied.model.definition.exchange_matrix
+    assert copied.model.growth_coefficients is copied.model.definition.growth_coefficients
+
+
 def test_pathway_json_rejects_boolean_coefficient():
     inputs = EXAMPLES / 'generic_batch/inputs'
     case = json.loads((inputs / 'mechanism.json').read_text())

@@ -8,12 +8,41 @@ and densities remain supplied by native phases; no chemical data are inferred.
 import json
 import re
 from collections.abc import Mapping
+from decimal import Context, Decimal, localcontext
 from pathlib import Path
+from numbers import Real
 
 import numpy as np
 
 
+
 # Centralize declared mass, molar, population, time, and rate-basis conversions.
+def _numbers(value):
+    """Read a scalar or array without coercing Boolean measurements.
+
+    Parameters
+    ----------
+    value : array_like
+        Values in the declared input units.
+
+    Returns
+    -------
+    ndarray
+        Floating values on the original basis and shape.
+
+    Raises
+    ------
+    ValueError
+        An entry is not a real number.
+    """
+    if isinstance(value, np.ndarray) and value.dtype.kind in 'iuf':
+        return np.asarray(value, dtype=float)
+    if not all(isinstance(item, Real) and not isinstance(item, bool)
+               for item in np.asarray(value, dtype=object).flat):
+        raise ValueError("conversion requires real numbers")
+    return np.asarray(value, dtype=float)
+
+
 class BioreactorUnitConverter:
     """Compile biological rate mappings and convert supported physical quantities.
 
@@ -68,7 +97,9 @@ class BioreactorUnitConverter:
                 raise ValueError("pathway flux_time_unit must use s, min, h, or day")
             self.per_second = 1. / self.TIME[flux_time_unit[2:]]  # [1/s per (1/declared time unit)]
             self.exchange_scale = 1.  # [mol/(kgDW time) per flux unit]
-            self.flux_basis = dict(flux_basis or {})
+            if flux_basis is not None and not isinstance(flux_basis, Mapping):
+                raise ValueError('pathway flux_basis must be a mapping')
+            self.flux_basis = {} if flux_basis is None else dict(flux_basis)
             if self.flux_basis:
                 if set(self.flux_basis) != {'exchange', 'growth'}:
                     raise ValueError('pathway flux_basis requires exchange and growth')
@@ -109,11 +140,7 @@ class BioreactorUnitConverter:
         """
         from .input_format import normalize_forward_inputs
         case = dict(case) if isinstance(case, Mapping) else json.loads(Path(case).read_text())
-        if mechanism is not None:
-            mechanism = dict(mechanism) if isinstance(mechanism, Mapping) else json.loads(Path(mechanism).read_text())
-        case, mechanism = normalize_forward_inputs(case, mechanism)
-        if case['biology']['mechanism'] != mechanism['mechanism']:
-            raise ValueError("case and mechanism declarations do not agree")
+        _, mechanism = normalize_forward_inputs(case, mechanism)
         if mechanism['mechanism'] == 'pathway-lp':
             return cls(flux_time_unit=mechanism['flux_time_unit'],
                        flux_basis=mechanism['model'].get('flux_basis'))
@@ -149,11 +176,17 @@ class BioreactorUnitConverter:
         """
         if amount_unit not in cls.MOLAR or time_unit not in cls.TIME:
             raise ValueError('source rates require molecular amount and time units')
-        rates = np.asarray(amount_rates, dtype=float)  # [amount_unit/time_unit]
+        rates = _numbers(amount_rates)  # [amount_unit/time_unit]
         weights = cls._property(molecular_weights, 'molecular_weights')  # [g/mol]
         if rates.shape != weights.shape or not np.isfinite(rates).all():
             raise ValueError('source rates and molecular weights must be finite and aligned')
-        return rates * weights * (cls.MOLAR[amount_unit] / 1000.) / cls.TIME[time_unit]
+        # Convert g/mol to kg per declared amount before multiplying large fluxes.
+        scale = weights * (cls.MOLAR[amount_unit] / 1000.) / cls.TIME[time_unit]  # [(kg/s)/(amount_unit/time_unit)]
+        with np.errstate(over='raise'):
+            try:
+                return rates * scale
+            except FloatingPointError as error:
+                raise ValueError('converted mass rates must be finite') from error
 
     @classmethod
     def rate_basis(cls, declaration, *, growth=False, normalization='10^6 cell', time_unit='day'):
@@ -210,23 +243,24 @@ class BioreactorUnitConverter:
         cells = cls.CELLS  # [cell per declared population unit]
         if normalization not in mass.keys() | cells.keys() or target not in mass.keys() | cells.keys():
             raise ValueError("rate normalization must be cell, 10^6 cell, gDW, or kgDW")
+        content = None
+        if 'biomass_g_per_million_cells' in declaration:
+            content = cls._property(declaration['biomass_g_per_million_cells'],  # [gDW/(10^6 cell)]
+                                    'biomass_g_per_million_cells', scalar=True)
         if normalization in mass and target in mass:
             factor *= mass[target] / mass[normalization]
         elif normalization in cells and target in cells:
             factor *= cells[target] / cells[normalization]
+        elif content is None:
+            raise ValueError('conversion requires biomass_g_per_million_cells')
         else:
-            content = float(cls._property(declaration.get('biomass_g_per_million_cells'),  # [gDW/(10^6 cell)]
-                                          'biomass_g_per_million_cells'))
             factor *= (cells[target] / 1e6 * content / mass[normalization]
                        if normalization in mass else mass[target] * 1e6 / cells[normalization] / content)
-        if 'biomass_g_per_million_cells' in declaration:
-            cls._property(declaration['biomass_g_per_million_cells'], 'biomass_g_per_million_cells')
         if growth:
             if target != '10^6 cell':
                 raise ValueError('amount-based growth requires the per-million-cell target basis')
-            content = float(declaration.get("amount_per_million_cells", 0.))  # [amount_unit/(10^6 cell)]
-            if not np.isfinite(content) or content <= 0.:
-                raise ValueError("biomass growth flux requires positive amount_per_million_cells in amount_unit")
+            content = cls._property(declaration.get('amount_per_million_cells'),  # [amount_unit/(10^6 cell)]
+                                    'amount_per_million_cells', scalar=True)
             factor /= content
         elif "amount_per_million_cells" in declaration:
             raise ValueError("amount_per_million_cells is only used for growth")
@@ -262,13 +296,12 @@ class BioreactorUnitConverter:
         """
         if not isinstance(quantity, Mapping) or set(quantity) != {'value', 'basis'}:
             raise ValueError("rate scale requires value and basis (null means source coordinates)")
-        value = float(quantity['value'])  # [declared quantity unit]
-        if not np.isfinite(value) or value <= 0.:
-            raise ValueError("rate scale must be finite and positive")
+        value = cls._property(quantity['value'], 'rate scale', scalar=True)  # [declared quantity unit]
         source = quantity['basis']
         if source is None:
             return value
-        if not target_basis:
+        if (not isinstance(source, Mapping) or not isinstance(target_basis, Mapping)
+                or not {'amount_unit', 'normalization', 'time_unit'} <= target_basis.keys()):
             raise ValueError("unit-bearing scales require a declared network flux basis")
         source, target = dict(source), dict(target_basis)
         # A flux scale measures the declared amount, not the growth it produces.
@@ -286,14 +319,14 @@ class BioreactorUnitConverter:
                                   time_unit=target['time_unit'])
         amount = 1. if specific else cls.convert(1., source['amount_unit'], target['amount_unit'], **properties)  # [target amount unit / source amount unit]
         converted = value * left / right * amount  # [target flux-basis unit]
-        if not np.isfinite(converted) or converted <= 0.:
-            raise ValueError("converted rate scale must be finite and positive")
+        if np.ndim(converted) or not np.isfinite(converted) or converted <= 0.:
+            raise ValueError("converted rate scale must be a finite positive scalar")
         return converted
 
     # Resolve physical flux bases before external property conversion.
 
     @staticmethod
-    def _property(value, name):
+    def _property(value, name, *, scalar=False):
         """Validate one positive physical property used in a conversion.
 
         Parameters
@@ -302,22 +335,31 @@ class BioreactorUnitConverter:
             Property value, such as molecular weight [g/mol].
         name : str
             Property name for error messages.
+        scalar : bool, optional
+            Require a single value for rate scales and normalization factors.
 
         Returns
         -------
-        ndarray
-            Property as a float array.
+        float or ndarray
+            Positive property on its declared basis, preserving array shape unless scalar.
 
         Raises
         ------
         ValueError
-            The value is missing, nonfinite or not positive.
+            The value is missing, nonfinite, nonpositive or violates the scalar requirement.
         """
         if value is None:
             raise ValueError(f"conversion requires {name}")
-        value = np.asarray(value, dtype=float)  # [property unit specified by name]
+        try:
+            value = _numbers(value)  # [property unit specified by name]
+        except ValueError as error:
+            raise ValueError(f'{name} requires real numbers') from error
         if not np.isfinite(value).all() or np.any(value <= 0.):
             raise ValueError(f"{name} must be finite and positive")
+        if scalar:
+            if value.ndim:
+                raise ValueError(f"{name} must be a scalar")
+            return float(value)
         return value
 
     # Expose the shared observation and quantity conversion boundary.
@@ -361,7 +403,7 @@ class BioreactorUnitConverter:
         """
         if not isinstance(source, str) or not isinstance(target, str):
             raise ValueError("source and target units must be strings")
-        value = np.asarray(value, dtype=float)  # [source unit]
+        value = _numbers(value)  # [source unit]
         if not np.isfinite(value).all():
             raise ValueError("converted quantities must be finite")
         properties = dict(molecular_weight_g_mol=molecular_weight_g_mol,
@@ -375,6 +417,8 @@ class BioreactorUnitConverter:
         if source_rate and target_rate:
             amount_s, volume_s, time_s = source_rate.groups()
             amount_t, volume_t, time_t = target_rate.groups()
+            if volume_s not in cls.VOLUME or volume_t not in cls.VOLUME:
+                raise ValueError('unsupported rate volume units')
             if time_s not in cls.TIME or time_t not in cls.TIME:
                 raise ValueError('unsupported rate time units')
             result = cls.convert(value, amount_s + '/' + volume_s,  # [target concentration/source time]
@@ -402,7 +446,14 @@ class BioreactorUnitConverter:
             carbon = {unit + '-C': scale for unit, scale in cls.MOLAR.items()}
             families = (cls.TIME, cls.VOLUME, cls.MASS, cls.MOLAR, carbon, cls.CELLS)
             common = next((units for units in families if source in units and target in units), None)
-            if common is not None:
+            if common is cls.TIME and target == 's' and source != 's':
+                # Scale the declared decimal before rounding to binary seconds.
+                # A tolerance here could merge distinct samples on either side of a jump.
+                seconds = int(cls.TIME[source])  # [s/source unit], exact integer factors
+                with localcontext(Context()):
+                    result = np.fromiter((Decimal(str(t)) * seconds for t in value.flat),
+                                         dtype=float, count=value.size).reshape(value.shape)  # [s]
+            elif common is not None:
                 result = value * (common[source] / common[target])  # [target unit]
             elif ((source in cls.MOLAR and target in carbon)
                   or (source in carbon and target in cls.MOLAR)):
@@ -424,6 +475,8 @@ class BioreactorUnitConverter:
                 result = value * grams / cls.MASS[target] if to_mass else value * cls.MASS[source] / grams  # [target unit]
             else:
                 raise ValueError(f"unsupported conversion from {source} to {target}")
+        if np.shape(result) != value.shape:
+            raise ValueError("conversion properties must preserve the input shape")
         if not np.isfinite(result).all():
             raise ValueError("unit conversion produced a nonfinite result")
         return float(result) if np.ndim(result) == 0 else np.array(result, copy=True)
