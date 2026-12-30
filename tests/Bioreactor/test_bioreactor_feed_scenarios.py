@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from examples.bioreactors.ecoli_ye_fed_batch.applicability import feed_scenario
+from examples.bioreactors.ecoli_ye_fed_batch.verify_scenarios import feed_scenario
 
 
 INPUTS = Path(__file__).parents[2]/'examples/bioreactors/ecoli_ye_fed_batch/reconciliation/inputs'
@@ -22,7 +22,7 @@ INPUTS = Path(__file__).parents[2]/'examples/bioreactors/ecoli_ye_fed_batch/reco
 @pytest.mark.parametrize('run', ['F10', 'F11'])
 def test_stock_scenario_preserves_scope_and_integrated_dose(run):
     """A 100 g, 60% stock at 1 kg/L delivers exactly 60 g in 0.1 L."""
-    path = INPUTS/('mechanism.json' if run == 'F10' else 'F11/mechanism.json')
+    path = INPUTS/run/'mechanism.json'
     config = json.loads(path.read_text())
     snapshot = deepcopy(config)
     scenario = feed_scenario(config, 100., .6, 1.)  # [g], [-], [kg/L]; exact synthetic stock case.
@@ -54,14 +54,14 @@ def test_stock_scenario_preserves_scope_and_integrated_dose(run):
 @pytest.mark.parametrize('mass, fraction, density', [(0., .6, 1.), (100., 1.1, 1.), (100., .6, 0.), (100., np.nan, 1.)])
 def test_stock_scenario_rejects_invalid_physical_inputs(mass, fraction, density):
     """Invalid mass [g], mass fraction [-] or density [kg/L] fails explicitly."""
-    config = json.loads((INPUTS/'mechanism.json').read_text())
+    config = json.loads((INPUTS/'F10/mechanism.json').read_text())
     with pytest.raises(ValueError, match='Stock mass/density'):
         feed_scenario(config, mass, fraction, density)
 
 
 def test_initial_biomass_assumption_is_not_scored_as_a_measurement():
     """Keep raw data intact and exclude only the documented seeded biomass row."""
-    from examples.bioreactors.ecoli_ye_fed_batch.applicability import measured_points
+    from examples.bioreactors.ecoli_ye_fed_batch.verify_scenarios import measured_points
     reference = {'measurements': {
         'biomass': {'time_h': [0., 2.], 'g_l': [.1, .3]},
         'glucose': {'time_h': [0., 2.], 'g_l': [4., 3.]}}}  # [h], [g/L]; asymmetric source-record fixture.
@@ -78,7 +78,7 @@ def test_initial_biomass_assumption_is_not_scored_as_a_measurement():
 @pytest.mark.unit
 def test_oxygen_transfer_preserves_observation_order_and_rejects_undefined_driving_forces():
     """Independent transfer values cover percent conversion and post-event demand."""
-    from examples.bioreactors.ecoli_ye_fed_batch.applicability import oxygen_transfer
+    from examples.bioreactors.ecoli_ye_fed_batch.verify_scenarios import oxygen_transfer
     rows = np.array([[0., 4.], [1., 6.], [1., 10.], [2., 12.]])  # [h], [g O2/(L h)]; two sides at hour one.
     times = np.array([2., 0., 1., 2., 0., 1., 2., 0., 1.])  # [h]; reordered and repeated observations.
     percent = np.array([25., 50., 0., 100., 125., -5., np.nan, np.inf, 50.])  # [% air saturation].
@@ -99,7 +99,7 @@ def test_oxygen_transfer_preserves_observation_order_and_rejects_undefined_drivi
 @pytest.mark.parametrize('times, percent', [([0., 1.], [50.]), ([[0.]], [[50.]]), ([], []), ([np.nan], [50.])])
 def test_oxygen_transfer_requires_aligned_finite_observation_times(times, percent):
     """Misaligned or invalid observation coordinates must not broadcast silently."""
-    from examples.bioreactors.ecoli_ye_fed_batch.applicability import oxygen_transfer
+    from examples.bioreactors.ecoli_ye_fed_batch.verify_scenarios import oxygen_transfer
     rows = np.array([[0., 4.], [1., 8.]])  # [h], [g O2/(L h)]; asymmetric native-report contract data.
     with pytest.raises(ValueError, match='aligned one-dimensional'):
         oxygen_transfer(rows, times, percent)
@@ -108,7 +108,7 @@ def test_oxygen_transfer_requires_aligned_finite_observation_times(times, percen
 @pytest.mark.unit
 def test_oxygen_transfer_does_not_interpolate_missing_report_times():
     """The declared exact-time policy cannot silently replace a requested sample."""
-    from examples.bioreactors.ecoli_ye_fed_batch.applicability import oxygen_transfer
+    from examples.bioreactors.ecoli_ye_fed_batch.verify_scenarios import oxygen_transfer
     rows = np.array([[0., 4.], [1., 8.]])  # [h], [g O2/(L h)].
     with pytest.raises(KeyError, match='0.5'):
         oxygen_transfer(rows, [.5], [50.])  # [h], [% air saturation]; absent native reporting coordinate.
@@ -120,14 +120,14 @@ def test_oxygen_transfer_does_not_interpolate_missing_report_times():
 def test_nominal_applicability_workflow_matches_full_native_baseline(run):
     """Full maintained recipes retain native states, event sides, units and inputs."""
     from PharmaPy.Bioreactors import build_bioreactor
-    from examples.bioreactors.ecoli_ye_fed_batch.applicability import SPECIES, solve_rows, at_times
-    path = INPUTS/('mechanism.json' if run == 'F10' else 'F11/mechanism.json')
+    from examples.bioreactors.ecoli_ye_fed_batch.verify_scenarios import SPECIES, solve_rows, at_times
+    path = INPUTS/run/'mechanism.json'
     config = json.loads(path.read_text())
     original = deepcopy(config)
     runtime = config['operation']['runtime']['value']  # [h]; unchanged maintained horizon.
     times = np.unique([0., runtime, *[event['time'] for event in config['recipes'][run]]])  # [h]; include every event boundary.
-    actual = solve_rows(config, times)  # Columns: [h], five [g/L], [L], [g O2/(gDW h)], [g O2/(L h)].
-    baseline = build_bioreactor(original, thermo_path=INPUTS.parent.parent/'inputs/thermo.json')
+    actual = solve_rows(config, times, thermo_path=path.with_name('thermo.json'))  # Columns: [h], five [g/L], [L], [g O2/(gDW h)], [g O2/(L h)].
+    baseline = build_bioreactor(original, thermo_path=path.with_name('thermo.json'))
     histories = baseline.solve(report_times=times*3600., verbose=False)  # [s]; exact 3600 s/h.
     native_time = np.concatenate([history.time for history in histories])  # [s].
     native_volume = np.concatenate([history.vessel_vol.reshape(-1) for history in histories])  # [m3].

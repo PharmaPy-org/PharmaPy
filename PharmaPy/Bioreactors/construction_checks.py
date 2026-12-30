@@ -6,6 +6,7 @@ import numpy as np
 from PharmaPy.Phases_Refactored import LiquidPhase
 
 from .BioreactorUnitConverter import BioreactorUnitConverter
+from .input_format import _finite_number
 from .mechanisms import DeclaredStreamDensity
 
 
@@ -80,10 +81,7 @@ def density_contract(operation: Mapping, phase: LiquidPhase) -> tuple:
     if np.ndim(density) != 0 or not np.isfinite(density) or density <= 0.:
         raise ValueError('initial mixture density must be finite, positive and scalar')
     if mode == 'constant-mixture':
-        # WorkingVolume already owns concentration getters; install only the
-        # existing density hook there, without a second competing override.
-        owner = None if operation.get('volume_policy') == 'working-volume' else phase
-        mechanism = DeclaredStreamDensity(density * 1000., owning_phase=owner)  # [kg/m3]; exact L/m3 conversion
+        mechanism = DeclaredStreamDensity(density * 1000.)  # [kg/m3], exact L/m3 conversion
     if not consistent_quantity(float(phase.mass), volume_l * density,
                                operations=phase.num_species + 8):
         raise ValueError('initial_mass_kg must agree with initial_volume and selected density; '
@@ -115,7 +113,7 @@ def reaction_contract(declaration: Optional[Mapping], phase: LiquidPhase) -> dic
     Raises
     ------
     ValueError
-        Declaration is malformed or its complete invariants are violated.
+        Declaration is malformed, a conversion or residual is nonfinite, or a complete invariant is violated.
     """
     if declaration is None:
         return {'status': 'not_assessable', 'reason': 'reaction invariants not declared',
@@ -132,11 +130,15 @@ def reaction_contract(declaration: Optional[Mapping], phase: LiquidPhase) -> dic
     for reaction, coefficients in reactions.items():
         if not isinstance(coefficients, Mapping) or not coefficients or set(coefficients) - set(names):
             raise ValueError(f'reaction {reaction} must name known phase species')
+        if not all(_finite_number(value) for value in coefficients.values()):
+            raise ValueError('reaction coefficients must be finite scalars')
         values = np.asarray([coefficients.get(name, 0.) for name in names], dtype=float)  # [declared amount/extent]
         if values.shape != (len(names),) or not np.isfinite(values).all() or not np.any(values):
             raise ValueError('reaction coefficients must be finite scalars and the reaction nonzero')
         if declaration['basis'] == 'mol/extent':
-            values = values * np.asarray(phase.mw) / 1000.  # [kg/extent]; g/mol to kg/mol
+            values = values * (np.asarray(phase.mw) / 1000.)  # [kg/extent] convert g/mol first
+            if not np.isfinite(values).all():
+                raise ValueError('converted reaction coefficients must be finite')
         columns.append(values)
     matrix = np.column_stack(columns)  # [kg/extent]
     checks = {}
@@ -146,10 +148,12 @@ def reaction_contract(declaration: Optional[Mapping], phase: LiquidPhase) -> dic
         coefficients = item['coefficients']
         if not isinstance(item['unit'], str) or not item['unit'] or not isinstance(coefficients, Mapping) or set(coefficients)-set(names):
             raise ValueError('invariant units and species coefficients must be explicit')
+        if not _finite_number(item['absolute_tolerance']):
+            raise ValueError('invariant tolerance must be a finite real number')
         tolerance = float(item['absolute_tolerance'])  # [invariant unit/extent]
         if not np.isfinite(tolerance) or tolerance < 0.:
             raise ValueError('invariant tolerance must be finite and nonnegative')
-        if not np.isfinite(np.asarray(list(coefficients.values()), dtype=float)).all():
+        if not all(_finite_number(value) for value in coefficients.values()):
             raise ValueError('invariant coefficients must be finite')
         if set(coefficients) != set(names):
             checks[invariant] = {'status': 'not_assessable', 'missing_species': sorted(set(names)-set(coefficients))}
@@ -157,7 +161,14 @@ def reaction_contract(declaration: Optional[Mapping], phase: LiquidPhase) -> dic
         row = np.asarray([coefficients[name] for name in names], dtype=float)  # [invariant unit/kg]
         if row.shape != (len(names),) or not np.isfinite(row).all() or not np.any(row):
             raise ValueError('invariant coefficients must be finite scalars and the invariant nonzero')
-        residual = row @ matrix  # [invariant unit/extent]
+        try:
+            with np.errstate(over='raise', invalid='raise'):
+                residual = row @ matrix  # [invariant unit/extent]
+        except FloatingPointError as error:
+            raise ValueError(f'conservation residual for {invariant} must be finite') from error
+        # Some BLAS implementations return nonfinite values without a signal.
+        if not np.isfinite(residual).all():
+            raise ValueError(f'conservation residual for {invariant} must be finite')
         if np.any(abs(residual) > tolerance):
             raise ValueError(f'declared conservation invariant {invariant} violated: {dict(zip(reactions, residual.tolist()))}')
         checks[invariant] = {'status': 'passed', 'unit': item['unit']+'/extent',

@@ -67,6 +67,19 @@ output-step units never determine physical event times. Volumes, flows, densitie
 and target concentrations use `{unit,value}`; compositions use `{unit,values}`.
 Unknown fields and events beyond runtime are errors.
 
+A terminal state event stops the run before coincident or later operations.
+A zero-flow stop requires an active inlet of the same name.
+
+`semibatch` aliases `fed-batch`. A `flow` always uses solution volume.
+A `feed` defaults to `volume_basis: "solution"`, so its density includes
+the solutes. For older recipes that specify carrier volume before mixing,
+set `volume_basis: "carrier"` on the feed and use carrier density. Solute
+concentrations are per litre of the selected volume. Exclude the carrier
+from the solute list. Omitted density uses `carrier_density_kg_l`.
+
+`stock_to_target` tops up to a minimum. `target_concentration` specifies
+an exact target and rejects a decrease that addition cannot achieve.
+
 `target_concentration` is an idealized solute addition without added liquid
 volume and requires `working-volume`, even for zero dose. Use `stock_to_target`
 with stock composition/density, or a volume-defined feed, for physical additions.
@@ -124,11 +137,12 @@ auxiliary state. Providers must preserve the declared rate and validity contract
 ## 4. Predict measured fields
 
 A measurement declaration (for example
-`examples/bioreactors/ecoli_ye_fed_batch/inputs/observations.json`) names each
+`examples/bioreactors/ecoli_ye_fed_batch/reference/observations.json`) names each
 measured field, the phase species it measures, `quantity: "concentration"`, the
 reported unit (such as `g/L` or `mmol/L`), the source-file `time_key` and
 `value_key`, and `event_side`. At a scheduled event time the solution holds the
-state before and after the event; `pre` selects the first, `post` the second.
+state before and after the event. Choose `pre` or `post` by physical side.
+A post-event snapshot and restart cannot supply a missing pre-event value.
 
 ```python
 observations = read_observations(declaration, reference["measurements"])
@@ -279,7 +293,7 @@ still identifies unknown compositions before a strict-input solve.
 
 ### Carrier, feed and mixture densities
 
-`carrier_density_kg_l` describes the carrier. A feed's `density_kg_l` describes
+`carrier_density_kg_l` describes the carrier. A feed's `density` quantity describes
 that feed. Neither should be silently interpreted as a measured reactor mixture
 density. The optional `operation.density` makes the initial mixture contract
 explicit, without another input file:

@@ -22,11 +22,12 @@ from scipy.integrate import solve_ivp
 from scipy.linalg import expm
 from scipy.optimize import brentq, minimize_scalar
 
+from PharmaPy.Bioreactors import build_bioreactor
 from PharmaPy.Bioreactors.culture import CultureSnapshot
 from PharmaPy.Bioreactors.inventory import LinearInventoryAvailability
 from PharmaPy.Metabolic.closures.base import MetabolicInfeasibleError, MetabolicNumericalError
 from .reconciliation_reference import (
-    compare, CASES as COUPLED_CASES, Reference, load as coupled_load,
+    compare, scaled_error, CASES as COUPLED_CASES, Reference, load as coupled_load,
     network_matrix, quadratic_program,
 )
 
@@ -1315,8 +1316,16 @@ def operation_error(assembly,histories,expected):
     -------
     float
         Largest absolute reference discrepancy divided by OPERATION_SCALES [-].
+
+    Raises
+    ------
+    ValueError
+        Incomplete segments or nonfinite, missing or misaligned observations.
     """
-    return max(float(np.max(abs(network_observed(assembly,h)-r)/OPERATION_SCALES)) for h,r in zip(histories,expected))
+    if not len(histories) or len(histories) != len(expected):
+        raise ValueError('expected one reference per operation segment')
+    return max(scaled_error(network_observed(assembly, history), reference, OPERATION_SCALES)
+               for history, reference in zip(histories, expected))
 
 
 def operation_record_refinement(name, values):
@@ -1435,6 +1444,7 @@ def test_population_equivalent_specific_growth_basis():
     kinetics = config['model']['kinetics']
     kinetics['flux_basis']['growth'] = dict(amount_unit='1', normalization='none', time_unit='day')
     kinetics['kinetic_outputs']['exchange_fluxes']['growth_sink'] = 'growth'
+    del config['rate_provider']['output_units']['growth_flux']
     for reaction in config['network']['reactions']:
         if reaction['identifier'] == 'growth_sink':
             reaction['stoichiometry']['B'] *= 2.
@@ -1920,7 +1930,8 @@ def test_operation_campaign(name,backend):
     if name in ('growth','growth_supply'):
         tighter = operation_reference(case,config,histories,continuous=True,precision=.25)
         nominal = operation_reference(case,config,histories,continuous=True)
-        assert max(np.max(abs(a-b)/OPERATION_SCALES) for a,b in zip(tighter,nominal)) < 2e-7
+        assert len(tighter) == len(nominal) == len(histories)
+        assert max(scaled_error(a, b, OPERATION_SCALES) for a, b in zip(tighter, nominal)) < 2e-7
     if os.environ.get('BIOREACTOR_VERIFICATION_OUTPUT'):
         folder = Path(os.environ['BIOREACTOR_VERIFICATION_OUTPUT'])/name/backend
         folder.mkdir(parents=True,exist_ok=True)
@@ -2020,6 +2031,10 @@ def test_operation_invalid_operations_are_atomic(bad):
     event['time']['value']=0.  # [declared recipe time unit]
     event['volume' if kind=='sample' else 'volume_flow']['value']=value
     config['recipes']['benchmark']=[event]
+    if value < 0.:
+        with pytest.raises(ValueError, match='volume and flow must be nonnegative'):
+            build_case((case, config, thermo))
+        return
     a=build_case((case, config, thermo))
     initial_mass=a.phase.mass_j.copy()
     with pytest.raises(ValueError):
@@ -2051,7 +2066,7 @@ def test_operation_equivalent_units_and_names(name,backend,tmp_path):
 
     Notes
     -----
-    Convert days directly to seconds using the exact 86400 s/day factor, so
+    Scale the declared decimal days by exactly 86400 s/day, so
     each event retains its original floating-point physical coordinate. A
     two-stage day-to-hour-to-second conversion can create a distinct instant;
     nearby events are intentionally not merged by the simulator.
@@ -2062,7 +2077,7 @@ def test_operation_equivalent_units_and_names(name,backend,tmp_path):
     case['operation']['initial_volume']={'value':1000.,'unit':'mL'}
     case['numerics']['step']={'value':.001*86400.,'unit':'s'}  # [s], exact s/day conversion
     for event in config['recipes']['benchmark']:
-        event['time']={'value':event['time']['value']*86400.,'unit':'s'}  # [s], preserve physical coordinates
+        event['time']={'value':float(Decimal(str(event['time']['value'])) * 86400),'unit':'s'}  # [s], preserve physical coordinates
         if 'volume' in event:
             event['volume']={'value':event['volume']['value']*1000.,'unit':'mL'}
         if 'volume_flow' in event:
@@ -2114,35 +2129,44 @@ def test_operation_continuation_does_not_replay_old_events():
     assert first[-1].time[-1]==second[0].time[0]
 
 
-@pytest.mark.parametrize('backend',['fixed-step','scipy'])
+@pytest.mark.parametrize('backend', ['fixed-step', 'scipy'])
 def test_operation_pathway_receives_native_continuous_supply(backend):
-    folder=Path(__file__).parents[2]/'examples/bioreactors/generic_fed_batch/inputs'
-    case=read_input_json(folder/'case.json')
-    config=read_input_json(folder/'mechanism.json')
-    case['operation']['runtime']={'value':.06,'unit':'h'}
-    case['operation']['volume_policy']='working-volume'
-    # Preserve operation_load('combined', backend) solver controls exactly,
-    # without depending on that reconciliation fixture. Steps are [day];
-    # relative tolerances/steps are [-]; atol and state scale use native state units.
-    case['numerics'] = dict(backend='fixed-step', step={'value': .001, 'unit': 'day'},
-        relative_tolerance=None, absolute_tolerance=None, maximum_step=None,
-        jacobian_relative_step=None, jacobian_state_scale=None)
+    """An empty pool consumes exactly the incoming supply.
+
+    Parameters
+    ----------
+    backend : str
+        Fixed-step or adaptive integration of the same unit-volume fixture.
+    """
+    folder = Path(__file__).parents[2] / 'examples/bioreactors/generic_fed_batch/inputs'
+    config = json.loads((folder / 'mechanism.json').read_text())
+    config['operation'].update(runtime={'value': .06, 'unit': 'h'}, volume_policy='working-volume')
+    config['model']['pathways']['pathway_bound_rules'] = []
+    config['state']['species']['amounts']['nutrient'] = 0.  # [mol], no stored supply
+    config['recipes']['fed_batch'] = [dict(
+        time={'value': 0., 'unit': 'h'}, event_type='flow',
+        volume_flow={'value': .1, 'unit': 'L/h'}, composition='supplied',
+        concentrations={'unit': 'mmol/L', 'values': {'nutrient': 1.}})]
+    # Resolve 60 intervals. Keep adaptive error below the inventory audit budget.
+    config['numerical'] = dict(
+        backend=backend, step={'value': .001, 'unit': 'h'}, relative_tolerance=None,
+        absolute_tolerance=None, maximum_step=None, jacobian_relative_step=None,
+        jacobian_state_scale=None)
     if backend == 'scipy':
-        case['numerics'].update(backend='scipy', relative_tolerance=1e-10,
-            absolute_tolerance=1e-15, maximum_step={'value': .002, 'unit': 'day'},
-            jacobian_relative_step=1e-5, jacobian_state_scale=1e-6)
-    case['numerics']['step']={'value':.001,'unit':'h'}
-    config['model']['pathways']['pathway_bound_rules']=[]
-    config['state']['species']['amounts']['nutrient']=0.
-    config['recipes']['fed_batch']=[dict(time={'value':0.,'unit':'h'},event_type='flow',
-        volume_flow={'value':.1,'unit':'L/h'},concentrations={'unit':'mmol/L','values':{'nutrient':1.}},composition='supplied')]
-    a=build_case((case, config, folder/'thermo.json'))
-    h=a.solve()[0]
-    hours=h.time/3600.
-    np.testing.assert_allclose(h.biomass_kg_liquid0,1e-4+1e-5*hours,atol=1e-12,rtol=0.)
-    index=list(a.phase.name_species).index('nutrient')
-    np.testing.assert_allclose(h.mass_j_liquid0[:,index],0.,atol=1e-12,rtol=0.)
-    np.testing.assert_allclose(np.asarray(h.vessel_vol).reshape(-1)*1000.,1.+.1*hours,atol=1e-9,rtol=0.)
+        config['numerical'].update(
+            relative_tolerance=1e-10, absolute_tolerance=1e-15,  # [-, native state units]
+            maximum_step={'value': .002, 'unit': 'day'},
+            jacobian_relative_step=1e-5, jacobian_state_scale=1e-6)  # [-, native state units]
+    assembly = build_bioreactor(config, thermo_path=folder / 'thermo.json')
+    history = assembly.solve()[0]
+    hours = history.time / 3600.  # [h], convert solver seconds
+    # 0.1 L/h × 1 mmol/L × 0.1 kgDW/mol gives 1e-5 kgDW/h.
+    expected = 1e-4 + 1e-5 * hours  # [kgDW], fixture initial mass plus supplied growth
+    index = list(assembly.phase.name_species).index('nutrient')
+    np.testing.assert_allclose(history.biomass_kg_liquid0, expected, atol=1e-12, rtol=0.)
+    np.testing.assert_allclose(history.mass_j_liquid0[:, index], 0., atol=1e-12, rtol=0.)
+    volume = np.asarray(history.vessel_vol).reshape(-1) * 1000.  # [L] from m3
+    np.testing.assert_allclose(volume, 1. + .1 * hours, atol=1e-9, rtol=0.)
 
 
 
@@ -2358,6 +2382,27 @@ def test_reference_comparison_preserves_event_sides_and_requires_coverage():
     assert compare(rows,reference,np.array([1.]),require_all=True)==.25
     with pytest.raises(ValueError,match='every saved time'):
         compare(np.array([[0.,.5,1.5]]),reference,np.array([1.]),require_all=True)
+
+
+def test_incomplete_reference_cannot_report_zero_error():
+    # Equal synthetic channels expose accidental single-column broadcasting.
+    reference = np.array([[0., 0., 1., 1.], [0., 1., 2., 2.]])  # [segment, day, -, -]
+    for invalid in (reference[:, :3], reference[:1], reference[[0, 0]],
+                    np.vstack((reference, [np.nan, 1., 2., 2.]))):
+        with pytest.raises(ValueError, match='coverage|columns|finite|every saved time'):
+            compare(invalid, reference, np.ones(2), require_all=True)
+
+
+def test_operation_comparison_rejects_lost_segments_and_nonfinite_reference():
+    assembly = build_case(operation_load('combined'))
+    histories = assembly.solve(verbose=False)
+    expected = [network_observed(assembly, h) for h in histories]
+    assert len(expected) > 1
+    with pytest.raises(ValueError, match='segment'):
+        operation_error(assembly, histories, expected[:-1])
+    expected[-1][0, 0] = np.nan  # [mmol], corrupt a later segment
+    with pytest.raises(ValueError, match='finite'):
+        operation_error(assembly, histories, expected)
 
 
 def test_operation_budget_retains_the_deadline_boundary():

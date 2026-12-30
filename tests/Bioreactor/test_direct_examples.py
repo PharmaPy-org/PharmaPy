@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from PharmaPy.Bioreactors import build_bioreactor
+from PharmaPy.DataClasses import StateEvent
 
 
 EXAMPLES = Path(__file__).parents[2] / 'examples/bioreactors/direct_kinetics'
@@ -18,10 +19,35 @@ VOLUME_ATOL = 1.e-12  # [m3], one solver absolute-error unit for volume
 
 # These analytical balances are independent of the configured rule evaluator.
 @pytest.mark.integration
-@pytest.mark.parametrize('mode', ['batch', 'fed-batch', 'continuous'])
-def test_direct_examples_follow_independent_balances(mode):
-    document = json.loads((EXAMPLES / (mode + '.json')).read_text())
-    assembly = build_bioreactor(document, thermo_path=EXAMPLES / 'thermo.json')
+@pytest.mark.parametrize('mode, policy', [
+    ('batch', None), ('fed-batch', None), ('continuous', None),
+    ('continuous', 'native'), ('continuous', 'working-volume'),
+])
+def test_direct_examples_follow_independent_balances(mode, policy, tmp_path):
+    """Check inventories and well-mixed stream concentrations against the analytical solution.
+
+    Parameters
+    ----------
+    mode : str
+        Native batch, fed-batch or continuous example.
+    policy : str or None
+        Volume policy for the density challenge, or None for the unmodified example.
+    tmp_path : pathlib.Path
+        Isolated directory for the contrasting pure-component properties.
+    """
+    folder = EXAMPLES / mode.replace('-', '_') / 'inputs'
+    document = json.loads((folder / 'mechanism.json').read_text())
+    thermo_path = folder / 'thermo.json'
+    if policy is not None:
+        # A twofold contrast exposes accidental use of pure densities for the mixture.
+        thermo = json.loads(thermo_path.read_text())
+        for species in thermo.values():
+            species['rho_liq'] = 2000.  # [kg/m3], twice the declared 1 kg/L
+        thermo_path = tmp_path / 'thermo.json'
+        thermo_path.write_text(json.dumps(thermo))
+        document['operation'].update(volume_policy=policy,
+                                     density=dict(mode='constant-mixture', value=1., unit='kg/L'))
+    assembly = build_bioreactor(document, thermo_path=thermo_path)
     histories = assembly.solve()
     history = histories[-1]
     time_h = history.time / 3600.  # [h], seconds per hour is exact
@@ -44,11 +70,180 @@ def test_direct_examples_follow_independent_balances(mode):
                                rtol=0., atol=MASS_ATOL)
     np.testing.assert_allclose(history.vessel_vol, expected_volume,
                                rtol=0., atol=VOLUME_ATOL)
+    if mode == 'continuous':
+        # Nutrient and water sum to the declared density. The outlet tracks the vessel.
+        density = 1000.  # [kg/m3], 1 kg/L
+        inlet = feed_rate / volume_flow  # [kg/m3]
+        outlet = expected_mass[-1] / initial_volume  # [kg/m3]
+        tolerance = MASS_ATOL / initial_volume  # [kg/m3], same inventory budget
+        np.testing.assert_allclose(assembly.unit.inlet_connections[0].stream.mass_conc,
+                                   [inlet, density - inlet], rtol=0., atol=tolerance)
+        np.testing.assert_allclose(assembly.unit.Outlet.mass_conc,
+                                   [outlet, density - outlet], rtol=0., atol=tolerance)
 
 
 @pytest.mark.unit
 def test_direct_input_rejects_unknown_mechanism():
-    document = json.loads((EXAMPLES / 'batch.json').read_text())
+    folder = EXAMPLES / 'batch' / 'inputs'
+    document = json.loads((folder / 'mechanism.json').read_text())
     document['mechanism'] = 'misspelled'
     with pytest.raises(ValueError, match='unsupported biological mechanism'):
-        build_bioreactor(document, thermo_path=EXAMPLES / 'thermo.json')
+        build_bioreactor(document, thermo_path=folder / 'thermo.json')
+
+
+# Fixed steps support scheduled feeds, but cannot locate state-event roots.
+@pytest.fixture
+def fixed_continuous():
+    """Build the continuous example on its declared fixed time grid.
+
+    Returns
+    -------
+    NativeBioreactorAssembly
+        Unsolved vessel with the example's feed and volume controller.
+    """
+    folder = EXAMPLES / 'continuous' / 'inputs'
+    document = json.loads((folder / 'mechanism.json').read_text())
+    numerics = document['numerical']
+    document['numerical'] = dict.fromkeys(numerics)
+    document['numerical'].update(backend='fixed-step', step=numerics['step'])
+    return build_bioreactor(document, thermo_path=folder / 'thermo.json')
+
+
+def stop_surface(time, state, unit):
+    """Locate the end of the second step in the half-hour example.
+
+    Parameters
+    ----------
+    time : float
+        Elapsed time [s].
+    state, unit : object
+        Native state and vessel, unused for a time-only surface.
+
+    Returns
+    -------
+    float
+        Signed time from the stop [s].
+    """
+    return time - 720.  # [s], two 360 s steps
+
+
+@pytest.mark.integration
+def test_fixed_step_continuous_rejects_user_event(fixed_continuous):
+    """A caller's terminal event must reach the native fixed-step guard."""
+    event = StateEvent('stop', stop_surface, terminal=True)
+    fixed_continuous.unit.state_event_list = [event]
+    with pytest.raises(NotImplementedError, match='FixedStepBackend cannot locate state events'):
+        fixed_continuous.solve()
+
+
+@pytest.mark.integration
+def test_fixed_step_continuous_balance(fixed_continuous):
+    """A controlled outlet removes solute while the scheduled feed replenishes it."""
+    assembly = fixed_continuous
+    history = assembly.solve()[-1]
+    # Feed adds 0.0001 kg/h. Conversion and dilution remove 1.1/h,
+    # so each 0.1 h Euler step retains 89% of the deviation from equilibrium.
+    steady_mass = .0001 / 1.1  # [kg]
+    steps = np.arange(6)  # five steps over the example's half hour
+    expected = steady_mass + (.001 - steady_mass) * .89**steps  # [kg], initially 1 g
+    nutrient = assembly.phase.name_species.index('nutrient')
+    np.testing.assert_array_equal(history.time, 360 * steps)  # [s], exact grid
+    np.testing.assert_allclose(history.mass_j_liquid0[:, nutrient], expected,
+                               rtol=0., atol=MASS_ATOL)
+    np.testing.assert_allclose(history.vessel_vol, .001, rtol=0., atol=VOLUME_ATOL)
+
+
+# Terminal events and physical recipe clocks are independent of the report grid.
+@pytest.mark.integration
+@pytest.mark.parametrize('backend', ['scipy', pytest.param('assimulo', marks=pytest.mark.assimulo)])
+@pytest.mark.parametrize('feed_s, terminal', [(1800., True), (720., True), (720., False)])
+def test_terminal_surface_prevents_later_feed(backend, feed_s, terminal):
+    """Only a terminal root at 720 s preempts a coincident or later feed.
+
+    Parameters
+    ----------
+    backend : str
+        Native adaptive solver.
+    feed_s : float
+        Feed time [s] at the root or the batch endpoint.
+    terminal : bool
+        Whether the root stops the batch.
+    """
+    if backend == 'assimulo':
+        pytest.importorskip('assimulo')
+    folder = EXAMPLES / 'batch/inputs'
+    document = json.loads((folder / 'mechanism.json').read_text())
+    document['numerical']['backend'] = backend
+    # A 0.2 L solvent feed at 1 kg/L adds 0.2 kg to the 1 kg batch.
+    document['recipes']['batch'] = [dict(time=dict(value=feed_s, unit='s'), event_type='feed',
+                                       volume=dict(value=.2, unit='L'),
+                                       concentrations=dict(unit='g/L', values={}))]
+    assembly = build_bioreactor(document, thermo_path=folder / 'thermo.json')
+    assembly.unit.state_event_list = [StateEvent('stop', stop_surface, terminal=terminal)]
+    histories = assembly.solve()
+    assert len(histories) == (1 if terminal else 2)
+    # A nanosecond exceeds root-location roundoff on this half-hour clock.
+    assert histories[-1].time[-1] == pytest.approx(720. if terminal else 1800., rel=0., abs=1.e-9)
+    assert assembly.phase.mass == pytest.approx(1. if terminal else 1.2, rel=0., abs=MASS_ATOL)
+
+
+@pytest.mark.integration
+def test_flow_switch_and_recipe_time_basis():
+    folder = EXAMPLES / 'continuous/inputs'
+    document = json.loads((folder / 'mechanism.json').read_text())
+    events = document['recipes']['batch']
+    events.append(dict(events[0], time=.5, volume_flow=dict(value=.5, unit='L/h')))
+    first = build_bioreactor(document, thermo_path=folder / 'thermo.json')
+    reference, final = first.solve()
+    assert final.outlet_vol_flow[0] == pytest.approx(.0005 / 3600., abs=VOLUME_ATOL)
+    document['numerical']['step'] = dict(value=360., unit='s')  # [s], 0.1 h
+    repeated = build_bioreactor(document, thermo_path=folder / 'thermo.json')
+    history, snapshot = repeated.solve()
+    np.testing.assert_array_equal(history.time, reference.time)
+    np.testing.assert_allclose(history.mass_j_liquid0, reference.mass_j_liquid0, atol=MASS_ATOL, rtol=0.)
+    np.testing.assert_array_equal(snapshot.time, final.time)
+    del document['operation']['recipe']['time_unit']
+    with pytest.raises(ValueError, match='time_unit'):
+        build_bioreactor(document, thermo_path=folder / 'thermo.json')
+
+
+@pytest.mark.integration
+def test_solution_feed_matches_integrated_flow():
+    folder = EXAMPLES / 'fed_batch/inputs'
+    document = json.loads((folder / 'mechanism.json').read_text())
+    document['parameters']['rates']['conversion'] = 0.  # [1/h], isolate addition
+    flow = document['recipes']['batch'][0]
+    flow['concentrations']['values']['nutrient'] = 100.  # [g/L], ten percent solute
+    history = build_bioreactor(document, thermo_path=folder / 'thermo.json').solve()[-1]
+    del flow['volume_flow']
+    flow.update(event_type='feed', volume=dict(value=.05, unit='L'))  # [L], 0.1 L/h for half an hour
+    bolus = build_bioreactor(document, thermo_path=folder / 'thermo.json').solve()[-1]
+    for result in (history, bolus):
+        np.testing.assert_allclose(result.mass_j_liquid0[-1], [.006, 1.044], atol=MASS_ATOL, rtol=0.)
+        assert result.vessel_vol[-1] == pytest.approx(.00105, abs=VOLUME_ATOL)
+
+
+def test_inlet_validation_does_not_depend_on_delivery():
+    folder = EXAMPLES / 'fed_batch/inputs'
+    document = json.loads((folder / 'mechanism.json').read_text())
+    flow = document['recipes']['batch'][0]
+    document['operation'].update(volume_policy='native',
+                                 density=dict(mode='constant-mixture', value=1., unit='kg/L'))
+    flow['density']['value'] = 1.1  # [kg/L], 10% more mass than the declared volume permits
+    with pytest.raises(ValueError, match='density disagrees'):
+        build_bioreactor(document, thermo_path=folder / 'thermo.json')
+    flow['volume_flow']['value'] = 0.  # [L/h], an inlet stop
+    flow['density']['value'] = -1.  # [kg/L], impossible even when stopped
+    with pytest.raises(ValueError, match='density must be positive'):
+        build_bioreactor(document, thermo_path=folder / 'thermo.json')
+    flow['density']['value'] = 1.  # [kg/L], valid solution
+    flow['time'] = .25  # [h], midway through the run
+    flow['inlet'] = 'unknown'
+    with pytest.raises(ValueError, match='unknown inlet'):
+        build_bioreactor(document, thermo_path=folder / 'thermo.json')
+    # Declaration order differs from clock order. Stop and restart at the same instant.
+    start = dict(flow, time=0., volume_flow=dict(value=.1, unit='L/h'))
+    document['recipes']['batch'].extend([start, dict(start, time=.25)])
+    assembly = build_bioreactor(document, thermo_path=folder / 'thermo.json')
+    assembly.solve()
+    assert assembly.phase.mass == pytest.approx(1.05, abs=MASS_ATOL, rel=0.)  # 1 kg + 0.1 kg/h for 0.5 h
