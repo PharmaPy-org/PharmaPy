@@ -203,13 +203,13 @@ _PROVIDER_FACTORIES: dict[str, Callable] = {
 
 
 # Register and construct providers through the public extension boundary.
-def register_rate_provider(provider_type, factory):
+def register_rate_provider(provider_type: str, factory: Callable) -> None:
     """Register one new provider constructor without replacing existing types.
 
     Parameters
     ----------
     provider_type : str
-        Name used in the ``rate_provider.type`` input field.
+        Nonblank name used in the ``rate_provider.type`` input field.
     factory : Callable
         ``factory(declaration, definition, expected_outputs)`` returning an
         object with ``evaluate(snapshot, conditions) -> RateProviderResult``.
@@ -217,12 +217,13 @@ def register_rate_provider(provider_type, factory):
     Raises
     ------
     ValueError
-        The name is empty, the factory is not callable, or the type is already
-        registered.
+        The name is not a nonblank string, the factory is not callable,
+        or the type is already registered.
     """
-    provider_type = str(provider_type)
-    if not provider_type or not isinstance(factory, Callable):
-        raise ValueError("provider registration requires a name and callable factory")
+    if not isinstance(provider_type, str) or not provider_type.strip():
+        raise ValueError("provider registration requires a nonblank string name")
+    if not isinstance(factory, Callable):
+        raise ValueError("provider registration requires a callable factory")
     if provider_type in _PROVIDER_FACTORIES:
         raise ValueError(f"biological-rate provider {provider_type!r} is already registered")
     _PROVIDER_FACTORIES[provider_type] = factory
