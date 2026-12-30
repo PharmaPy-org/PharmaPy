@@ -5,11 +5,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from PharmaPy.Bioreactors import BioreactorUnitConverter as Units
 
+from PharmaPy.Bioreactors.culture import CultureSnapshot
 from PharmaPy.Bioreactors.input_format import normalize_forward_inputs
 from PharmaPy.Bioreactors.rate_providers import build_rate_provider
 
-EXAMPLE = Path(__file__).parents[2] / 'examples/bioreactors/direct_kinetics/batch.json'
+EXAMPLE = Path(__file__).parents[2] / 'examples/bioreactors/direct_kinetics/batch/inputs/mechanism.json'
 
 
 # Independent field identities and a single explicit multiplication qualify the handoff.
@@ -40,7 +42,7 @@ def test_real_rule_provider_preserves_named_units_and_value():
     definition = SimpleNamespace(rule_graph=[{'identifier': 'source', 'expression':
         {'op': 'multiply', 'args': [{'parameter': 'rate'}, {'concentration': 'substrate'}]}}],
         parameters={'rate': 2.}, constants={})  # [1/h], concentration below is [mmol/L]
-    snapshot = SimpleNamespace(concentrations_mmol_l={'substrate': 3.})  # [mmol/L]
+    snapshot = CultureSnapshot({'substrate': 3.}, 1., 0., 0., 0., 0.)  # [mmol/L], [L], two [10^6 cells], [g], [10^6 cell day/mL]
     # The known rate lies exactly on both inclusive bounds [mmol/(L h)].
     provider = build_rate_provider({'type': 'rule-graph', 'output_units': {'source': 'mmol/(L h)'},
                                     'validity_domain': {'source': [6., 6.]},
@@ -98,3 +100,33 @@ def test_recipes_require_named_lists_of_events(recipes):
     document['recipes'] = recipes
     with pytest.raises(ValueError, match='recipes'):
         normalize_forward_inputs(document)
+
+
+def test_normalization_keeps_supplied_policy_entries():
+    document = json.loads(EXAMPLE.read_text())
+    assert isinstance(Units.from_inputs(EXAMPLE), Units)
+    document['numerical'].update(method=[], inventory_acceptance={'mass_j': None})
+    definition = SimpleNamespace(rule_graph=[dict(identifier='gain', expression=1.)],
+                                 parameters={}, constants={})
+    for bounds in (None, [], {}):
+        document['rate_provider'] = dict(type='rule-graph', output_units={'gain': '1/h'},
+                                         validity_domain={'gain': bounds})
+        case, model = normalize_forward_inputs(document)
+        assert case['numerics']['method'] == []
+        assert case['numerics']['inventory_acceptance'] == {'mass_j': None}
+        with pytest.raises(ValueError, match='bounds|interval|finite'):
+            build_rate_provider(model['rate_provider'], definition, ('gain',))
+
+
+def test_provider_rejects_invalid_names_units_and_unknown_operands():
+    rule = dict(identifier='rate', expression=1.)  # [1/h], constant unit rate
+    definition = SimpleNamespace(rule_graph=[rule], parameters={}, constants={})
+    declaration = dict(type='rule-graph', output_units={'rate': '1/h'})
+    for units in ({'rate': None}, {'rate': ' '}, {'rate': '1/h', 'extra': '1/h'}):
+        with pytest.raises(ValueError, match='output_units'):
+            build_rate_provider(dict(declaration, output_units=units), definition, ('rate',))
+    for rules in ([rule, rule], [dict(rule, expression={'parameter': 'missing'})],
+                  [dict(rule, expression={'constant': 'missing'})]):
+        definition.rule_graph = rules
+        with pytest.raises(ValueError, match='unique|unknown'):
+            build_rate_provider(declaration, definition, ('rate',))

@@ -247,18 +247,56 @@ def test_scipy_rejects_consumption_of_empty_inventory():
 
 @pytest.mark.assimulo
 @pytest.mark.integration
-def test_cvode_adaptive_contract_resolves_fast_sequential_reaction():
-    """A one-second explicit feasibility horizon must not limit adaptive kinetics."""
+@pytest.mark.parametrize('duration', [5., 10., 20., 30., 40., 50.])
+def test_cvode_adaptive_contract_resolves_fast_sequential_reaction(duration):
+    """A one-second feasibility horizon must not limit adaptive kinetics.
+
+    Parameters
+    ----------
+    duration : float
+        Integration horizon [s], spanning 20 to 200 time constants.
+    """
     pytest.importorskip('assimulo')
     backend = AssimuloBackend({'rtol':1e-8, 'atol':1e-12}, inventory_boundaries=True)
     unit = vessel(backend)
-    times, states = unit.solve_unit(time_grid=np.linspace(0., 5., 26), verbose=False)  # [s], [kg]
+    samples = 26 if duration == 5. else 101  # Original short grid and review regression grid.
+    times, states = unit.solve_unit(time_grid=np.linspace(0., duration, samples), verbose=False)  # [s], [kg]
     times = np.asarray(times)  # [s]; native backends may return a list
     remaining = np.exp(-RATE*times)  # [kg]; exact unit initial mass
     np.testing.assert_allclose(states[:,0], remaining, atol=1e-7, rtol=1e-6)
     np.testing.assert_allclose(states[:,1], RATE*times*remaining, atol=1e-7, rtol=1e-6)
     np.testing.assert_allclose(states[:,:3].sum(axis=1), 1., atol=1e-9, rtol=0.)
     assert backend._inventory_rates is None
+
+
+@pytest.mark.assimulo
+@pytest.mark.integration
+@pytest.mark.parametrize("reporting, rtol", [(None, 1e-6), (False, 1e-6), (False, 5e-7), (True, 1e-6)])
+def test_cvode_reports_full_grid_within_inventory_budget(reporting, rtol):
+    """Check requested rows and restoration after the last CVode step.
+
+    Parameters
+    ----------
+    reporting : bool or None
+        Explicit continuous reporting option, or None for the backend default.
+    rtol : float
+        Relative tolerance [-]. The default and its half exercise different final step sizes.
+    """
+    pytest.importorskip('assimulo')
+    atol = 1e-12  # [kg], one trillionth of the initial reactant charge
+    options = {'atol': atol, 'rtol': rtol}
+    if reporting is not None:
+        options['report_continuously'] = reporting
+    solver = AssimuloBackend(options, inventory_boundaries=True)
+    unit = vessel(solver)
+    grid = np.linspace(0., 30., 101)  # [s], 120 reaction times including the depleted tail
+    times, states = unit.solve_unit(time_grid=grid, verbose=False)  # [s], [kg]
+    np.testing.assert_array_equal(times, grid)
+    assert np.min(states) >= -atol
+    # Analytical intermediate for sequential decay of a unit charge.
+    mass_budget = 1e-6  # [kg], original one ppm of the 1 kg charge for both local settings
+    np.testing.assert_allclose(states[:, 1], RATE * grid * np.exp(-RATE * grid), atol=mass_budget, rtol=0.)
+    assert solver._solver.report_continuously == bool(reporting)
 
 
 @pytest.mark.assimulo
@@ -377,14 +415,14 @@ def test_inventory_endpoint_and_terminal_surface(backend):
     """
     if backend is AssimuloBackend:
         pytest.importorskip('assimulo')
-    for stop in (False, True):
-        # The first step spans half the initial inventory. Both targets
-        # lie at or below the requested absolute error scale.
+    # Positive endpoint, positive root and exact depletion [kg].
+    for stop, remaining in [(False, 2e-7), (True, 1e-6), (True, 0.)]:
+        # The first step spans half the initial inventory.
         solver = backend({'inith': .5}, inventory_boundaries=True)  # [s]
         unit = vessel(solver, mechanism=SequentialReaction(1.))  # [kg/s]
-        remaining = 1e-6 if stop else 2e-7  # [kg], root or one fifth of atol
         if stop:
-            unit.state_event_list = [StateEvent('stop', reactant_threshold, -1, True)]
+            surface = partial(reactant_threshold, threshold=remaining)
+            unit.state_event_list = [StateEvent('stop', surface, -1, True)]
         end = 2. if stop else 1. - remaining  # [s], twice the exhaustion time or just before it
         times, states = unit.solve_unit(time_grid=[0., end], verbose=False)  # [s], [kg]
         # Linear balances are exact up to root location and arithmetic.
@@ -521,6 +559,13 @@ def test_empty_pool_jacobian_stays_on_inactive_branch():
     matrix = jacobian(0., initial)  # [1/s], mass rate per mass
     np.testing.assert_array_equal(matrix[:, 1], 0.)
 
+    # First-order uptake is smooth and has a nonzero slope even at zero.
+    solver = ScipyBackend(options, inventory_boundaries=True)
+    unit = vessel(solver, mechanism=ParallelDecay())
+    initial = solver.compile_integrator(unit, verbose=False)  # [kg]
+    matrix = solver.controlled_jacobian(initial.size)(0., initial)  # [1/s]
+    np.testing.assert_allclose(matrix[:, 1], [0., -1., 1., 0.], atol=0., rtol=1e-6)
+
 
 @pytest.mark.integration
 @pytest.mark.parametrize('backend', [ScipyBackend, pytest.param(AssimuloBackend, marks=pytest.mark.assimulo)])
@@ -542,3 +587,103 @@ def test_fast_solve_leaves_phases_at_reported_endpoint(backend):
     # Allow roundoff only in the native phase's mass-fraction round trip.
     np.testing.assert_allclose(unit.create_solver_init_states(), states[-1],
                                rtol=4 * np.finfo(float).eps, atol=0.)
+
+
+# Independent boundary challenges with analytic equal-mass balances.
+class Intermediate(SequentialReaction):
+    """A feeds B at twice the unit inverse time while B drains at a fixed capacity."""
+
+    def get_solver_state_rates(self, process, phase, **kwargs):
+        """Keep the second sink feasible at an empty intermediate.
+
+        Parameters
+        ----------
+        process : IntraPhaseProcess
+            Native phase owner.
+        phase : LiquidPhase
+            Inventories [kg].
+        **kwargs : dict
+            Unused solver context.
+
+        Returns
+        -------
+        TransferResult
+            Balanced source vector [kg/s].
+        """
+        first = 2. * phase.mass_j[0]  # [kg/s], initial supply twice capacity
+        capacity = 1.  # [kg/s], selected to produce a fill-drain cycle
+        second = capacity if phase.mass_j[1] > 0. else min(first, capacity)  # [kg/s]
+        return TransferResult({StateKey('mass_j', process.phaseref):
+                               np.array([-first, first - second, second, 0.])}, {}, 0.)
+
+
+@pytest.mark.parametrize('method', ['BDF', 'RK45', 'Radau', 'LSODA'])
+def test_initially_empty_intermediate_drains(method):
+    """B grows then drains before one second since B(t) = 1-exp(-2t)-t while positive.
+
+    Parameters
+    ----------
+    method : str
+        SciPy solver.
+    """
+    unit = vessel(ScipyBackend(method=method, inventory_boundaries=True), mechanism=Intermediate())
+    _, states = unit.solve_unit(time_grid=[0., .25, 1., 2.], verbose=False)  # [s], [kg]
+    assert states[1, 1] == pytest.approx(.75 - np.exp(-.5), abs=1e-3)  # [kg], default rtol times charge
+    np.testing.assert_allclose(states[-2:, 1], 0., atol=1e-6)  # [kg], default atol
+    np.testing.assert_allclose(states.sum(axis=1), 2., atol=1e-12, rtol=0.)
+
+
+@pytest.mark.parametrize('method, charges', [
+    (method, charges) for method in ('BDF', 'RK45', 'Radau', 'LSODA')
+    for charges in ((1., 1., 1.), tuple(range(1, 9)))
+] + [('RK45', (1., 3., 5.))])  # [kg] per pool
+def test_coincident_pools_near_end(method, charges):
+    """Equal roots share a restart. Distinct numerical crossings must make progress.
+
+    Parameters
+    ----------
+    method : str
+        SciPy solver.
+    charges : tuple
+        Mass per reactant [kg]. Each phase drains both pools in one second.
+    """
+    # Eight pairs exceed the default short-segment guard if every newly
+    # depleted pool counts as chatter. Keep the one-restart check for equal roots.
+    limits = {'max_restarts': 1} if len(charges) == 3 else {}
+    solver = ScipyBackend({'first_step': .5}, method=method, inventory_boundaries=True,
+                          **limits)  # [s], imposed step longer than remaining interval
+    unit = MultiPhaseVessel(isothermal=True, integrator=solver)
+    phases = []
+    processes = []
+    for index, charge in enumerate(charges):
+        phase = LiquidPhase(THERMO, mass=2. * charge, mass_frac=[.5, .5, 0., 0.], verbose=False)  # [kg], [-]
+        sink = ParallelDecay(charge)  # [kg/s], one second to empty each pool
+        phase.mechanisms = sink
+        phases.append(phase)
+        processes.append(IntraPhaseProcess(PhaseRef('liquid', index), sink))
+    unit.Phases = phases
+    unit.intraphase_processes = processes
+    unit.compile_structure()
+    times, states = unit.solve_unit(runtime=1.1, verbose=False)  # [s], [kg]
+    assert np.all(np.diff(times) > 0.)
+    assert times[-1] == pytest.approx(1.1, rel=0., abs=np.spacing(1.1))
+    expected = [[0., 0., 2. * mass, 0.] for mass in charges]  # [kg], both pools become product
+    # Allow arithmetic error only for each linear mass balance.
+    budget = 1e-12  # [kg], one trillionth of the smallest charge
+    inventory = states.reshape(len(times), -1, 4)  # [kg], time by phase by component
+    np.testing.assert_allclose(inventory[-1], expected, atol=budget, rtol=0.)
+    np.testing.assert_allclose(inventory.sum(axis=2) - 2. * np.asarray(charges), 0.,
+                               atol=budget, rtol=0.)
+
+
+def test_separate_crossings_preserve_trace_carrier():
+    """Only the declining pools cross zero, at half and three quarters of a second."""
+    solver = ScipyBackend(method='RK45', inventory_boundaries=True)
+    unit = vessel(solver, mechanism=ParallelDecay(1.))  # [kg/s] per reactant
+    trace = np.finfo(float).eps  # [kg], one spacing at the unit mass
+    charges = np.array([.5, .75, 0., trace])  # [kg], last component is inert
+    unit.Phases[0].updatePhase(mass=charges.sum(), mass_frac=charges / charges.sum())
+    _, states = unit.solve_unit(time_grid=[0., .625, 1.], verbose=False)  # [s], [kg]
+    assert solver.statistics['nrestarts'] == 2
+    np.testing.assert_allclose(states[:, 3], trace, atol=0., rtol=np.finfo(float).eps)
+    np.testing.assert_allclose(states[1, :2], [0., .125], atol=1e-6, rtol=0.)  # [kg], default atol

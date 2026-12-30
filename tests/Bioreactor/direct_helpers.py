@@ -46,11 +46,13 @@ def native_case(*, rate=0., step=.05, fixed=False, flow=False, pulse=False, doma
     config['operation']['runtime']['value'] = .5  # [h]
     config['operation']['volume_policy'] = 'working-volume'
     config['operation']['mode'] = 'fed-batch' if flow or pulse else 'batch'
-    config['numerical']['step']['value'] = step
+    config['numerical']['step']['value'] = step  # [h]
     if fixed:
         config['numerical'] = dict.fromkeys(config['numerical'])
         config['numerical'].update(backend='fixed-step', step={'unit': 'h', 'value': step})
     events = []
+    # Times [h], flows [L/h], sample and pulse volumes [L]. Both protocols
+    # use 1 kg/L solution. A 0.1 L pulse at 20 g/L adds 2 g to the initial 1 g.
     if flow:
         events = [{'event_type': 'flow', 'time': 0., 'volume_l_h': .1,
                    'concentrations_g_l': {'nutrient': 1.}, 'density_kg_l': 1., 'composition': 'supplied'},
@@ -60,6 +62,7 @@ def native_case(*, rate=0., step=.05, fixed=False, flow=False, pulse=False, doma
                    'concentrations_g_l': {'nutrient': 20.}, 'density_kg_l': 1., 'volume_basis': 'solution'}]
     config['recipes']['batch'] = events
     if domain:
+        # [mmol/L], 15 lies between 10 initially and 30/1.1 after the pulse.
         config['rate_provider'] = {'type': 'rule-graph',
             'output_units': {'gain': 'g/(L h)', 'loss': 'g/(L h)'},
             'validity_domain': {'substrate': [0., 15.]}, 'extrapolation': 'allow'}
