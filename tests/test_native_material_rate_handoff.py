@@ -127,7 +127,8 @@ def transport_reactor(mechanism: Mechanism) -> ContinuousReactor:
     ContinuousReactor
         Real vessel with 1 kg charge, 0.02 kg/s feed and native volume control.
     """
-    unit = ContinuousReactor(isothermal=True, integrator=FixedStepBackend())
+    # The constant positive outlet never switches sign on this one-step grid.
+    unit = ContinuousReactor(isothermal=True, integrator=FixedStepBackend(), emit_events=False)
     unit.Phases = LiquidPhase(THERMO, mass=INITIAL.sum(), mass_frac=INITIAL,
                              verbose=False)
     unit.Inlet = LiquidStream(THERMO, mass_flow=FEED_RATE,

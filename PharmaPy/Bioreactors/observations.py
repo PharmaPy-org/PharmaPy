@@ -71,7 +71,7 @@ def _validate_declaration(declaration: Mapping,
     keys = set(declaration) - {"$comment"}
     if keys != _DECLARATION_FIELDS:
         raise ValueError(f"measurement declaration requires exactly {sorted(_DECLARATION_FIELDS)}")
-    if declaration["schema_version"] != 1:
+    if type(declaration["schema_version"]) is not int or declaration["schema_version"] != 1:
         raise ValueError("unsupported measurement schema_version")
     if declaration["time_unit"] not in BioreactorUnitConverter.TIME:
         raise ValueError("measurement time_unit must be s, min, h or day")
@@ -84,6 +84,9 @@ def _validate_declaration(declaration: Mapping,
             raise ValueError("measurement field names must be nonempty strings")
         if not isinstance(field, Mapping) or set(field) != _FIELD_KEYS:
             raise ValueError(f"measurement field {name!r} requires exactly {sorted(_FIELD_KEYS)}")
+        columns = field['time_key'], field['value_key']
+        if not all(isinstance(key, str) and key.strip() for key in columns) or columns[0] == columns[1]:
+            raise ValueError(f"measurement field {name!r} requires distinct nonempty time and value keys")
         if field["quantity"] not in _QUANTITIES:
             raise ValueError(f"measurement field {name!r} quantity must be concentration or temperature")
         if field["event_side"] not in _EVENT_SIDES:
@@ -125,10 +128,17 @@ def _predict_fields(assembly, histories, fields: Mapping, sampling: Mapping) -> 
         An exact requested time is absent from the accepted solution.
     """
     names = list(assembly.phase.name_species)
-    times = np.concatenate([np.asarray(h.time, dtype=float) for h in histories])  # [s]
-    masses = np.concatenate([np.asarray(h.mass_j_liquid0, dtype=float) for h in histories])  # [kg]
-    volumes = np.concatenate([np.asarray(h.vessel_vol, dtype=float).reshape(-1)
-                              for h in histories])  # [m3]
+    from .construction import _ordered_events
+    from .diagnostics import _boundary_rows, _segments
+
+    segments = _segments(histories, 'mass_j_liquid0', names)
+    times = np.concatenate([time for time, _ in segments])  # [s]
+    masses = np.concatenate([values for _, values in segments])  # [kg]
+    volumes = np.concatenate([values[:, 0] for _, values in _segments(histories, 'vessel_vol')])  # [m3]
+    # A saved history may precede the assembly's current solve window.
+    recipe = _ordered_events(assembly.events, assembly.event_time_unit)
+    jumps = {time for time, event in recipe if event['event_type'] != 'flow'}
+    boundaries = _boundary_rows(histories, segments)
     predicted = {}
     for name, field in fields.items():
         rows = []
@@ -137,7 +147,13 @@ def _predict_fields(assembly, histories, fields: Mapping, sampling: Mapping) -> 
             if not matches.size:
                 raise RuntimeError(f"sampling time {time} s for {name!r} is absent from the solution; "
                                    "solve with report_times=sampling_times(observations)")
-            rows.append(matches[0] if field["event_side"] == "pre" else matches[-1])
+            if time in jumps:
+                key = (time, field['event_side'])
+                if key not in boundaries:
+                    raise ValueError(f"requested event side unavailable at {time} s")
+                rows.append(boundaries[key])
+            else:
+                rows.append(matches[0] if field['event_side'] == 'pre' else matches[-1])
         if field["quantity"] == "temperature":
             temperatures = np.concatenate([np.asarray(h.global_temp, dtype=float).reshape(-1)
                                            for h in histories])  # [K]
@@ -150,7 +166,7 @@ def _predict_fields(assembly, histories, fields: Mapping, sampling: Mapping) -> 
                 concentration, "kg/m3", field["unit"],
                 molecular_weight_g_mol=assembly.phase.mw[index])  # [field unit]
         predicted[name] = Measurement(name, sampling[name], np.atleast_1d(values),
-            units=field['unit'], basis=field['quantity'], event_side=field['event_side'])
+            units=field['unit'], basis=field['quantity'], x_units='s', event_side=field['event_side'])
     return predicted
 
 
@@ -254,23 +270,32 @@ def predict_measurements(assembly: "NativeBioreactorAssembly", histories: Sequen
     Raises
     ------
     ValueError
-        Observation fields, units, times or event sides disagree with the declaration.
+        The declaration is invalid for the assembly's phase, or the
+        observations do not cover exactly the declared fields, or the
+        requested side of an operation is absent.
     RuntimeError
         An exact requested time is absent from accepted states.
 
     Notes
     -----
-    Concentration is native species mass divided by liquid volume, converted
-    using molecular weight when necessary. Temperature uses native global_temp
-    and the exact Celsius offset of 273.15 K. Pre selects the first state at
-    an event instant; post selects the last after all same-time events.
+    A concentration is the species inventory divided by the recorded liquid
+    volume, ``mass_j / vessel_vol`` [kg/m3], converted to the declared unit
+    with the phase molecular weight. At a material event, ``event_side``
+    selects the recorded state before (``'pre'``) or after (``'post'``)
+    the operation. Repeated timestamps alone do not identify these sides.
+    Temperature is reported in kelvin or degrees Celsius.
     """
     fields = _validate_declaration(declaration, assembly.phase.name_species)
     if list(observations.measurements) != list(fields):
-        raise ValueError('observations must cover exactly the declared fields in order')
+        raise ValueError("observations must cover exactly the declared fields in order")
+    original = observations.kwargs.get('declaration')
+    if original is not None and original['fields'] != fields:
+        raise ValueError('measurement identity differs from the retained declaration')
     sampling_times(observations)
     for name, field in fields.items():
         measurement = observations.measurements[name]
+        if measurement.basis != field['quantity']:
+            raise ValueError('measurement identity requires the declared quantity basis')
         if measurement.event_side != field['event_side'] or measurement.units != field['unit']:
             raise ValueError('measurement event side and units must match the declaration')
     sampled = {name: item.x for name, item in observations.measurements.items()}  # [s]
@@ -345,10 +370,7 @@ def simulate_measurements(parameters: ArrayLike, time_s: ArrayLike, *,
     """
     if definition is not None:
         raise ValueError('separate bioreactor inputs are unsupported; supply one canonical combined case')
-    values = np.asarray(parameters)  # [parameter-specific input units]
-    if (values.ndim != 1 or values.dtype.kind not in 'iuf'
-            or not np.isfinite(values).all()):
-        raise ValueError('parameter vector must be one-dimensional, finite and real')
+    values = _numeric_vector(parameters, 'parameter vector')  # [parameter-specific input units]
     if isinstance(parameter_names, str):
         raise ValueError('parameter_names must be a nonempty sequence of unique paths')
     names = tuple(parameter_names)
@@ -357,9 +379,8 @@ def simulate_measurements(parameters: ArrayLike, time_s: ArrayLike, *,
         raise ValueError('parameter_names must be nonempty unique scalar paths')
     if values.shape != (len(names),):
         raise ValueError('parameter vector must match parameter_names in length')
-    times = np.asarray(time_s)  # [s]
-    if (times.ndim != 1 or not times.size or times.dtype.kind not in 'iuf'
-            or not np.isfinite(times).all()):
+    times = _numeric_vector(time_s, 'requested times [s]')  # [s]
+    if not times.size:
         raise ValueError('requested times must be a nonempty finite real vector [s]')
     fields = _validate_declaration(declaration)
     if source_data is not None:

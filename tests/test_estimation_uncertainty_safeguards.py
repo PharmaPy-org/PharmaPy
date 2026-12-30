@@ -4,12 +4,15 @@ The mean of [1, 2, 3, 4, 5] g/L is exactly 3 g/L. One evaluation fits
 that seed but cannot fit bootstrap datasets with different means.
 """
 
+import json
 import warnings
 from functools import partial
 
+import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 from scipy.optimize import Bounds, least_squares
+from scipy.stats import t
 
 from PharmaPy.ParamEstim import Experiment, Measurement, ParameterEstimation
 from PharmaPy.StatsModule import StatisticsClass, _interval_bounds, _linearized_covariance
@@ -58,6 +61,31 @@ def scipy_optimizer(seed, objective_fun, gradient_fun, **options):
         Real solver status and fitted values [model parameter units].
     """
     return least_squares(partial(objective_fun, out_array=True), seed, **options)
+
+
+def shared_optimizer(seed, objective_fun, gradient_fun, *, bounds):
+    """Apply one shared numerical range through real SciPy least squares.
+
+    Parameters
+    ----------
+    seed : ndarray
+        Initial values in fitted parameter order and units.
+    objective_fun, gradient_fun : callable
+        Native residual and derivative callbacks. SciPy differences residuals.
+    bounds : None
+        Required keyword delegating constraints to the adapter. Reported
+        limits are output metadata and must never be replayed as input.
+
+    Returns
+    -------
+    scipy.optimize.OptimizeResult
+        Fit with the applied limits in the adapter's single-pair layout.
+    """
+    assert bounds is None, 'Expected explicit bounds=None on every fit'
+    limits = [(0., np.inf)]  # [parameter units] nonnegative concentrations and rates
+    result = scipy_optimizer(seed, objective_fun, gradient_fun, bounds=limits[0])
+    result['bounds'] = limits  # [parameter units]
+    return result
 
 
 def scipy_parameters(seed, objective_fun, gradient_fun, **options):
@@ -219,10 +247,13 @@ def test_custom_ambiguous_bounds_warn_without_losing_intervals():
     experiment = Experiment({'concentration': Measurement('concentration', times,
         values, uncertainty=1., units='g/L', x_units='s')})
     intervals = []
-    for method in ('least_squares', scipy_optimizer):
+    for method in ('least_squares', scipy_optimizer, shared_optimizer):
         estimator = ParameterEstimation(affine_model, [initial, rate], {'run': experiment},
             output_names=('concentration',), name_params=['initial', 'rate'])
-        estimator.optimize_fn(method=method, bounds=bounds, verbose=False)
+        if method is shared_optimizer:
+            estimator.optimize_fn(method=method, optim_options={'bounds': None}, verbose=False)
+        else:
+            estimator.optimize_fn(method=method, bounds=bounds, verbose=False)
         np.testing.assert_allclose(estimator.params_convg, [initial, rate], rtol=1e-7, atol=0.)  # [g/L; g/(L s)]; independently known linear-fit coefficients
         if callable(method):
             with pytest.warns(RuntimeWarning, match='Custom optimizer bounds cannot be interpreted'):
@@ -232,7 +263,51 @@ def test_custom_ambiguous_bounds_warn_without_losing_intervals():
         intervals.append(np.array([result['initial'], result['rate']]))  # [g/L; g/(L s)]
         assert intervals[-1].shape == (2, 2)
         assert np.isfinite(intervals[-1]).all()
-    np.testing.assert_allclose(intervals[1], intervals[0], rtol=1e-7, atol=0.)  # [-]; smooth linear model, finite-difference roundoff
+    for custom in intervals[1:]:
+        np.testing.assert_allclose(custom, intervals[0], rtol=1e-7, atol=0.)  # [-] finite-difference roundoff
+
+
+def test_custom_bootstrap_preserves_explicit_none_and_reported_limits():
+    """The adapter requires the keyword even when choosing its own limits."""
+    estimator = mean_estimator(np.arange(1., 6.))
+    estimator.optimize_fn(method='custom', verbose=False,
+                          optim_options={'optimizer': shared_optimizer, 'bounds': None})
+    statistics = StatisticsClass(estimator)
+    samples = _seeded(statistics.get_bootsamples, 32)[0]  # [g/L] same draws as the mean test
+    draws = _seeded(statistics.bootstrap_params, 32)  # [g/L]
+    np.testing.assert_allclose(draws, np.mean(samples, axis=1), atol=1e-7, rtol=0.)
+    np.testing.assert_array_equal(estimator.info_opt['bounds'], [(0., np.inf)])
+    assert estimator.optim_options['bounds'] is None
+
+
+def test_pairwise_accepts_finite_draws_and_rejects_failed_refits():
+    """Plot both draw sources before and after computing intervals, then fail one refit."""
+    times = np.arange(5.)  # [s] overdetermined straight line
+    values = np.array([3., 4., 5., 6., 7.1])  # [g/L] unit slope with one perturbed endpoint
+    seed = [3., 1.]  # [g/L, g/(L s)] unperturbed intercept and slope
+    estimator = ParameterEstimation(affine_model, seed, times, values)
+    estimator.optimize_fn(verbose=False)
+    statistics = StatisticsClass(estimator)
+    draws = _seeded(statistics.bootstrap_params, 32)  # [g/L, g/(L s)] as in the mean fit
+    assert np.isfinite(draws).all()
+    # Intercept limits use the fit variance for stored draws and the
+    # sample variance for explicitly supplied draws, both with n - 2 DOF.
+    fit_sd = np.sqrt(estimator.covar_params[0, 0])  # [g/L]
+    draw_sd = np.std(draws[:, 0], ddof=1)  # [g/L]
+    critical = t.ppf((1 + statistics.alpha) / 2, len(times) - 2)  # [-] two-sided
+    for source, deviation in ((None, fit_sd), (draws, draw_sd)):
+        axes = statistics.plot_pairwise(boots=source)
+        try:
+            limits = [line.get_xdata()[0] for line in axes[1, 0].lines
+                      if np.isclose(*line.get_xdata(), rtol=0., atol=0.)]  # [g/L] vertical lines
+            expected = estimator.params_convg[0] + np.array([-1, 1]) * critical * deviation  # [g/L]
+            np.testing.assert_allclose(sorted(limits), expected, rtol=1e-12)  # [-] covariance roundoff
+        finally:
+            plt.close(axes[0, 0].figure)
+    draws[0] = np.nan  # [g/L, g/(L s)] one failed refit
+    for source in (draws, None):
+        with pytest.raises(ValueError, match='nonfinite'):
+            statistics.plot_pairwise(boots=source)
 
 
 def test_interval_bounds_preserve_ipopt_parameter_pairs():
@@ -243,6 +318,7 @@ def test_interval_bounds_preserve_ipopt_parameter_pairs():
 
 
 def test_information_assessment_uses_exact_mean_derivative():
+    """Separate a verified mean derivative from an unchecked JSON report."""
     estimator = mean_estimator([1., 2., 3., 4., 5.])
     # Unit standard deviations make d(weighted residual)/d(mean) exactly one.
     exact = np.ones((1, 5))  # [L/g]
@@ -251,6 +327,45 @@ def test_information_assessment_uses_exact_mean_derivative():
     assert report['derivative_refinement_checked']
     np.testing.assert_allclose(report['scaled_singular_values'], [np.sqrt(5.)], rtol=1e-8)
     assert report['relative_derivative_discrepancy'] < 1e-8
+    unchecked = estimator.assess_information([1.], 1e-5)
+    assert json.loads(json.dumps(unchecked, allow_nan=False))['full_rank'] is True
+    assert unchecked['relative_derivative_discrepancy'] is None
+    assert not unchecked['derivative_refinement_checked']
+
+
+def test_information_rejects_unrepresentable_spectrum():
+    """Five unit derivatives have norm sqrt(5), exceeding two."""
+    estimator = mean_estimator(np.arange(1., 6.))
+    scale = np.finfo(float).max / 2  # [g/L] finite entries but overflowing norm
+    reference = np.full((1, 5), np.finfo(float).max / 2)  # [L/g] same limit for the error norm
+    tolerance = 1e-5  # [-] same derivative resolution as the mean fit above
+    safe = estimator.assess_information([scale / 2], tolerance)
+    assert safe['full_rank']
+    with pytest.raises(ValueError, match='rescale'):
+        estimator.assess_information([scale], tolerance)
+    with pytest.raises(ValueError, match='rescale'):
+        estimator.assess_information([1.], tolerance, reference)
+
+
+@pytest.mark.parametrize('invalid', [True, 1 + 1j])
+def test_information_rejects_nonreal_inputs(invalid):
+    """Reject Boolean and complex data before casting to floats.
+
+    Parameters
+    ----------
+    invalid : bool or complex
+        Invalid entry in a scale [g/L], relative tolerance [-] or derivative [L/g].
+    """
+    estimator = mean_estimator(np.arange(1., 6.))
+    tolerance = 1e-5  # [-] same derivative resolution as the mean fit
+    with pytest.raises(TypeError, match='parameter_scales'):
+        estimator.assess_information([invalid], tolerance)
+    with pytest.raises(TypeError, match='relative_tolerance'):
+        estimator.assess_information([1.], invalid)
+    with pytest.raises(TypeError, match='reference_jacobian'):
+        estimator.assess_information([1.], tolerance, np.full((1, 5), invalid))
+    with pytest.raises(TypeError, match='reference_jacobian'):
+        estimator.assess_information([1.], tolerance, [[invalid, 1., 1., 1., 1.]])
 
 
 @pytest.mark.parametrize('scales,tolerance', [([0.], 1e-5), ([1.], 0.), ([1.], np.nan)])

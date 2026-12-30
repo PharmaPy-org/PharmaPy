@@ -8,6 +8,7 @@ No relationship introduces a reconciliation target or a hard constraint implicit
 from collections.abc import Mapping
 from copy import deepcopy
 from math import isfinite
+from .input_format import _finite_number
 
 from .BioreactorUnitConverter import BioreactorUnitConverter
 from .kinetic_units import binding_unit, normalize_units, unit_signature
@@ -80,34 +81,6 @@ def _op(name, *args):
         Operator node ``{'op': name, 'args': [...]}``.
     """
     return {'op': name, 'args': list(args)}
-
-
-def _uptake(inputs: dict) -> dict:
-    """Expand a saturating uptake relationship, ``maximum * S / (K + S)``.
-
-    Parameters
-    ----------
-    inputs : dict
-        Expanded slots ``maximum`` (rate in the declared output basis),
-        ``substrate`` (concentration expression) and ``half_saturation``
-        (concentration in the same basis as ``substrate``).
-
-    Returns
-    -------
-    dict
-        Rule-graph expression in the units of ``maximum``.
-
-    Notes
-    -----
-    The Monod factor is dimensionless only when ``substrate`` and
-    ``half_saturation`` share one concentration basis; the input declares both.
-    Preserve the native pathway capacity's multiplication-before-division
-    order so a neutral correction gives the same floating-point capacity.
-    The existing zero extension for negative substrate is unchanged.
-    """
-    substrate = _op('maximum', inputs['substrate'], 0.)
-    return _op('divide', _op('multiply', inputs['maximum'], substrate),
-               _op('add', inputs['half_saturation'], substrate))
 
 
 def _substrate_inhibited_growth(inputs: dict) -> dict:
@@ -185,7 +158,7 @@ def _inhibited(x):
         Rule-graph expression in the units of ``rate``.
     """
     return _op('divide', x['rate'], _op('add', 1., *[
-        _op('divide', item['concentration'], item['constant']) for item in x['inhibitors']]))
+        _op('divide', _op('maximum', 0., item['concentration']), item['constant']) for item in x['inhibitors']]))
 
 
 def _yield_sum(x):
@@ -227,7 +200,7 @@ def _family_expression(name: str, inputs: dict) -> dict:
         The canonical family is unsupported.
     """
     if name == 'saturating-uptake':
-        return _uptake(inputs)
+        return _op('saturating-uptake', inputs['substrate'], inputs['half_saturation'], inputs['maximum'])
     if name == 'substrate-inhibited-growth':
         return _substrate_inhibited_growth(inputs)
     if name == 'first-order-death':
@@ -237,8 +210,9 @@ def _family_expression(name: str, inputs: dict) -> dict:
     if name == 'yield-sum':
         return _yield_sum(inputs)
     if name == 'capacity-limited-rate':
-        return _op('multiply', inputs['rate'], _op('divide', inputs['capacity'],
-            _op('add', inputs['capacity'], inputs['rate'])))
+        rate = _op('maximum', 0., inputs['rate'])
+        return _op('multiply', rate, _op('divide', inputs['capacity'],
+            _op('add', inputs['capacity'], rate)))
     if name == 'net-production':
         return _op('subtract', _op('multiply', inputs['yield'], inputs['production']),
             inputs['consumption'])
@@ -277,8 +251,7 @@ def _scalar(value, parameters, name, positive=False):
             value = parameters[value['parameter']]
         except KeyError as error:
             raise ValueError(f'unknown relationship parameter {value["parameter"]!r}') from error
-    if (isinstance(value, bool) or not isinstance(value, (int, float))
-            or not isfinite(value) or (value <= 0 if positive else value < 0)):
+    if (not _finite_number(value) or (value <= 0 if positive else value < 0)):
         bound = 'positive' if positive else 'nonnegative'
         raise ValueError(f'{name} requires a finite {bound} scalar or parameter')
 
@@ -573,4 +546,11 @@ def expand_relationships(model: Mapping, parameters: Mapping) -> dict:
             if source_scale != target_scale:
                 raise ValueError(f"source {rule['identifier']} output unit must match rate_unit {result['rate_unit']}; choose that relationship output unit explicitly")
         rule['expression'] = expanded
+    reports = result.get('reported_rates', {})
+    if isinstance(reports, Mapping):
+        for name, entry in reports.items():
+            if isinstance(entry, Mapping) and isinstance(entry.get('rule'), str):
+                unit = rule_units.get(entry['rule'])
+                if unit is not None and unit_signature(unit) != unit_signature(entry.get('unit')):
+                    raise ValueError(f"reported rate {name} must match the rule output unit {unit}")
     return result

@@ -7,6 +7,8 @@ import json
 from .input_helpers import read_input_json
 from pathlib import Path
 from types import SimpleNamespace
+import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -130,12 +132,31 @@ def test_equivalent_concentration_units(factor):
                              half_saturation=3.*factor)) == pytest.approx(1.6)
 
 
-@pytest.mark.parametrize('mode', ['direct', 'reconciled'])
-@pytest.mark.parametrize('run', ['', 'F11'])
+def test_nonnegative_empirical_inputs_and_zero_division():
+    # With no physical inhibitor the rate is unchanged. Capacity cannot
+    # turn a negative trial uptake into production.
+    term = dict(concentration=-1., constant=1.)  # [mmol/L], trial at the unguarded pole
+    assert evaluate(relation('additive-inhibition', rate=2., inhibitors=[term])) == pytest.approx(2.)
+    assert evaluate(relation('capacity-limited-rate', rate=-1., capacity=1.)) == pytest.approx(0.)
+    with pytest.raises(ValueError, match='division by zero'):
+        evaluate(dict(op='divide', args=[1., 0.]))
+
+
+def test_monod_half_saturation_and_domain():
+    # Equal substrate and half-saturation concentrations give half capacity.
+    assert evaluate(dict(op='monod', args=[np.int64(2), 2.])) == pytest.approx(.5)
+    for substrate, constant in [(0., 0.), (1., -.5)]:  # [mmol/L] singular or amplifying
+        with pytest.raises(ValueError, match='half-saturation'):
+            evaluate(dict(op='monod', args=[substrate, constant]))
+
+
+
+
+@pytest.mark.parametrize('mode', ['direct', 'reconciliation'])
+@pytest.mark.parametrize('run', ['F10', 'F11'])
 def test_examples_compile_without_mutation(mode, run):
-    root = (Path(__file__).parents[2] / 'examples/bioreactors/ecoli_ye_fed_batch/direct' if mode == 'direct'
-            else Path(__file__).parents[2] / 'examples/bioreactors/ecoli_ye_fed_batch')
-    folder = root / ('inputs' if mode == 'direct' else 'reconciliation/inputs') / run
+    root = Path(__file__).parents[2] / 'examples/bioreactors/ecoli_ye_fed_batch'
+    folder = root / mode / 'inputs' / run
     case = read_input_json(folder/'case.json')
     mechanism = read_input_json(folder/'mechanism.json')
     before = deepcopy(mechanism)

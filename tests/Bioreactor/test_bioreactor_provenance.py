@@ -1,6 +1,6 @@
 """Native records preserve source identity, unfitted state and relocated replay.
 
-Original E. coli observations test archival fidelity; short runs and a generic
+Synthetic observations test archival fidelity; short runs and a generic
 analytical process test numerical replay, not external scientific acceptance.
 """
 from copy import deepcopy
@@ -22,7 +22,7 @@ pytestmark = pytest.mark.integration
 
 # Read original inputs into the single native record contract.
 def source_record(run='F10', *, source_data=None, short=False):
-    """Construct an unfitted native source record with original measurements.
+    """Construct an unfitted native source record with synthetic measurements.
 
     Parameters
     ----------
@@ -38,19 +38,21 @@ def source_record(run='F10', *, source_data=None, short=False):
     CalibrationRecord
         Native record containing canonical inputs, source identity and parameter seeds.
     """
-    folder = ECOLI / 'inputs'
+    folder = ECOLI / 'reference'
     manifest = json.loads((folder/'provenance.json').read_text())
-    direct = Path(__file__).parents[2]/'examples/bioreactors/ecoli_ye_fed_batch/direct/inputs'
-    inputs = direct if run == 'F10' else direct/run
+    inputs = ECOLI / 'direct/inputs' / run
     case = json.loads((inputs/'mechanism.json').read_text())
     if short:
         case['operation']['runtime']['value'] = .2  # [h], pre-feed replay qualification
         case['recipes'][run] = []
-    data = (json.loads((ECOLI/'reference'/f'{run}.json').read_text())['measurements']
-            if source_data is None else source_data)
-    return forward_record(run, case, json.loads((folder/'thermo.json').read_text()),
+    # Distinct grids and values exercise ordering and identity independently of source access.
+    data = source_data if source_data is not None else {
+        'biomass': dict(time_h=[0., 1.], g_l=[.1, .2]),  # [h], [g/L]
+        'glucose': dict(time_h=[0., .5, 1.], g_l=[10., 9., 8.]),  # [h], [g/L]
+        'acetate': dict(time_h=[.5, 1.], g_l=[.2, .3])}  # [h], [g/L]
+    return forward_record(run, case, json.loads((inputs/'thermo.json').read_text()),
         json.loads((folder/'observations.json').read_text()), data,
-        provenance=dict(manifest['provenance'], origin='literature'), parameter_metadata=manifest['parameter_metadata'],
+        provenance=dict(origin='synthetic', sharing_conditions='Test fixture'), parameter_metadata=manifest['parameter_metadata'],
         revision='test-working-tree')
 
 
@@ -78,7 +80,7 @@ def test_source_values_and_order_survive_native_roundtrip_and_sorted_json(run, t
     validate_snapshots(loaded)
 
 
-@pytest.mark.parametrize('input_name', ['case', 'thermo', 'declaration', 'source_data'])
+@pytest.mark.parametrize('input_name', ['case', 'thermo', 'declaration', 'source_data', 'species_order'])
 def test_replay_rejects_tampered_snapshot_before_creating_files(input_name, tmp_path):
     record = source_record()
     # Native kwargs use encoded mappings; reconstruct with changed snapshots while
@@ -86,7 +88,11 @@ def test_replay_rejects_tampered_snapshot_before_creating_files(input_name, tmp_
     experiments = dict(record.experiments)
     experiment = experiments['F10']
     snapshots = deepcopy(dict(experiment.kwargs))
-    snapshots[input_name]['tampered'] = 'sentinel'
+    if input_name == 'species_order':
+        snapshots['output_order']['thermo'].reverse()
+        input_name = 'thermo'
+    else:
+        snapshots[input_name]['tampered'] = 'sentinel'
     from PharmaPy.ParamEstim import Experiment
     experiments['F10'] = Experiment(experiment.measurements, kwargs=snapshots)
     changed = CalibrationRecord(record.case, experiments, record.parameters,
@@ -94,6 +100,27 @@ def test_replay_rejects_tampered_snapshot_before_creating_files(input_name, tmp_
     with pytest.raises(ValueError, match=f'input snapshot hash mismatch: {input_name}'):
         replay_forward(changed, tmp_path/'must-not-exist')
     assert not (tmp_path/'must-not-exist').exists()
+
+
+@pytest.mark.parametrize('change', ['value', 'time', 'channel'])
+def test_replay_checks_archived_observations_before_writing(change, tmp_path):
+    from PharmaPy.ParamEstim import Experiment
+
+    record = source_record()
+    original = record.experiments['F10']
+    measurements = deepcopy(dict(original.measurements))
+    if change == 'value':
+        measurements['biomass'].values.flat[0] += 1.  # [g/L], change only the recorded sample
+    elif change == 'time':
+        measurements['biomass'].x[-1] += 1.  # [s], shift only the last sample
+    else:
+        del measurements['glucose']
+    altered = Experiment(measurements, kwargs=original.kwargs)
+    changed = CalibrationRecord(record.case, {'F10': altered}, record.parameters,
+        record.sources, record.model, output_names=list(measurements))
+    with pytest.raises(ValueError, match='recorded observations'):
+        replay_forward(changed, tmp_path/'replay', predict=False)
+    assert not (tmp_path/'replay').exists()
 
 
 def test_replay_rejects_incomplete_parameter_coverage(tmp_path):
@@ -138,7 +165,10 @@ def test_source_cases_relocate_and_replay_actual_native_fields(run, tmp_path):
         record.sources, record.model, output_names=list(record.experiments[run].measurements),
         fields=fields)
     archived.save(tmp_path/'forward.json')
-    restored = CalibrationRecord.load(tmp_path/'forward.json')
+    # Sorting JSON object keys must preserve the native mass column order.
+    path = tmp_path/'forward.json'
+    path.write_text(json.dumps(json.loads(path.read_text()), sort_keys=True))
+    restored = CalibrationRecord.load(path)
     # A relocated, equivalent input belongs to the caller, including its formatting.
     destination = tmp_path / 'relocated'
     destination.mkdir()
@@ -212,8 +242,8 @@ def test_parameter_free_forward_record_replays_inert_inventory(tmp_path):
     tmp_path : pathlib.Path
         Isolated location for native record serialization and relocated replay.
     """
-    folder = ROOT / 'examples/bioreactors/direct_kinetics'
-    case = json.loads((folder / 'batch.json').read_text())
+    folder = ROOT / 'examples/bioreactors/direct_kinetics/batch/inputs'
+    case = json.loads((folder / 'mechanism.json').read_text())
     thermo = json.loads((folder / 'thermo.json').read_text())
     case['parameters'] = {group: {} for group in case['parameters']}
     # An inert batch has identically zero species sources [kg/s], no fit seed.

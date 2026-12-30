@@ -192,7 +192,31 @@ def test_correction_rejects_unconverted_concentration():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize('reference', [1., 1000.])  # [g/L or mg/L], equivalent scales
+def test_neutral_correction_at_depletion(reference):
+    """Only a neutral multiplier tolerates roundoff at the depletion boundary.
+
+    Parameters
+    ----------
+    reference : float
+        Same concentration in g/L or mg/L, respectively.
+    """
+    expression = relation('first-order-death', coefficient=1., population=1.)
+    correction = deepcopy(CORRECTION)
+    expression['correction'] = correction
+    correction['concentration_unit'] = 'g/L' if reference == 1. else 'mg/L'
+    correction['parameters'].update(theta=0., reference_concentration=reference)
+    # A computed difference can be negative by machine precision at depletion.
+    correction['input'] = {'op': 'subtract', 'args': [reference, np.nextafter(reference, np.inf)]}
+    assert evaluate(expression) == pytest.approx(1.)
+    correction['parameters']['theta'] = THETA
+    with pytest.raises(ValueError, match='nonnegative'):
+        evaluate(expression)
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize('binding,theta,message', [
+    ({'op': 'negate', 'args': [1.]}, 0., 'nonnegative'),  # [g/L], invalid even when neutral
     ({'op': 'negate', 'args': [1.]}, THETA, 'nonnegative'),  # [g/L], denominator would vanish
     (1., -2.*np.finfo(float).maxexp, 'multiplier'),  # [-], exp(-1024) rounds to zero
     (1., 2.*np.finfo(float).maxexp, 'multiplier'),  # [-], exp(1024) overflows

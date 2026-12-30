@@ -78,6 +78,18 @@ def test_population_model_preserves_declared_graph_and_initial_inventory():
     assert result[model.kinetic_outputs['growth']] == model.parameters['rates.growth']  # [1/day], declared constant-rate fixture
 
 
+@pytest.mark.parametrize('field', ['reconciliation_relative_bound', 'reconciliation_bound_increment'])
+def test_boolean_cannot_set_reconciliation_limits(field):
+    case, config, thermo = configured()
+    policy = config['model']['reconciliation']
+    # Start with the minimum relative window and a positive widening increment.
+    policy.update(reconciliation_policy='relative-regularized',
+                  reconciliation_relative_bound=.5, reconciliation_bound_increment=.5)
+    policy[field] = True
+    with pytest.raises(ValueError, match=field):
+        build_case((case, config, thermo))
+
+
 def test_boolean_initial_population_is_rejected():
     case = json.loads(FIXTURE.read_text())
     case['state']['dead_cells_million'] = False
@@ -131,11 +143,41 @@ def test_response_uses_reconciled_uptake_not_target():
     assert a.mechanism.last_population_rates['death_increment']>.34
 
 
-@pytest.mark.parametrize('expression',[-1.,float('nan'),float('inf')])
-def test_invalid_death_response_is_rejected(expression):
-    case, config, thermo = configured(expression=expression)
-    with pytest.raises(ValueError,match='death_increment'):
-        build_case((case, config, thermo)).solve()
+@pytest.mark.parametrize('expression', [float('nan'), float('inf')])
+def test_nonfinite_death_response_is_rejected_at_construction(expression):
+    with pytest.raises(ValueError, match='death_increment'):
+        build_case(configured(expression=expression))
+
+
+def test_rejected_evaluation_does_not_publish_trial_results():
+    case, config, thermo = configured(expression=-1.)  # [1/day], invalid after reconciliation
+    assembly = build_case((case, config, thermo))
+    with pytest.raises(ValueError, match='death_increment'):
+        assembly.solve()
+    model = assembly.mechanism
+    assert model.last_solution is model.previous_solution is None
+    assert model.last_rates is model.last_provider_result is model.last_population_rates is None
+    assert model.closure.last_diagnostics is model.last_reconciliation_relative_bound is None
+
+
+def test_rejected_trial_preserves_prior_result_and_retry():
+    # A positive product trial triggers an invalid negative increment [1/day].
+    guard = {'op': 'greater-select', 'threshold': 0., 'args': [{'state': 'product_g'}, -1., 0.]}
+    assembly = build_case(configured(expression=guard))
+    unit, model = assembly.unit, assembly.mechanism
+    unit.compile_structure()
+    states = unit.create_solver_init_states()  # [native state units]
+    first = unit.unit_model(0., states, limiter_dt=0.).copy()  # [native state units/s]
+    solution, diagnostics = model.last_solution, model.closure.last_diagnostics
+    product = next(key for key in model.solver_state_keys if key.name == 'product_g')
+    trial = states.copy()  # [native state units]
+    trial[unit.solver_state_collection.slices[product]] = 1.  # [g]
+    with pytest.raises(ValueError, match='death_increment'):
+        unit.unit_model(0., trial, limiter_dt=0.)
+    assert model.previous_solution is model.last_solution is solution
+    assert model.closure.last_diagnostics is diagnostics
+    retry = unit.unit_model(0., states, limiter_dt=0.)  # [native state units/s]
+    np.testing.assert_allclose(retry, first, rtol=model.closure.tolerance, atol=0.)
 
 
 def test_unknown_accepted_flux_and_preclosure_feedback_are_rejected():

@@ -7,13 +7,6 @@
         "role": "model equations and experimental methods"
       },
       {
-        "uri": "https://git.tu-berlin.de/bvt-htbd/public/schroeder-kleeberg_2024_ye_model",
-        "revision": "c8d18b53105f695af0d99ee0126544a623b6ff65",
-        "path": "Results/FedBatch_Model_Comparison/allthedata_Sim_YEpaper_Messina_FedBatch.json",
-        "sha256": "f16afe77c515b84a74d7517823523b4567ed831ff8404d6c2365fb35584fd358",
-        "role": "processed observations, operating inputs and historical simulations"
-      },
-      {
         "uri": "https://mdpi-res.com/d_attachment/bioengineering/bioengineering-12-01081/article_deploy/bioengineering-12-01081-s001.zip",
         "path": "Supplementary Material/S3_Parameters_YE_Model.xlsx",
         "sha256": "1d79672505bf32c501e0595d758dcc09c6672851fd917d5be67ccc438da53b3f",
@@ -35,7 +28,7 @@
         "role": "Freshwater oxygen saturation reference: moist air, 760 mmHg, zero salinity; 7.54 mg/L."
       }
     ],
-    "sharing_conditions": "Publicly accessible article and associated data repository. Article is CC BY 4.0; no separate software/data license was found in the source repository root. Public access alone is not a blanket relicensing grant. Published figures and upstream code are not redistributed here.",
+    "sharing_conditions": "The article is CC BY 4.0. The TU Berlin project lists no separate data license. The article license does not establish redistribution permission for repository records.",
     "transformations": [
       {
         "field": "biomass",
@@ -48,67 +41,14 @@
     ],
     "uncertainty": {
       "status": "not_applied",
-      "meaning": "No measurement covariance or statistically justified standard deviations are supplied to this forward adapter. Source fit weights and source measurement_error settings are not reinterpreted as inverse covariance. See source variable records for the original estimation settings.",
-      "source_settings": {
-        "F10": {
-          "Biomass": {
-            "weight": 10,
-            "measurement_error": {
-              "consider": true,
-              "deviation": 0.05
-            },
-            "std": []
-          },
-          "Substrate": {
-            "weight": 6,
-            "measurement_error": {
-              "consider": true,
-              "deviation": 0.05
-            },
-            "std": []
-          },
-          "Acetate": {
-            "weight": 4,
-            "measurement_error": {
-              "consider": false,
-              "deviation": 0.05
-            },
-            "std": []
-          }
-        },
-        "F11": {
-          "Biomass": {
-            "weight": 10,
-            "measurement_error": {
-              "consider": true,
-              "deviation": 0.05
-            },
-            "std": []
-          },
-          "Substrate": {
-            "weight": 6,
-            "measurement_error": {
-              "consider": true,
-              "deviation": 0.05
-            },
-            "std": []
-          },
-          "Acetate": {
-            "weight": 4,
-            "measurement_error": {
-              "consider": false,
-              "deviation": 0.05
-            },
-            "std": []
-          }
-        }
-      }
+      "meaning": "No measurement covariance or statistically justified standard deviations are supplied to this forward adapter. Source fit weights and source measurement_error settings are not reinterpreted as inverse covariance. See source variable records for the original estimation settings."
     },
     "calibration": {
       "status": "not_performed",
       "fitted_values": null
     },
-    "parameter_origin": "Published/source-configured coefficients reused without fitting in PharmaPy; C/D bounds are source parameter-search ranges, not validated domains or runtime constraints."
+    "parameter_origin": "Published/source-configured coefficients reused without fitting in PharmaPy; C/D bounds are source parameter-search ranges, not validated domains or runtime constraints.",
+    "oxygen_basis": "Eq. 19 with carbon conservation: biomass carbon divided by substrate carbon converts growth to assimilated substrate mass. Use Cx/Cs, Cx/Ca and Cx/Cye, respectively."
   },
   "parameter_metadata": {
     "coefficients.qS_max": {
@@ -300,23 +240,25 @@
   "experiments": {
     "F10": {
       "reference": "../reference/F10.json",
-      "reference_sha256": "96f59e997336c2b052db892fdb4b4924b2754e679dde74ca46db5e6c1b255e84",
+      "reference_sha256": "fceaad824c71b71b9d92a9e61153c1f6c1535b8c56438d63efb58bd2dc8b57ff",
       "source_experiment": "F10",
       "measurement_order": [
         "biomass",
         "glucose",
         "acetate"
-      ]
+      ],
+      "mechanism_sha256": "9ad433021ea888e74955350ed2ba084f7b63b59b854f5b3170ba971522e6b155"
     },
     "F11": {
       "reference": "../reference/F11.json",
-      "reference_sha256": "876cc4b063c67fa22ac3fb7d50399e4daa38d655d4311050643fe17b9430476e",
+      "reference_sha256": "254a889308840710bd44bf46e58eae0fa32f68f5c649ddb0ecf88fdb7afc34e1",
       "source_experiment": "F11",
       "measurement_order": [
         "biomass",
         "glucose",
         "acetate"
-      ]
+      ],
+      "mechanism_sha256": "d6e5c3ef1f5e5eadcc4c43b357abc07f1c3a3f3ab5c5f357a807d09f59630a19"
     }
   },
   "scenario_assumptions": {
@@ -349,5 +291,46 @@
       "salinity_ppt": 0.0,
       "basis": "FAO section 4 Table I (EIFAC 1986): moist-air freshwater saturation. Reference scenario only; no broth or vessel capacity is inferred."
     }
+  },
+  "thermo_sha256": "dd7bd2687b30622828522e610e721d95a2e8314a66f2f36be326c71c18de66f0",
+  "reference_sha256": {
+    "operating_records.json": "2a8f0796f46fd2f0fe273e696c9003ec001e702d1edf7361a37d440d8d77448f",
+    "oxygen_observations.json": "8ee2a0d1295c27ac786096ac12ab2fb56e1dab9cc38a68ce7d7b9590db0043b8"
+  },
+  "workbook": {
+    "path": "ExpData/3L_cultivation/Generic_Excel_Sheet_GSF_F10F11.xlsx",
+    "sha256": "809dcf3af7b8b9c3e7a00b0bb1f67409482e910b1be28dc14bf972f7be46ce98",
+    "columns": {
+      "Y:Z": "Glu (Feed [V])",
+      "AA:AB": "Glu (Profile)",
+      "AE:AF": "Sample",
+      "AI:AJ": "Base",
+      "AM:AN": "Induction"
+    }
+  },
+  "oxygen_metadata": {
+    "unit": "% air saturation",
+    "time_unit": "h",
+    "meaning": "Original processed DOTm observations. These are sensor readings, not proof that an oxygen-limitation threshold was crossed. No simulated oxygen values are included."
+  },
+  "fields": {
+    "biomass": "Biomass",
+    "glucose": "Substrate",
+    "acetate": "Acetate"
+  },
+  "operating_channels": [
+    "Feed",
+    "Profile",
+    "Base",
+    "Sample",
+    "Induction",
+    "Acid",
+    "Medium"
+  ],
+  "processed_source": {
+    "repository": "https://git.tu-berlin.de/bvt-htbd/public/schroeder-kleeberg_2024_ye_model",
+    "revision": "c8d18b53105f695af0d99ee0126544a623b6ff65",
+    "path": "Results/FedBatch_Model_Comparison/allthedata_Sim_YEpaper_Messina_FedBatch.json",
+    "sha256": "f16afe77c515b84a74d7517823523b4567ed831ff8404d6c2365fb35584fd358"
   }
 }

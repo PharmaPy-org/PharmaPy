@@ -1,5 +1,7 @@
 """Native event-side metadata and unfitted record round trips, without a solver."""
 
+import json
+
 import numpy as np
 import pytest
 
@@ -50,6 +52,31 @@ def test_native_event_side_survives_field_normalization_and_record_roundtrip(sid
     assert restored.solver is None
     encoded = record.to_dict()['experiments'][0]['measurements'][0]
     assert ('event_side' in encoded) == (side is not None)
+
+
+def test_event_sides_follow_measurement_names_across_reordering():
+    """Two samples of one output straddle an event. A second output is undeclared."""
+    payload = forward_record('pre').to_dict()
+    before = payload['experiments'][0]['measurements'][0]
+    after = dict(before, name='after', event_side='post')
+    other = dict(before, name='substrate', field='substrate')
+    del other['event_side']
+    payload['output_names'].append('substrate')
+    expected = {'product': ('product', 'pre'), 'after': ('product', 'post'),
+                'substrate': ('substrate', None)}
+    for order in ([before, other, after], [after, before, other]):
+        payload['experiments'][0]['measurements'] = order
+        record = CalibrationRecord.from_json(json.dumps(payload))
+        restored = CalibrationRecord.from_json(record.to_json())
+        measurements = restored.experiments['run'].measurements
+        assert list(measurements) == [item['name'] for item in order]
+        assert {name: (item.field, item.event_side)
+                for name, item in measurements.items()} == expected
+
+    assert forward_record('pre') != forward_record('post')
+    after['event_side'] = 'unknown'
+    with pytest.raises(ValueError, match='event_side'):
+        CalibrationRecord.from_json(json.dumps(payload))
 
 
 @pytest.mark.parametrize('side', ['before', '', 0, [], {}])

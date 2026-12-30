@@ -24,7 +24,7 @@ INPUTS = tuple(EXAMPLES / folder / 'mechanism.json' for folder in (
     'generic_batch/inputs', 'generic_fed_batch/inputs',
     'generic_chemostat/inputs', 'generic_chemostat/inputs/kinetics',
     'batch_ecoli_dfba/inputs',
-    'ecoli_ye_fed_batch/reconciliation/inputs',
+    'ecoli_ye_fed_batch/reconciliation/inputs/F10',
     'ecoli_ye_fed_batch/reconciliation/inputs/F11',
     'Doyle_Exercise_4_15/inputs',
 ))
@@ -137,7 +137,7 @@ def test_all_examples_use_the_same_ordered_forward_template():
 
 @pytest.mark.parametrize('folder', [
     'Doyle_Exercise_4_15/inputs', 'batch_ecoli_dfba/inputs',
-    'ecoli_ye_fed_batch/reconciliation/inputs',
+    'ecoli_ye_fed_batch/reconciliation/inputs/F10',
     'ecoli_ye_fed_batch/reconciliation/inputs/F11',
 ])
 def test_runnable_templates_follow_user_setup_order(folder):

@@ -295,27 +295,25 @@ def test_nonisothermal_requires_real_heat_capacity_data(thermal_case):
     assert build_bioreactor(canonical_input(document), thermo_path=path).unit.isothermal
 
 
-@pytest.mark.parametrize("folder", ["generic_batch", "ecoli_ye_fed_batch/reconciliation"])
+@pytest.mark.parametrize("folder", ["generic_batch/inputs", "ecoli_ye_fed_batch/reconciliation/inputs/F10"])
 def test_optimized_biology_uses_accepted_sources_for_heat_and_live_temperature(tmp_path, folder):
     """Exercise real LP/MFA collaborators through native material/heat handoffs."""
-    inputs = EXAMPLES / folder / "inputs"
+    inputs = EXAMPLES / folder
     document = json.loads((inputs / "mechanism.json").read_text())
     thermo_path = inputs / "thermo.json"
-    if not thermo_path.exists():
-        thermo_path = EXAMPLES / "ecoli_ye_fed_batch/inputs/thermo.json"
     properties = json.loads(thermo_path.read_text())
     for entry in properties.values():
         entry["cp_liq"] = [CP * entry["mw"] / 1000.0]  # [J/(mol K)]
     path = tmp_path / "thermal-properties.json"
     path.write_text(json.dumps(properties))
-    species = "nutrient" if folder == "generic_batch" else "glucose"
+    species = "nutrient" if folder == "generic_batch/inputs" else "glucose"
     document["operation"]["thermal"] = {"mode": "adiabatic", "heat_generation_w": {
         "op": "multiply", "args": [REACTION_ENTHALPY, {"source_rate": species}]}}
     document["operation"]["mode"] = "batch"
     document["operation"]["temperature_k"] = INITIAL_TEMPERATURE
     document["operation"]["runtime"] = {"unit": "s", "value": 1.0}  # [s]; short handoff probe
     document["recipes"][document["operation"]["recipe"]["name"]] = []
-    if folder == "generic_batch":
+    if folder == "generic_batch/inputs":
         # Use the existing public provider boundary; this example has a
         # constant uptake declaration rather than an installed kinetic graph.
         pathways = document["model"]["pathways"]
@@ -327,7 +325,7 @@ def test_optimized_biology_uses_accepted_sources_for_heat_and_live_temperature(t
         first_rule = "capacity"
     else:
         first_rule = document["model"]["kinetics"]["kinetic_outputs"]["growth"]
-    graph = document["model"]["pathways" if folder == "generic_batch" else "kinetics"]["rule_graph"]
+    graph = document["model"]["pathways" if folder == "generic_batch/inputs" else "kinetics"]["rule_graph"]
     selected_rule = next(rule for rule in graph if rule["identifier"] == first_rule)
     # Replacing an existing rate expression with live T/300 tests the actual
     # provider snapshot; the quantity retains the original rule's declared unit.
@@ -348,13 +346,13 @@ def test_optimized_biology_uses_accepted_sources_for_heat_and_live_temperature(t
     # absolute tolerance must not mask a wrong small metabolic heat rate.
     np.testing.assert_allclose(derivatives[slices[StateKey("global_temp")]], [expected], rtol=1e-10, atol=0.0)
     result = assembly.mechanism.last_provider_result
-    if folder == "generic_batch":
+    if folder == "generic_batch/inputs":
         result = result.diagnostics["uptake_provider"]
     assert result.rates[first_rule] == pytest.approx(1.0, abs=ATOL)
     states[slices[StateKey("global_temp")]] = 330.0  # [K]; asymmetric live-temperature perturbation
     unit.unit_model(0.0, states)
     result = assembly.mechanism.last_provider_result
-    if folder == "generic_batch":
+    if folder == "generic_batch/inputs":
         result = result.diagnostics["uptake_provider"]
     assert result.rates[first_rule] == pytest.approx(1.1, abs=ATOL)
 
@@ -393,6 +391,7 @@ def test_fixed_step_thermal_solution_converges_under_step_refinement(thermal_cas
 @pytest.mark.parametrize("temperature", [True, 0.0, -1.0, float("nan"), float("inf")])
 def test_invalid_feed_temperatures_fail_at_construction(thermal_case, temperature):
     document, path = thermal_case
+    document["operation"]["mode"] = "fed-batch"
     document["recipes"]["continuous"] = [{"time": 0.0, "event_type": "flow", "volume_l_h": 1.0,
                                            "temperature_k": temperature}]
     with pytest.raises(ValueError, match="temperature_k must be finite and positive"):
@@ -673,6 +672,70 @@ def test_fixed_step_rejects_invalid_terminal_state(thermal_case, capacity):
         assembly.solve()
 
 
+@pytest.mark.parametrize("kind", ["flow", "feed"])
+@pytest.mark.parametrize("temperature", [301., 302.])  # [K], zero and negative feed Cp
+def test_invalid_feed_capacity_cannot_hide_in_a_valid_mixture(thermal_case, kind, temperature):
+    """Check the incoming liquid independently of the charge.
+
+    Parameters
+    ----------
+    thermal_case : tuple
+        Synthetic document and property file for the 300 K charge.
+    kind : str
+        Continuous inlet or instantaneous addition.
+    temperature : float
+        Inlet temperature [K] at or above the synthetic Cp zero.
+    """
+    document, path = thermal_case
+    properties = json.loads(path.read_text())
+    # Integer coefficients give an exact zero at 301 K before mass conversion.
+    properties["water"]["cp_liq"] = [301., -1.]  # [J/(mol K)], [J/(mol K2)]
+    path.write_text(json.dumps(properties))
+    document["operation"]["mode"] = "fed-batch"
+    document["operation"]["thermal"]["heat_generation_w"] = 0.  # [W], isolate sensible heat
+    event = dict(time=0., event_type=kind, temperature_k=temperature, composition="nutrient-free")
+    if kind == "flow":
+        event["volume_l_h"] = 3.6  # [L/h], 0.1 L over the 100 s test
+    else:
+        event.update(volume_l=0.1, concentrations_mmol_l={})  # [L, mmol/L], same total addition
+    document["recipes"]["continuous"] = [event]
+    assembly = build_bioreactor(canonical_input(document), thermo_path=path)
+    initial_mass = assembly.phase.mass_j.copy()  # [kg], rejected feeds must not enter the liquid
+    initial_volume = assembly.phase.vol  # [m3]
+    with pytest.raises(ValueError, match="feed heat capacity"):
+        assembly.solve()
+    np.testing.assert_array_equal(assembly.phase.mass_j, initial_mass)
+    assert assembly.phase.vol == pytest.approx(initial_volume, abs=ATOL, rel=0.)
+
+
+def test_fixed_step_continuous_profile_preserves_level_and_reset(thermal_case):
+    """A ramp and equal inlet/outlet flows must survive a full reset.
+
+    Parameters
+    ----------
+    thermal_case : tuple
+        Synthetic document and property file for a 1 L charge at 300 K.
+    """
+    document, path = thermal_case
+    slope = 0.02  # [K/s], 2 K rise over the 100 s test
+    document["operation"].update(mode="continuous", thermal={
+        "mode": "prescribed-temperature",
+        "temperature_profile": {"temp_zero": INITIAL_TEMPERATURE, "rate": slope}})
+    document["recipes"]["continuous"] = [
+        dict(time=0., event_type="flow", volume_l_h=3.6, composition="nutrient-free")]  # [L/h], 10% turnover
+    document["numerical"].update(backend="fixed-step", relative_tolerance=None,
+                                 absolute_tolerance=None, maximum_step=None,
+                                 jacobian_relative_step=None, jacobian_state_scale=None)
+    assembly = build_bioreactor(canonical_input(document), thermo_path=path)
+    for attempt in range(2):
+        if attempt:
+            assembly.reset()
+        result, = assembly.solve()
+        np.testing.assert_allclose(result.global_temp, INITIAL_TEMPERATURE + slope * result.time,
+                                   rtol=0., atol=ATOL)
+        np.testing.assert_allclose(result.vessel_vol, 1.e-3, rtol=0., atol=ATOL)  # [m3], 1 L charge
+
+
 def test_terminal_addition_rechecks_mixture_capacity(thermal_case):
     """A deliberately invalid carrier correlation becomes visible after dilution."""
     document, path = thermal_case
@@ -726,13 +789,11 @@ def test_prescribed_temperature_drives_biological_rates_in_seconds_with_hour_run
     np.testing.assert_allclose(result.global_temp, INITIAL_TEMPERATURE + slope * result.time, rtol=0.0, atol=ATOL)
 
 
-@pytest.mark.parametrize("folder", ["generic_batch", "ecoli_ye_fed_batch/reconciliation"])
+@pytest.mark.parametrize("folder", ["generic_batch/inputs", "ecoli_ye_fed_batch/reconciliation/inputs/F10"])
 def test_canonical_thermal_feeds_preserve_temperature_and_reject_private_compiled_inputs(tmp_path, folder):
-    inputs = EXAMPLES / folder / "inputs"
+    inputs = EXAMPLES / folder
     document = json.loads((inputs / "mechanism.json").read_text())
     thermo_path = inputs / "thermo.json"
-    if not thermo_path.exists():
-        thermo_path = EXAMPLES / "ecoli_ye_fed_batch/inputs/thermo.json"
     properties = json.loads(thermo_path.read_text())
     for entry in properties.values():
         entry["cp_liq"] = [CP * entry["mw"] / 1000.0]  # [J/(mol K)]

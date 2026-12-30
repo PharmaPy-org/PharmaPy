@@ -46,6 +46,32 @@ def _rename_reconciliation_inputs(value, *, names):
     return names.get(value, value) if isinstance(value, str) else value
 
 
+def run_campaign(folder, inputs, output):
+    """Execute the workbook with explicit nominal or source inputs.
+
+    Parameters
+    ----------
+    folder, inputs, output : Path
+        Workbook folder, paired input root and isolated export directory.
+
+    Returns
+    -------
+    dict
+        Executed namespace with native histories and elapsed time [s].
+    """
+    namespace = {'__name__': '__notebook__'}
+    notebook = read_input_json(folder / 'workflow.ipynb')
+    start = monotonic()  # [s]
+    for step, cell in enumerate((c for c in notebook['cells'] if c['cell_type'] == 'code'), 1):
+        exec(compile(''.join(cell['source']), f'{folder.name}:step-{step}', 'exec'), namespace)
+        if step == 1:
+            namespace['INPUT_ROOT'] = inputs
+            namespace['INPUT_DIRS'] = [inputs / run for run in ('F10', 'F11')]
+            namespace['EXPORT_DIR'] = output
+    namespace['elapsed_seconds'] = monotonic() - start  # [s]
+    return namespace
+
+
 @pytest.fixture(scope='module')
 def reconciled_runs(tmp_path_factory):
     """Run both real reconciliation backends in isolated temporary directories.
@@ -60,22 +86,19 @@ def reconciled_runs(tmp_path_factory):
     dict
         Notebook execution namespace containing actual native results, inputs, and their explicit units.
     """
-    namespace = {}
     output = Path(os.environ.get('BIOREACTOR_RECONCILIATION_OUTPUT',
                                 tmp_path_factory.mktemp('ecoli_reconciliation')))
-    notebook = read_input_json(FOLDER / 'workflow.ipynb')
-    start = monotonic()
-    for step, cell in enumerate((c for c in notebook['cells'] if c['cell_type'] == 'code'), 1):
-        exec(compile(''.join(cell['source']), f'reconciliation:step-{step}', 'exec'), namespace)
-        if step == 1:
-            namespace['EXPORT_DIR'] = output
-    namespace['elapsed_seconds'] = monotonic() - start
+    namespace = run_campaign(FOLDER, FOLDER / 'inputs', output)
     yield namespace
     plt.close('all')
 
 
 # Public-path regressions, independent balances, and failure qualification.
 def test_frozen_forward_campaign(reconciled_runs, native_runs):
+    compare_campaigns(reconciled_runs, native_runs)
+
+
+def compare_campaigns(reconciled_runs, native_runs):
     """Preserve carbon parameters and trajectories across the two mechanisms.
 
     Parameters
@@ -84,12 +107,15 @@ def test_frozen_forward_campaign(reconciled_runs, native_runs):
         Notebook campaigns with native histories and concentrations [g/L].
         Diagnostic oxygen yields [g O2/g substrate] do not enter carbon rates.
     """
-    report = {'scope': 'experimental reproduction through reconciliation; no refitting',
+    report = {'scope': 'direct and reconciled trajectories; no refitting',
               'elapsed_seconds': reconciled_runs['elapsed_seconds'], 'runs': {}}
+    inputs = reconciled_runs['INPUT_ROOT']
+    replay = inputs == EXAMPLE / 'reference/inputs/reconciliation'
+    paths = sorted(inputs.rglob('*.json'))
+    if replay:
+        paths.extend(EXAMPLE / 'reference' / f'{run}.json' for run in ('F10', 'F11'))
     report['input_sha256'] = {str(p.relative_to(EXAMPLE)): sha256(p.read_bytes()).hexdigest()
-                             for p in [*sorted((FOLDER/'inputs').rglob('*.json')),
-                                       EXAMPLE/'inputs/thermo.json',
-                                       EXAMPLE/'reference/F10.json', EXAMPLE/'reference/F11.json']}
+                              for p in paths}
     fig, axes = plt.subplots(2, 3, figsize=(13, 7), constrained_layout=True)
     for row_index, run in enumerate(['F10', 'F11']):
         rows = reconciled_runs['tables'][run]
@@ -127,7 +153,7 @@ def test_frozen_forward_campaign(reconciled_runs, native_runs):
                                        history.mass_j_liquid0[:, biomass], rtol=2e-6, atol=1e-12)
         mechanism = reconciled_runs['assemblies'][run].mechanism
         maximum_target_error = maximum_balance_error = 0.
-        thermo = reconciled_runs['thermo']
+        thermo = read_input_json(FOLDER / 'inputs' / run / 'thermo.json')
         # Accepted output states, including both event sides, rather than rejected solver trials.
         for row in rows:
             snapshot = CultureSnapshot(
@@ -142,21 +168,24 @@ def test_frozen_forward_campaign(reconciled_runs, native_runs):
             maximum_balance_error = max(maximum_balance_error, solved.mass_balance_residual_inf)
         assert maximum_target_error < 2e-6
         assert maximum_balance_error < 2e-7
-        measurements = read_input_json(EXAMPLE / 'reference' / (run+'.json'))['measurements']
+        if replay:
+            measurements = read_input_json(EXAMPLE / 'reference' / (run+'.json'))['measurements']
         metrics = {}
         for col, name in enumerate(SPECIES[:3]):
-            data = measurements[name]
-            prediction = np.interp(data['time_h'], times, actual[:, col])
-            baseline = np.interp(data['time_h'], times, expected[:, col])
-            rmse = float(np.sqrt(np.mean((prediction-data['g_l'])**2)))
-            baseline_rmse = float(np.sqrt(np.mean((baseline-data['g_l'])**2)))
-            assert abs(rmse-baseline_rmse) < 2e-4
-            metrics[name] = {'rmse_g_l': rmse, 'direct_rmse_g_l': baseline_rmse,
-                             'measurements': len(data['g_l'])}
+            if replay:
+                data = measurements[name]
+                prediction = np.interp(data['time_h'], times, actual[:, col])
+                baseline = np.interp(data['time_h'], times, expected[:, col])
+                rmse = float(np.sqrt(np.mean((prediction-data['g_l'])**2)))
+                baseline_rmse = float(np.sqrt(np.mean((baseline-data['g_l'])**2)))
+                assert abs(rmse-baseline_rmse) < 2e-4
+                metrics[name] = {'rmse_g_l': rmse, 'direct_rmse_g_l': baseline_rmse,
+                                 'measurements': len(data['g_l'])}
             ax = axes[row_index, col]
             ax.plot(times, expected[:, col], '--', label='Direct kinetics')
             ax.plot(times, actual[:, col], label='Reconciliation')
-            ax.scatter(data['time_h'], data['g_l'], color='black', s=14, label='Experiment')
+            if replay:
+                ax.scatter(data['time_h'], data['g_l'], color='black', s=14, label='Experiment')
             ax.set(xlabel='Time (h)', ylabel=name+' (g/L)', title=run)
             ax.grid(alpha=.2)
         report['runs'][run] = dict(
@@ -175,13 +204,13 @@ def test_frozen_forward_campaign(reconciled_runs, native_runs):
 
 def test_biomass_basis_units_and_sampling(tmp_path):
     """Change network flux bases while retaining independent diagnostic units."""
-    case = read_input_json(FOLDER/'inputs/case.json')
-    config = read_input_json(FOLDER/'inputs/mechanism.json')
+    case = read_input_json(FOLDER/'inputs/F10/case.json')
+    config = read_input_json(FOLDER/'inputs/F10/mechanism.json')
     case['operation']['runtime']['value'] = .3
     config['recipes']['F10'] = [dict(time=.1, event_type='sample', volume_l=.1),
                               dict(time=.2, event_type='feed', volume_l=.1,
-                                   concentrations_g_l={}, volume_basis='solution')]
-    a = build_bioreactor(canonical_input(case, config), thermo_path=str(EXAMPLE/'inputs/thermo.json'))
+                                   concentrations_g_l={}, volume_basis='solution', composition='nutrient-free')]
+    a = build_bioreactor(canonical_input(case, config), thermo_path=str(FOLDER/'inputs/F10/thermo.json'))
     reference = a.solve(verbose=False)
     alternative = deepcopy(config)
     k = alternative['model']['kinetics']
@@ -192,7 +221,7 @@ def test_biomass_basis_units_and_sampling(tmp_path):
         unit = alternative['rate_provider']['output_units'][rule]
         alternative['rate_provider']['output_units'][rule] = unit.replace('mmol/(gDW h)', 'mol/(kgDW h)').replace('g/(gDW h)', 'g/(kgDW h)')
     # Both declaration bases convert to exactly the same molecular source.
-    b = build_bioreactor(canonical_input(case, alternative), thermo_path=str(EXAMPLE/'inputs/thermo.json'))
+    b = build_bioreactor(canonical_input(case, alternative), thermo_path=str(FOLDER/'inputs/F10/thermo.json'))
     assert Units.from_inputs(canonical_input(case, config)).exchange_scale == pytest.approx(24000)
     assert b.mechanism.unit_converter.exchange_scale == a.mechanism.unit_converter.exchange_scale
     result = b.solve(verbose=False)
@@ -205,12 +234,12 @@ def test_biomass_basis_units_and_sampling(tmp_path):
     bad = deepcopy(config)
     bad['state']['viable_cells_million'] = 1.
     with pytest.raises(ValueError, match='inactive'):
-        build_bioreactor(canonical_input(case, bad), thermo_path=str(EXAMPLE/'inputs/thermo.json'))
+        build_bioreactor(canonical_input(case, bad), thermo_path=str(FOLDER/'inputs/F10/thermo.json'))
     bad = deepcopy(config)
     bad['model']['kinetics']['rule_graph'][0]['expression'] = {'state': 'viable_cells_million'}
     with pytest.raises(ValueError, match='cell-count rules'):
-        build_bioreactor(canonical_input(case, bad), thermo_path=str(EXAMPLE/'inputs/thermo.json'))
-    thermo = read_input_json(EXAMPLE/'inputs/thermo.json')
+        build_bioreactor(canonical_input(case, bad), thermo_path=str(FOLDER/'inputs/F10/thermo.json'))
+    thermo = read_input_json(FOLDER/'inputs/F10/thermo.json')
     names = {name: f'species_{i}' for i, name in enumerate(thermo)}
     rename = partial(_rename_reconciliation_inputs, names=names)
     path = tmp_path/'thermo.json'
@@ -228,7 +257,7 @@ def test_full_forward_refinement(reconciled_runs, refinement):
         case['numerics']['absolute_tolerance'] /= 10
     else:
         case['numerics']['maximum_step']['value'] /= 2
-    assembly = build_bioreactor(canonical_input(case, config), thermo_path=str(EXAMPLE/'inputs/thermo.json'))
+    assembly = build_bioreactor(canonical_input(case, config), thermo_path=str(FOLDER/'inputs/F10/thermo.json'))
     actual = assembly.solve(verbose=False)
     reference = reconciled_runs['solutions']['F10'][1]
     largest = 0.
@@ -245,7 +274,7 @@ def test_full_forward_refinement(reconciled_runs, refinement):
     mask = np.ones(len(times), dtype=bool)
     for event in config['recipes']['F10']:
         mask &= ~np.isclose(times, event['time'], atol=1e-8, rtol=0)
-    source = read_input_json(DIRECT/'inputs/mechanism.json')
+    source = read_input_json(DIRECT/'inputs/F10/mechanism.json')
     oracle = independent_solution(case, source, times[mask])[:, :5]
     error = float(np.max(abs(concentrations[mask][:, columns]-oracle)))
     # The tighter run must establish accuracy below one fifth of the original

@@ -16,7 +16,8 @@ from PharmaPy.Bioreactors import predict_measurements, read_observations
 
 ROOT = Path(__file__).parents[2]
 EXAMPLE = ROOT / 'examples/bioreactors/ecoli_ye_fed_batch'
-DIRECT = Path(__file__).parents[2] / 'examples/bioreactors/ecoli_ye_fed_batch/direct'
+pytestmark = [pytest.mark.integration, pytest.mark.slow]
+DIRECT = EXAMPLE / 'direct'
 
 
 # Real fixture construction and independent qualification helpers.
@@ -46,15 +47,15 @@ def _culture_reference_rhs(t, y, *, p, flow, feed):
     State columns are biomass, glucose, acetate, fraction_a, fraction_b
     [g/L], followed by volume [L]; the independent time basis is h.
     """
-    x, s, a, ya, yb = np.maximum(y[:5], 0.)
-    qs = p['qS_max']*s/(s+p['K_S'])
-    qa = p['qYEF_A_max']*ya/(ya+p['K_YEF_A'])
-    qb = p['qYEF_B_max']*yb/(yb+p['K_YEF_B'])
-    ox = qs/(1+qa/p['Ki_YEA_qSox']+qb/p['Ki_YEB_qSox']) * p['K_qSox']/(p['K_qSox']+qs)
-    ac = p['qAc_max']*a/(a+p['K_A'])/(1+s/p['Ki_AS'])
+    x, s, a, ya, yb = np.maximum(y[:5], 0.)  # [g/L]
+    qs = p['qS_max']*s/(s+p['K_S'])  # [g/(gDW h)]
+    qa = p['qYEF_A_max']*ya/(ya+p['K_YEF_A'])  # [g/(gDW h)]
+    qb = p['qYEF_B_max']*yb/(yb+p['K_YEF_B'])  # [g/(gDW h)]
+    ox = qs/(1+qa/p['Ki_YEA_qSox']+qb/p['Ki_YEB_qSox']) * p['K_qSox']/(p['K_qSox']+qs)  # [g/(gDW h)]
+    ac = p['qAc_max']*a/(a+p['K_A'])/(1+s/p['Ki_AS'])  # [g/(gDW h)]
     mu = ((ox-p['qm'])*p['Y_XSem']+qa*p['Y_XYEF_A']
-          +qb*p['Y_XYEF_B']+ac*p['Y_XA'])
-    reaction = x*np.array([mu, -qs, (qs-ox)*p['Y_AS']-ac, -qa, -qb])
+          +qb*p['Y_XYEF_B']+ac*p['Y_XA'])  # [1/h]
+    reaction = x*np.array([mu, -qs, (qs-ox)*p['Y_AS']-ac, -qa, -qb])  # [g/(L h)]
     return np.r_[reaction+flow/y[-1]*(feed-y[:5]), flow]
 
 
@@ -99,7 +100,7 @@ def independent_solution(case, config, times):
     """
     p = config['parameters']['coefficients']
     species = ['biomass', 'glucose', 'acetate', 'fraction_a', 'fraction_b']
-    thermo = read_input_json(EXAMPLE / 'inputs/thermo.json')
+    thermo = read_input_json(DIRECT / 'inputs' / case['recipe']['name'] / 'thermo.json')
     volume = case['operation']['initial_volume']['value']  # [L]
     y = np.array([config['state']['species']['amounts'][n] * thermo[n]['mw'] / volume  # [first five entries: g/L; final entry: L]
                   for n in species] + [volume])
@@ -120,7 +121,7 @@ def independent_solution(case, config, times):
                 flow = e['volume_flow']['value']  # [L/h]
                 feed = np.array([e['concentrations']['values'].get(n, 0.) for n in species])  # [g/L]
             elif e['event_type'] == 'sample':
-                y[-1] -= e['volume']['value']
+                y[-1] -= e['volume']['value']  # [L]
             else:
                 added = e['volume']['value']  # [L]
                 stock = np.array([e['concentrations']['values'].get(n, 0.) for n in species])  # [g/L]
@@ -129,6 +130,8 @@ def independent_solution(case, config, times):
 
         rhs = partial(_culture_reference_rhs, p=p, flow=flow, feed=feed)
 
+        # Keep Radau error targets below the comparison budgets and cap steps
+        # at half the 0.1 h output interval to resolve changes between samples.
         solved = solve_ivp(rhs, (start, stop), y, method='Radau', rtol=1e-10,
                            atol=1e-12, max_step=.05, dense_output=True)
         assert solved.success
@@ -169,45 +172,52 @@ def native_runs(tmp_path_factory):
 @pytest.mark.parametrize('run', ['F10', 'F11'])
 def test_native_feed_inventory_and_independent_kinetics(native_runs, run):
     case, config = next((c, m) for c, m in map(input_sections, native_runs['configurations']) if c['recipe']['name'] == run)
+    assert native_runs['assemblies'][run].input_audit()['feed_composition'] == 'COMPLETE'
     rows = native_runs['tables'][run]
-    times = np.array([r['time_h'] for r in rows])
+    times = np.array([r['time_h'] for r in rows])  # [h]
     keys = ['biomass_g_l', 'glucose_g_l', 'acetate_g_l', 'fraction_a_g_l', 'fraction_b_g_l', 'volume_l']
-    values = np.array([[r[k] for k in keys] for r in rows])
+    values = np.array([[r[k] for k in keys] for r in rows])  # [g/L for five species, L for volume]
     assert np.isfinite(values).all() and values.min() >= -1e-10
     events = config['recipes'][run]
     # Ignore discontinuity sides in the continuous comparison; test those exactly below.
     smooth = np.ones(len(times), dtype=bool)
     for e in events:
         smooth &= ~np.isclose(times, e['time'], atol=1e-8, rtol=0.)
-    expected = independent_solution(case, config, times[smooth])
-    np.testing.assert_allclose(values[smooth], expected, atol=2e-5, rtol=2e-5)
+    expected = independent_solution(case, config, times[smooth])  # [g/L for five species, L for volume]
+    # Compare concentrations to 20 ppm of the larger of 1 g/L and the
+    # reference magnitude. The absolute floor covers depleted species.
+    np.testing.assert_allclose(values[smooth, :5], expected[:, :5], atol=2e-5, rtol=2e-5)
+    # Piecewise constant flow integrates exactly up to arithmetic roundoff.
+    np.testing.assert_allclose(values[smooth, 5], expected[:, 5], atol=1e-11, rtol=0.)
     volume = case['operation']['initial_volume']['value']  # [L]
     flow = 0.  # [L/h]
     previous = 0.  # [h]
     for e in events:
-        volume += flow*(e['time']-previous)
+        volume += flow*(e['time']-previous)  # [L]
         previous = e['time']  # [h]
         if e['event_type'] == 'flow':
             flow = e['volume_flow']['value']  # [L/h]
         else:
             volume += e['volume']['value'] * (-1 if e['event_type'] == 'sample' else 1)
         hits = np.flatnonzero(np.isclose(times, e['time'], atol=1e-9, rtol=0.))
-        if len(hits) == 2 and e['event_type'] in {'sample', 'feed'}:
+        if e["event_type"] in {'sample', 'feed'}:
+            assert len(hits) == 2
             before, after = rows[hits[0]], rows[hits[1]]
             for n in ['biomass', 'glucose', 'acetate', 'fraction_a', 'fraction_b']:
                 if e['event_type'] == 'sample':
                     np.testing.assert_allclose(after[n+'_g_l'], before[n+'_g_l'], atol=1e-10)
                 else:
-                    addition = e['volume']['value']*e['concentrations']['values'].get(n, 0.)
+                    addition = e['volume']['value']*e['concentrations']['values'].get(n, 0.)  # [g]
                     np.testing.assert_allclose(after[n+'_g']-before[n+'_g'], addition, atol=1e-10)
-    volume += flow*(case['operation']['runtime']['value']-previous)
+    volume += flow*(case['operation']['runtime']['value']-previous)  # [L]
     assert rows[-1]['volume_l'] == pytest.approx(volume, abs=1e-11)
     assert (native_runs['EXPORT_DIR'] / run / 'trajectories.csv').exists()
 
 
 @pytest.mark.parametrize('run', ['F10', 'F11'])
 def test_declared_predictions_match_workbook_columns(native_runs, run):
-    declaration = read_input_json(EXAMPLE / 'inputs/observations.json')
+    declaration = read_input_json(EXAMPLE / 'reference/observations.json')
+    assert native_runs['assemblies'][run].input_audit()['feed_composition'] == 'COMPLETE'
     rows = native_runs['tables'][run]
     # Use the first row at each endpoint for pre-event readings. Zero placeholders
     # request predictions independently of any experimental measurements.
@@ -230,27 +240,29 @@ def test_notebook_adapter_accepts_renamed_species_and_new_recipe(tmp_path):
     namespace = {}
     for cell in cells[:2]:
         exec(''.join(cell['source']), namespace)
-    names = list(namespace['thermo'])
+    properties = read_input_json(namespace['INPUT_DIRS'][0] / 'thermo.json')
+    names = list(properties)
     renamed = {n: f'component_{i}' for i, n in enumerate(names)}
 
     rename = partial(_rename_culture_inputs, renamed=renamed)
 
     config = rename(namespace['configurations'][0])
+    config['model']['kinetics'].pop('reported_rates')
     config['operation']['runtime']['value'] = .4
     config['recipes'][config['operation']['recipe']['name']] = [
-        dict(time=.1, event_type='flow', volume_flow={'value': .1, 'unit': 'L/h'},
+        dict(time=.1, event_type='flow', composition='supplied', volume_flow={'value': .1, 'unit': 'L/h'},
              concentrations={'values': {renamed['glucose']: 1.}, 'unit': 'g/L'},
              density={'value': 1., 'unit': 'kg/L'}),
-        dict(time=.2, event_type='feed', volume={'value': .1, 'unit': 'L'},
+        dict(time=.2, event_type='feed', composition='nutrient-free', volume={'value': .1, 'unit': 'L'},
              concentrations={'values': {}, 'unit': 'g/L'},
              density={'value': 1., 'unit': 'kg/L'}, volume_basis='solution'),
         dict(time=.3, event_type='sample', volume={'value': .05, 'unit': 'L'}),
     ]
-    thermo = rename(namespace['thermo'])
+    thermo = rename(properties)
     path = tmp_path / 'thermo.json'
     path.write_text(json.dumps(thermo))
-    namespace.update(configurations=[config], thermo=thermo, THERMO=path)
-    for cell in cells[2:4]:
+    namespace.update(configurations=[config], INPUT_DIRS=[tmp_path])
+    for cell in cells[2:5]:
         exec(''.join(cell['source']), namespace)
     phase, history = namespace['solutions'][config['operation']['recipe']['name']]
     assert set(phase.name_species) == set(renamed.values())
@@ -265,8 +277,8 @@ def test_alternative_units_preserve_full_forward_trajectories(native_runs):
     for cell in cells[:2]:
         exec(''.join(cell['source']), namespace)
     configurations = deepcopy(namespace['configurations'])
-    thermo = namespace['thermo']
-    for config in configurations:
+    for folder, config in zip(namespace['INPUT_DIRS'], configurations):
+        thermo = read_input_json(folder / 'thermo.json')
         op, numerics = config['operation'], config['numerical']
         op['initial_volume'] = dict(unit='mL', value=op['initial_volume']['value']*1000.)
         op['runtime'] = dict(unit='min', value=op['runtime']['value']*60.)
@@ -309,7 +321,7 @@ def test_builder_rejects_conflicting_quantity_declarations(native_runs):
     document['recipes'][document['operation']['recipe']['name']] = [
         dict(time=0., event_type='sample', volume_l=1., volume=dict(value=2., unit='L'))]
     with pytest.raises(ValueError, match='unsupported.*volume_l'):
-        build_bioreactor(document, thermo_path=str(EXAMPLE / 'inputs/thermo.json'))
+        build_bioreactor(document, thermo_path=str(DIRECT / 'inputs/F10/thermo.json'))
 
 
 
@@ -317,7 +329,7 @@ def test_builder_rejects_conflicting_quantity_declarations(native_runs):
 @pytest.mark.parametrize('policy', ['working-volume', 'native'])
 def test_configured_multiple_inlets_stop_and_sampling(backend, policy):
     from PharmaPy.Bioreactors import build_bioreactor
-    case, config = [read_input_json(DIRECT / 'inputs' / f)
+    case, config = [read_input_json(DIRECT / 'inputs/F10' / f)
                     for f in ('case.json', 'mechanism.json')]
     case['operation'].update(runtime=dict(value=1., unit='h'), volume_policy=policy)
     case['numerics']['backend'] = backend
@@ -337,7 +349,7 @@ def test_configured_multiple_inlets_stop_and_sampling(backend, policy):
         dict(time=.75, event_type='flow', inlet='second', volume_l_h=0.),
     ]
     case['recipe']['require_complete_inputs'] = True
-    assembly = build_bioreactor(canonical_input(case, config), thermo_path=str(EXAMPLE / 'inputs/thermo.json'))
+    assembly = build_bioreactor(canonical_input(case, config), thermo_path=str(DIRECT / 'inputs/F10/thermo.json'))
     initial = assembly.phase.mass_j.copy()
     result = assembly.solve()
     carrier = list(assembly.phase.name_species).index(assembly.carrier_species)
@@ -353,37 +365,47 @@ def test_configured_multiple_inlets_stop_and_sampling(backend, policy):
 
 def test_batch_rejects_continuous_inlet():
     from PharmaPy.Bioreactors import build_bioreactor
-    case, config = [read_input_json(DIRECT / 'inputs' / f)
+    case, config = [read_input_json(DIRECT / 'inputs/F10' / f)
                     for f in ('case.json', 'mechanism.json')]
     case['operation']['mode'] = 'batch'
     config['recipes'][case['recipe']['name']] = [dict(time=0., event_type='flow', volume_l_h=.1)]
     with pytest.raises(ValueError, match='fed-batch'):
-        build_bioreactor(canonical_input(case, config), thermo_path=str(EXAMPLE / 'inputs/thermo.json')).solve()
+        build_bioreactor(canonical_input(case, config), thermo_path=str(DIRECT / 'inputs/F10/thermo.json')).solve()
 
 
 def test_configured_kinetics_accepts_shared_blank_template_sections():
     from PharmaPy.Bioreactors import build_bioreactor
-    case, config = [read_input_json(DIRECT / 'inputs' / f)
+    case, config = [read_input_json(DIRECT / 'inputs/F10' / f)
                     for f in ('case.json', 'mechanism.json')]
     template = read_input_json(ROOT / 'doc/online_docs/bioreactors/templates/mechanism.json')
     template['model']['kinetics'].update(config['model']['kinetics'])
     config['model'] = template['model']
     original = deepcopy((case, config))
-    assembly = build_bioreactor(canonical_input(case, config), thermo_path=str(EXAMPLE / 'inputs/thermo.json'))
+    assembly = build_bioreactor(canonical_input(case, config), thermo_path=str(DIRECT / 'inputs/F10/thermo.json'))
     assert type(assembly.mechanism).__name__ == 'ConfiguredRates'
     assert (case, config) == original
 
 
 def test_configured_batch_uses_the_same_builder_and_balances():
     from PharmaPy.Bioreactors import build_bioreactor
-    case, config = [read_input_json(DIRECT / 'inputs' / f)
+    case, config = [read_input_json(DIRECT / 'inputs/F10' / f)
                     for f in ('case.json', 'mechanism.json')]
     case['operation'].update(mode='batch', runtime=dict(value=2., unit='h'))
     config['recipes'][case['recipe']['name']] = []
-    assembly = build_bioreactor(canonical_input(case, config), thermo_path=str(EXAMPLE / 'inputs/thermo.json'))
+    assembly = build_bioreactor(canonical_input(case, config), thermo_path=str(DIRECT / 'inputs/F10/thermo.json'))
     result, = assembly.solve()
     expected = independent_solution(case, config, result.time/3600.)
     names = list(assembly.phase.name_species)
     indices = [names.index(n) for n in ['biomass', 'glucose', 'acetate', 'fraction_a', 'fraction_b']]
     concentrations = result.mass_j_liquid0[:, indices] / np.asarray(result.vessel_vol).reshape(-1, 1)
     np.testing.assert_allclose(concentrations, expected[:, :5], atol=1e-7, rtol=1e-6)
+
+
+@pytest.mark.assimulo
+def test_workflow_notebook_schema():
+    """Validate the raw workbook before a notebook reader can repair its IDs."""
+    nbformat = pytest.importorskip('nbformat')
+    document = read_input_json(DIRECT / 'workflow.ipynb')
+    identifiers = [cell['id'] for cell in document['cells']]
+    assert len(set(identifiers)) == len(identifiers)
+    nbformat.validate(document)

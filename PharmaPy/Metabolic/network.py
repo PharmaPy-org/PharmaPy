@@ -52,10 +52,16 @@ class ReactionDefinition:
             The identifier or stoichiometry is empty, a coefficient or bound is
             nonfinite, or the lower bound exceeds the upper bound.
         """
-        if not self.reaction_id or not self.reaction_id.strip():
+        # Import here because the pathway module also loads the closure package.
+        from .pathways import _check_real_values, _identifier_tuple
+
+        if not isinstance(self.reaction_id, str) or not self.reaction_id.strip():
             raise ValueError("reaction_id must be nonempty.")
         values = dict(self.stoichiometry)
-        if not values or any(not key for key in values):
+        _identifier_tuple(values.keys(), 'stoichiometry')
+        _check_real_values(list(values.values()), 'stoichiometry')
+        _check_real_values((self.lower_bound, self.upper_bound), 'reaction bounds')
+        if not values:
             raise ValueError(f"reaction {self.reaction_id!r} requires named stoichiometry.")
         if not np.isfinite(list(values.values())).all():
             raise ValueError(f"reaction {self.reaction_id!r} has nonfinite stoichiometry.")
@@ -111,12 +117,15 @@ class MetabolicNetworkDefinition:
             the objective is empty or references unknown reactions, or the
             representation or roles are unsupported.
         """
-        self.network_id = str(network_id)
+        from .pathways import _check_real_values, _identifier_tuple
+
+        _identifier_tuple((network_id,), 'network_id')
+        self.network_id = network_id
         self.version = str(version)
-        self.internal_metabolite_ids = tuple(internal_metabolite_ids)
+        self.internal_metabolite_ids = _identifier_tuple(internal_metabolite_ids, 'metabolite IDs')
         self.reactions = tuple(reactions)
         self.reaction_ids = tuple(item.reaction_id for item in self.reactions)
-        self.exchange_reaction_ids = tuple(exchange_reaction_ids)
+        self.exchange_reaction_ids = _identifier_tuple(exchange_reaction_ids, 'exchange reaction IDs')
         if not self.network_id or not self.version:
             raise ValueError("network_id and version must be nonempty.")
         for label, identifiers in (
@@ -139,6 +148,7 @@ class MetabolicNetworkDefinition:
         reaction_set = set(self.reaction_ids)
         if set(objective) - reaction_set:
             raise ValueError("objective contains an unknown reaction.")
+        _check_real_values(list(objective.values()), 'objective')
         if not objective or not np.isfinite(list(objective.values())).all():
             raise ValueError("objective must contain finite coefficients.")
         if set(self.exchange_reaction_ids) - reaction_set:
@@ -336,7 +346,12 @@ class MetabolicNetworkDefinition:
         """
         lower, upper = self.lower_bounds.copy(), self.upper_bounds.copy()
         index = {name: i for i, name in enumerate(self.reaction_ids)}
+        from .pathways import _check_real_values
+
+        if overrides is not None and not isinstance(overrides, Mapping):
+            raise ValueError('bound overrides must be a mapping')
         for name, pair in (overrides or {}).items():
+            _check_real_values(pair, 'bound override')
             if name not in index:
                 raise ValueError(f"bound override references unknown reaction {name!r}.")
             if len(pair) != 2 or not np.isfinite(pair).all() or pair[0] > pair[1]:

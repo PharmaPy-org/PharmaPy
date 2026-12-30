@@ -965,6 +965,7 @@ class MultiPhaseVessel():
             self.solver_state_collection.add(
                 StateVariable(
                     name="global_temp",
+                    limit_negative_inventory=False,
                     dim=1,
                     units="K",
                     state_type='diff'
@@ -2152,7 +2153,15 @@ class MultiPhaseVessel():
 
         return events
 
-    def compile_events(self):
+    def compile_events(self) -> tuple:
+        """Start a fresh event record for the next integration.
+
+        Returns
+        -------
+        tuple
+            Ordered state events used by the integrator.
+        """
+        self.stopped_by_event = False
         self._compiled_events = tuple(self.get_events())
         self._event_cache_key = None
         self._event_cache_values = None
@@ -2212,22 +2221,29 @@ class MultiPhaseVessel():
 
         return values
 
-    def handle_event(self, time, event_indices):
-        """
-        Respond to located events.
+    def handle_event(self, time: float, event_indices) -> bool:
+        """Record the solver's stop decision even at an exact segment endpoint.
 
-        Non-terminal events need no action: the integrator has already
-        stopped at the root and will restart there, which is the whole point.
-        Returns True when the run should stop.
-        """
+        Parameters
+        ----------
+        time : float
+            Located event time [s].
+        event_indices : iterable of int
+            Indices of triggered events in the compiled event list.
 
+        Returns
+        -------
+        bool
+            True if a terminal event stopped integration.
+        """
         events = self.compiled_events
 
-        return any(
+        self.stopped_by_event = any(
             events[index].terminal
             for index in event_indices
             if 0 <= index < len(events)
         )
+        return self.stopped_by_event
 
     
     def algebraic_balances(self, time, completed_state):
@@ -2355,9 +2371,11 @@ class MultiPhaseVessel():
         Raises
         ------
         ValueError
-            If the depletion horizon is negative or nonfinite.
+            If the depletion horizon is negative or nonfinite or the policy is unknown.
         """
 
+        if not isinstance(self.limiter_policy, str) or self.limiter_policy not in {"smooth", "hard"}:
+            raise ValueError("limiter_policy must be smooth or hard")
         if not np.isfinite(limiter_dt) or limiter_dt < 0.0:
             raise ValueError("limiter_dt must be finite and nonnegative")
         if limiter_dt == 0.0:
@@ -2409,40 +2427,41 @@ class MultiPhaseVessel():
         return scales
 
 
-    def limit_material_rates(
-                self,
-                time,
-                completed_state,
-                resolved_inlets,
-                operating_conditions,
-                limiter_dt=1.0,
-            ):
+    def limit_material_rates(self, time: float, completed_state: dict, resolved_inlets,
+                             operating_conditions: dict, limiter_dt: float = 1.0
+                             ) -> MaterialContributionBuffer:
+        """Assemble vessel rates and limit coupled withdrawals.
 
-            resolved_outlets = self._resolve_outlets(
-                completed_state,
-                operating_conditions
-            )
+        Parameters
+        ----------
+        time : float
+            Evaluation time [s].
+        completed_state : dict
+            Phase inventories and properties [native units per state].
+        resolved_inlets : StreamConditions
+            Inlet streams on the vessel basis.
+        operating_conditions : dict
+            Controller values [native units per operating key].
+        limiter_dt : float, optional
+            Transfer horizon [s].
 
-            buffer = self.calculate_material_contributions(
-                time,
-                completed_state,
-                resolved_inlets,
-                resolved_outlets,
-            )
-
-            self.apply_rate_scaling(
-                buffer,
-                completed_state,
-                limiter_dt
-            )
-
-            return buffer
+        Returns
+        -------
+        MaterialContributionBuffer
+            Contributions [inventory units/s] and associated transfer data.
+        """
+        outlets = self._resolve_outlets(completed_state, operating_conditions)
+        buffer = self.calculate_material_contributions(
+            time, completed_state, resolved_inlets, outlets)
+        self.apply_rate_scaling(buffer, completed_state, limiter_dt, time=time)
+        return buffer
 
     def apply_rate_scaling(
             self,
             buffer: MaterialContributionBuffer,
             completed_state: dict,
             limiter_dt: float=1.0,
+            *, time: Optional[float] = None,
         ) -> bool:
         """Throttle consuming contributions to keep phase inventories positive.
 
@@ -2461,6 +2480,8 @@ class MultiPhaseVessel():
         limiter_dt : float, optional
             Nonnegative finite transfer-limiting horizon [s]. Default 1.0;
             zero bypasses limiting and the empty-inventory diagnostic.
+        time : float, optional
+            Evaluation time [s]. Omitted and initial times use strict feasibility.
 
         Returns
         -------
@@ -2478,7 +2499,7 @@ class MultiPhaseVessel():
             beyond the arithmetic-roundoff allowance and explicitly declared
             numerical source budgets.
         InventoryTrialError
-            The same deficit occurs at a negative trial inventory. An active
+            Nonfinite rate, consuming negative trial or empty trial during root location. An active
             Assimulo callback requests a new trial rather than treating that
             evaluation as proof of physical infeasibility.
 
@@ -2514,40 +2535,34 @@ class MultiPhaseVessel():
             limiter_dt=limiter_dt,
         )
 
-        predicted_rates = buffer.contributions.sum(axis=0)  # [inventory units/s]
-        rate_scale = np.abs(buffer.contributions).sum(axis=0)  # [inventory units/s]
+        contributions = buffer.contributions  # [inventory units/s]
         operation_count = np.full(
-            predicted_rates.shape, buffer.contributions.shape[0], dtype=int,
+            contributions.shape[1], contributions.shape[0], dtype=int,
         )  # [-], conservative operation count per material coordinate
         if scales is not None:
-            for aux in buffer.aux[buffer.CROSSPHASE]:
-                writes = aux.get("material_writes", ())
-                factor = self._transfer_scale(scales, writes)
-                for material_slice, rate in writes:
-                    predicted_rates[material_slice] -= (1.0 - factor) * rate
-                    rate_scale[material_slice] += np.abs(rate)  # [inventory units/s]
-                    operation_count[material_slice] += _LIMITER_ROUNDOFF_OPERATIONS
-            for transfer in buffer.aux[buffer.OUTLET]:
-                material_slice = self._material_slice_by_phase.get(transfer.mapping.sink_phaseref)
-                if material_slice is not None:
-                    factor = scales[material_slice.start]
-                    predicted_rates[material_slice] += (1.0 - factor) * transfer.species_flow
-                    rate_scale[material_slice] += np.abs(transfer.species_flow)  # [inventory units/s]
-                    operation_count[material_slice] += _LIMITER_ROUNDOFF_OPERATIONS
-                    for state_slice, rate in transfer.material_writes:
-                        predicted_rates[state_slice] += (1.0 - factor) * rate
-                        rate_scale[state_slice] += np.abs(rate)  # [inventory units/s]
-                        operation_count[state_slice] += _LIMITER_ROUNDOFF_OPERATIONS
+            # Check accepted writes before mutating the caller's buffer.
+            contributions = contributions.copy()
+            if buffer.aux[buffer.CROSSPHASE]:
+                contributions[buffer.CROSSPHASE] = self._scaled_rates(buffer, scales, operation_count)
+            if buffer.aux[buffer.OUTLET]:
+                contributions[buffer.OUTLET] = self._withdrawal_rates(buffer, scales, operation_count)
+
+        predicted_rates = contributions.sum(axis=0)  # [inventory units/s]
+        rate_scale = np.abs(contributions).sum(axis=0)  # [inventory units/s]
         roundoff_fraction = (
             operation_count * eps / (1.0 - operation_count * eps)
         )  # [-], gamma_n arithmetic allowance
-        rate_roundoff = roundoff_fraction * rate_scale  # [inventory units/s]
+        source_budget = np.zeros_like(rate_scale)  # [inventory units/s]
         for aux in buffer.aux[buffer.INTRAPHASE]:
             for key, budget in aux.get('material_rate_error_budget', {}).items():
                 state_slice = self.solver_state_collection.material_slices[key]
-                rate_roundoff[state_slice] += budget  # [native state units/s]
-        if not np.isfinite(rate_roundoff).all():
+                source_budget[state_slice] += budget  # [native state units/s]
+        if not np.isfinite(source_budget).all():
             raise ValueError('assembled material rate error budget must be finite')
+        if (limiter_dt > 0. and getattr(self.integrator, 'supports_trial_recovery', False)
+                and not np.isfinite(rate_scale).all()):
+            raise InventoryTrialError("Nonfinite material rate during inventory evaluation")
+        rate_roundoff = roundoff_fraction * rate_scale + source_budget  # [inventory units/s]
         self._material_rate_roundoff = rate_roundoff  # [native inventory units/s]
         if limiter_dt > 0.0:
             non_inlet_rates = predicted_rates - buffer.contributions[buffer.INLET]  # [inventory units/s]
@@ -2555,7 +2570,21 @@ class MultiPhaseVessel():
                 inventory = np.asarray(completed_state[key])  # [native state units]
                 consuming = non_inlet_rates[state_slice] < -rate_roundoff[state_slice]
                 deficit = consuming & (predicted_rates[state_slice] < -rate_roundoff[state_slice])
+                trial = getattr(self.integrator, "_trial_deficits", None)
+                if trial is not None:
+                    # A trial beyond the stop surface is needed to locate it.
+                    # The backend checks the returned trajectory separately.
+                    depleted = (inventory <= 0.) & deficit
+                    if depleted.any():
+                        trial[key] = trial.get(key, False) | depleted
+                    continue
                 if np.any((inventory == 0.0) & deficit):
+                    # An exact-zero trial can bracket a positive terminal root.
+                    # Keep the initial state and direct balance calls strict.
+                    if (time is not None and time > self.elapsed_time
+                            and getattr(self.integrator, "supports_trial_recovery", False)
+                            and any(event.terminal for event in self.compiled_events)):
+                        raise InventoryTrialError("Empty trial inventory during event location")
                     raise RuntimeError(
                         "Inventory depletion at an empty inventory cannot be "
                         "corrected by transfer/outlet scaling; constrain the "
@@ -2568,7 +2597,7 @@ class MultiPhaseVessel():
             return False
 
         self.scale_crossphase_transfers(buffer, scales)
-        self.scale_outlet_transfers(buffer, scales)
+        self.scale_outlet_transfers(buffer, scales, rates=contributions[buffer.OUTLET])
         if self.dilutes_intensive_states:
             self.add_dilution_terms(
                 buffer,
@@ -2595,7 +2624,34 @@ class MultiPhaseVessel():
 
         return factor
 
-    def scale_crossphase_transfers(self, buffer, scales):
+    def _scaled_rates(self, buffer, scales, operation_count=None) -> np.ndarray:
+        """Sum accepted transfers without subtracting nearly equal gross rates.
+
+        Parameters
+        ----------
+        buffer : MaterialContributionBuffer
+            Paired material writes [inventory units/s].
+        scales : ndarray
+            Per-component limits [-].
+        operation_count : ndarray, optional
+            In-place operation counts [-] for the roundoff estimate.
+
+        Returns
+        -------
+        ndarray
+            Net cross-phase source [inventory units/s] in material order.
+        """
+        row = np.zeros_like(buffer.contributions[buffer.CROSSPHASE])  # [inventory units/s]
+        for aux in buffer.aux[buffer.CROSSPHASE]:
+            writes = aux.get("material_writes", ())
+            factor = self._transfer_scale(scales, writes)  # [-]
+            for part, rate in writes:
+                row[part] += factor * rate
+                if factor < 1. and operation_count is not None:
+                    operation_count[part] += _LIMITER_ROUNDOFF_OPERATIONS
+        return row
+
+    def scale_crossphase_transfers(self, buffer: MaterialContributionBuffer, scales: np.ndarray) -> None:
         """Scale each cross-phase mechanism down by a single factor.
 
         Both ends of a transfer move together, so throttling the source
@@ -2612,7 +2668,9 @@ class MultiPhaseVessel():
             Scale factor per material entry [-].
         """
 
-        row = buffer.contributions[buffer.CROSSPHASE]
+        if not buffer.aux[buffer.CROSSPHASE]:
+            return
+        buffer.contributions[buffer.CROSSPHASE] = self._scaled_rates(buffer, scales)
 
         for aux in buffer.aux[buffer.CROSSPHASE]:
 
@@ -2621,48 +2679,64 @@ class MultiPhaseVessel():
             if not material_writes:
                 continue
 
-            factor = self._transfer_scale(scales, material_writes)
+            factor = self._transfer_scale(scales, material_writes)  # [-]
 
             if factor >= 1.0:
                 continue
-
             aux["transfer_scale"] = factor
-            for material_slice, rate in material_writes:
-                # Replace the requested transfer directly. Subtracting its
-                # rejected fraction loses the accepted rate for small factors.
-                row[material_slice] -= rate
-                row[material_slice] += factor * rate
-
             net_vol_rate = aux.get("net_vol_rate", 0.0)  # [m**3/s]
             if net_vol_rate:
                 buffer.transfer_vol_rate -= (1.0 - factor) * net_vol_rate  # [m**3/s]
                 aux["net_vol_rate"] = factor * net_vol_rate  # [m**3/s]
 
-    def scale_outlet_transfers(self, buffer, scales):
-        """Scale outlet draws, and the streams that report them, together."""
+    def _withdrawal_rates(self, buffer, scales, operation_count):
+        """Assemble accepted draws directly to retain very small transfers.
 
-        row = buffer.contributions[buffer.OUTLET]
+        Parameters
+        ----------
+        buffer : MaterialContributionBuffer
+            Unscaled outlet species and auxiliary rates [inventory units/s].
+        scales : ndarray
+            Accepted phase fractions [-] in packed order.
+        operation_count : ndarray
+            Per-coordinate roundoff operation counts, updated in place.
 
+        Returns
+        -------
+        ndarray
+            Signed withdrawal rates [inventory units/s].
+        """
+        row = np.zeros_like(buffer.contributions[buffer.OUTLET])  # [inventory units/s]
         for transfer in buffer.aux[buffer.OUTLET]:
+            part = self._material_slice_by_phase.get(transfer.mapping.sink_phaseref)
+            factor = scales[part.start] if part is not None else 1.  # [-]
+            if part is not None:
+                row[part] -= factor * transfer.species_flow
+                operation_count[part] += _LIMITER_ROUNDOFF_OPERATIONS
+            for state_slice, rate in transfer.material_writes:
+                row[state_slice] -= factor * rate
+                operation_count[state_slice] += _LIMITER_ROUNDOFF_OPERATIONS
+        return row
 
-            material_slice = self._material_slice_by_phase.get(
-                transfer.mapping.sink_phaseref
-            )
+    def scale_outlet_transfers(self, buffer, scales, *, rates=None) -> None:
+        """Scale the withdrawal row and outgoing streams together.
 
-            if material_slice is None:
-                continue
-
-            factor = scales[material_slice.start]
-
-            if factor >= 1.0:
-                continue
-
-            row[material_slice] += (1.0 - factor) * transfer.species_flow
-
-            for mechanism_slice, rate in transfer.material_writes:
-                row[mechanism_slice] += (1.0 - factor) * rate
-
-            transfer.scale(factor, self.basis)
+        Parameters
+        ----------
+        buffer : MaterialContributionBuffer
+            Outlet transfers with native species flows [kg/s].
+        scales : ndarray
+            Accepted phase fractions [-] in packed material order.
+        rates : ndarray, optional
+            Previously checked withdrawal row [inventory units/s].
+        """
+        if rates is None:
+            rates = self._withdrawal_rates(buffer, scales, np.zeros(len(scales), dtype=int))
+        buffer.contributions[buffer.OUTLET] = rates
+        for transfer in buffer.aux[buffer.OUTLET]:
+            part = self._material_slice_by_phase.get(transfer.mapping.sink_phaseref)
+            if part is not None and scales[part.start] < 1.:
+                transfer.scale(scales[part.start], self.basis)
 
     def sum_material_contributions(self,contributions):
         return contributions.sum(axis=0)
