@@ -41,21 +41,14 @@
   },
   "parameters": {
     "rates": {
-      "mu_max": 0.2,
       "decay": 4.0
     },
-    "affinities": {
-      "Ks": 1.0
-    },
-    "yields": {
-      "biomass": 0.5
-    },
+    "affinities": {},
+    "yields": {},
     "maintenance": {},
     "responses": {},
     "coefficients": {},
-    "corrections": {
-      "theta": 0.0
-    }
+    "corrections": {}
   },
   "model": {
     "pathways": {},
