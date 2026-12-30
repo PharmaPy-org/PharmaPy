@@ -34,3 +34,19 @@ See `examples/bioreactors/direct_kinetics/README.md` for batch, fed-batch and
 continuous synthetic examples and their independent analytical equations. Every
 advanced reserved schema slot must remain empty in a direct-kinetics declaration;
 populated unsupported mechanisms are rejected explicitly.
+The rule graph checks declared output bases. It does not infer dimensions
+for scalar operands. Reported rates must use distinct names from native states.
+`carrier_density_kg_l` describes the carrier [kg/L]. Initial mass and volume
+describe the same inventory. Derive one from the other using the mixture
+density before rounding. The default uses the native thermodynamic mixture.
+A net sink at an empty pool is infeasible and stops the solve.
+
+`semibatch` aliases `fed-batch`. A `flow` always uses solution volume.
+A `feed` defaults to `volume_basis: "solution"`, so its density includes
+the solutes. For older recipes that specify carrier volume before mixing,
+set `volume_basis: "carrier"` on the feed and use carrier density. Solute
+concentrations are per litre of the selected volume. Exclude the carrier
+from the solute list. Omitted density uses `carrier_density_kg_l`.
+
+`stock_to_target` tops up to a minimum. `target_concentration` specifies
+an exact target and rejects a decrease that addition cannot achieve.

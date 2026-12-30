@@ -421,11 +421,21 @@ class BasePhase(ThermoPhysicalManager):
 
     @overridable_property
     def mass_j(self):
-        
-        if self.mass is None:
+        """Mass of each species [kg] (or mass flow [kg/s] on streams).
+
+        Returns
+        -------
+        numpy.ndarray or None
+            ``mass * mass_frac``, shape ``(num_species,)``. ``None`` when
+            ``self.mass`` is ``None``.
+        """
+        # Read once: a population balance computes a solid's mass on access.
+        mass = self.mass  # [kg]
+
+        if mass is None:
             return None
 
-        return self.mass * self.mass_frac
+        return mass * self.mass_frac  # [kg]
 
 
     @mass_j.setter
@@ -529,7 +539,7 @@ class BasePhase(ThermoPhysicalManager):
         """
         if self.mass_frac is None:
             return None
-        if self.phase_family in ("solid", "vapor"):
+        if self.phase_family in ("solid", "vapor") or "density" in self._overrides:
             rho_mass = self.getDensity(basis="mass")  # [kg/m**3]
             return (
                 np.asarray(self.mass_frac, dtype=float)
@@ -595,7 +605,7 @@ class BasePhase(ThermoPhysicalManager):
         """
         if self.mass_frac is None:
             return None
-        if self.phase_family in ("solid", "vapor"):
+        if self.phase_family in ("solid", "vapor") or "density" in self._overrides:
             rho_mass = self.getDensity(basis="mass")  # [kg/m**3]
             return (
                 np.asarray(self.mass_frac, dtype=float)
@@ -708,10 +718,12 @@ class BasePhase(ThermoPhysicalManager):
             ``mass * 1000 / mw_av`` (issue #156). ``None`` when ``self.mass``
             is ``None``.
         """
-        if self.mass is None:
+        mass = self.mass  # [kg], read once as in mass_j
+
+        if mass is None:
             return None
 
-        return self.mass * GRAMS_PER_KG / self.mw_av  # [mol]
+        return mass * GRAMS_PER_KG / self.mw_av  # [mol]
 
 
     @moles.setter
@@ -730,9 +742,19 @@ class BasePhase(ThermoPhysicalManager):
 
     @overridable_property
     def vol(self):
-        if self.mass is None:
+        """Volume of the phase [m**3] (or volumetric flow [m**3/s] on streams).
+
+        Returns
+        -------
+        float, numpy.ndarray, or None
+            ``mass / density``. ``None`` when ``self.mass`` is ``None``.
+        """
+        mass = self.mass  # [kg], read once as in mass_j
+
+        if mass is None:
             return None
-        return self.mass/self.density
+
+        return mass / self.density  # [m**3]
 
 
     @vol.setter
@@ -1647,9 +1669,50 @@ class BasePhase(ThermoPhysicalManager):
     def density(self):
         return self.getDensity()
 
+    def _declared_density(self, mass_frac=None, mole_frac=None, phase="liquid",
+                          temp=None, basis="mass", weights=None):
+        """Apply a declared liquid density to each requested composition.
+
+        Parameters
+        ----------
+        mass_frac, mole_frac : array_like, optional
+            Fractions [-] by species or by row and species. As in getDensityMix,
+            use the fractions matching the requested basis when both are given.
+        phase, temp : str, float, optional
+            Liquid phase and temperature [K], unused for a prescribed density.
+        basis : {'mass', 'mole'}, optional
+            Density basis.
+        weights : array_like, optional
+            Native presence weights [-] aligned with the selected fractions.
+
+        Returns
+        -------
+        float or ndarray
+            Density [kg/m3] or [kmol/m3], scalar or one value per row.
+
+        Raises
+        ------
+        ValueError
+            The basis or composition dimensions are invalid.
+        """
+        if basis not in ("mass", "mole"):
+            raise ValueError("basis must be 'mass' or 'mole'")
+        use_mole = mass_frac is None or (basis == "mole" and mole_frac is not None)
+        fractions = np.asarray(mole_frac if use_mole else mass_frac, dtype=float)  # [-]
+        name = "mole_frac" if use_mole else "mass_frac"
+        self._validate_weights_shape(fractions if weights is None else weights, fractions, name)
+        if basis == "mass":
+            return self.density if fractions.ndim == 1 else np.full(len(fractions), self.density)
+        if use_mole:
+            return self.density / self.getMolWeight(mole_frac=fractions)
+        return self.density * np.sum(fractions / self.mw, axis=-1)
+
     @overridable
     def getDensity(self, *args, **kwargs):
-        """Ideal-mixing or ideal-gas density at the phase's or requested composition.
+        """Return density at the stored or requested composition.
+
+        A declared liquid density overrides ideal mass-density mixing.
+        Molar density uses that same density and the requested composition.
 
         Parameters
         ----------
@@ -1714,6 +1777,10 @@ class BasePhase(ThermoPhysicalManager):
         elif args_list[3] is None:
             args_list[3] = self.temp
 
+        if self.phase_family == "liquid" and "density" in self._overrides:
+            requested_phase = args_list[2] if len(args_list) > 2 else kwargs["phase"]
+            if requested_phase == "liquid":
+                return self._declared_density(*args_list, **kwargs)
         return super().getDensityMix(*args_list, **kwargs)
 
 
@@ -1725,7 +1792,8 @@ class BasePhase(ThermoPhysicalManager):
         BaseStream
             Refactored stream of the matching phase family carrying the same
             thermodynamic state and mass/molar/volumetric magnitudes as flow
-            rates.
+            rates. A stream_mechanisms override can replace inventory-only
+            mechanisms with independent stream properties.
         """
         stream_cls = self.stream_class
         if stream_cls is None:
@@ -1746,6 +1814,11 @@ class BasePhase(ThermoPhysicalManager):
         stream.controllable = ('mass_flow', 'mole_flow', 'vol_flow', 'temp')
         stream.time_upstream = None
         stream.bipartite = None
+
+        # A phase-owned volume is an inventory, not a stream flow controller.
+        mechanisms = self._call_override("stream_mechanisms")
+        if mechanisms is not None:
+            stream.mechanisms = copy.deepcopy(mechanisms, {id(self): stream})
 
         # Per-instance copies: these are class attributes on BasePhase, so
         # updating them in place leaked the stream-only names onto every

@@ -327,7 +327,7 @@ def _integrator(numerics):
     if backend == "fixed-step":
         _require_keys(numerics, {"backend", "step"}, "fixed-step numerics")
         return FixedStepBackend()
-    if backend in {"scipy", "assimulo"}:
+    if backend in ("scipy", "assimulo"):
         optional = {"maximum_step", "inventory_acceptance"}
         if backend == "scipy":
             optional.update({"method", "jacobian_relative_step", "jacobian_state_scale"})
@@ -347,14 +347,21 @@ def _integrator(numerics):
             )
         for name in ("jacobian_relative_step", "jacobian_state_scale"):
             if name in numerics:
-                options[name] = numerics[name]
+                value = numerics[name]  # [-] relative step or [native state units] scale
+                if name == 'jacobian_state_scale' and np.ndim(value):
+                    value = _numeric_vector(value, name)
+                    if np.any(value <= 0.):
+                        raise ValueError(f'{name} must be positive')
+                else:
+                    value = _positive_number(value, name)
+                options[name] = value
         if backend == "assimulo":
             # Native CVode's continuous reporting retains every requested row;
             # otherwise Assimulo 3.4.3 can omit a point near the final step.
             options['report_continuously'] = True
             return AssimuloBackend(options, inventory_boundaries=True)
         method = numerics.get("method", "BDF")
-        if method not in {"BDF", "Radau", "LSODA", "RK45", "RK23", "DOP853"}:
+        if method not in ("BDF", "Radau", "LSODA", "RK45", "RK23", "DOP853"):
             raise ValueError("scipy method must be BDF, Radau, LSODA, RK45, RK23 or DOP853")
         return ScipyBackend(options, method=method, inventory_boundaries=True)
     raise ValueError(f"unsupported native bioreactor backend {backend!r}")
@@ -396,6 +403,25 @@ def _event_time_seconds(event, time_unit):
     return BioreactorUnitConverter.convert(quantity, time_unit, 's')
 
 
+def _ordered_events(events, time_unit) -> list:
+    """Order physical operations by time, retaining recipe order for ties.
+
+    Parameters
+    ----------
+    events : sequence
+        Normalized recipe operations.
+    time_unit : str or None
+        Default time unit for bare event times.
+
+    Returns
+    -------
+    list
+        Pairs of time [s] and operation.
+    """
+    return sorted(((_event_time_seconds(event, time_unit), event) for event in events),
+                  key=itemgetter(0))
+
+
 def _normalize_event(event, phase):
     """Validate canonical recipe fields and convert explicit quantities once.
 
@@ -416,8 +442,8 @@ def _normalize_event(event, phase):
     Raises
     ------
     ValueError
-        Fields are unknown, required quantities are missing, or species names
-        are invalid, or an idealized target_concentration event lacks
+        Fields are unknown, required quantities are missing, species names or
+        feed volume bases are invalid, or a target_concentration event lacks
         working-volume.
         Unit-suffixed legacy inputs require explicit migration.
     """
@@ -440,6 +466,10 @@ def _normalize_event(event, phase):
     if any(event[key] is None for key in required):
         raise ValueError('required recipe event quantities cannot be null')
     event = {key: value for key, value in event.items() if value is not None}
+    if event['event_type'] == 'feed':
+        event.setdefault('volume_basis', 'solution')
+        if event['volume_basis'] not in ('carrier', 'solution'):
+            raise ValueError('feed volume_basis must be carrier or solution')
     for name, normalized, target in (('volume', 'volume_l', 'L'),
                                      ('volume_flow', 'volume_l_h', 'L/h'),
                                      ('density', 'density_kg_l', 'kg/L')):
@@ -590,9 +620,7 @@ def _apply_material_event(phase, event, carrier_density_kg_l, carrier_species):
                 molecular_weight_g_mol=phase.mw[index])
             mass[index] += addition
             solute_mass += addition
-        basis = event.get("volume_basis", "carrier")
-        if basis not in {"carrier", "solution"}:
-            raise ValueError("feed volume_basis must be carrier or solution")
+        basis = event['volume_basis']
         carrier_mass = volume_l * carrier_density_kg_l  # [kg]
         if basis == "solution":
             if carrier_species in concentrations:
@@ -637,7 +665,9 @@ def _apply_material_event(phase, event, carrier_density_kg_l, carrier_species):
         current_mmol = BioreactorUnitConverter.convert(  # [mmol]
             mass[index], 'kg', 'mmol', molecular_weight_g_mol=phase.mw[index])
         deficit = target * initial_volume_l - current_mmol  # [mmol]
-        volume_l = max(0.0, deficit / (stock[index] - target))  # [L]
+        if deficit <= 0. or consistent_quantity(target * initial_volume_l, current_mmol):
+            return
+        volume_l = deficit / (stock[index] - target)  # [L]
         mass += stock_mass * volume_l
         volume_increment_l = volume_l  # [L]
     elif event_type == "target_concentration":
@@ -658,6 +688,8 @@ def _apply_material_event(phase, event, carrier_density_kg_l, carrier_species):
         current_mmol = BioreactorUnitConverter.convert(  # [mmol]
             mass[index], 'kg', 'mmol', molecular_weight_g_mol=phase.mw[index])
         addition_mmol = target * volume_l - current_mmol  # [mmol]
+        if consistent_quantity(target * volume_l, current_mmol):
+            return
         if addition_mmol < 0.0:
             raise ValueError(
                 f"target concentration for {species} cannot be reached by addition"
@@ -811,10 +843,10 @@ class NativeBioreactorAssembly:
         if flow < 0.:
             raise ValueError('inlet flow must be nonnegative')
         name = event.get('inlet', 'inlet')
-        if not isinstance(name, str) or not name:
-            raise ValueError('inlet identifier must be a nonempty string')
         if flow == 0.:
-            self._inlets.pop(name, None)
+            if name not in self._inlets:
+                raise ValueError(f"cannot stop unknown inlet {name!r}")
+            del self._inlets[name]
         else:
             names = list(self.phase.name_species)
             concentrations = event.get('concentrations_mmol_l', {})  # [mmol/L]
@@ -862,10 +894,7 @@ class NativeBioreactorAssembly:
         continuation may narrow ``time_grid``; future validated events remain
         in the recipe for later solves rather than becoming invalid inputs.
         """
-        scheduled = sorted(
-            ((_event_time_seconds(event, self.event_time_unit), index, event)
-             for index, event in enumerate(self.events)), key=itemgetter(0))
-        return [(time, event) for time, _, event in scheduled
+        return [(time, event) for time, event in _ordered_events(self.events, self.event_time_unit)
                 if self.time_grid[0] <= time <= self.time_grid[-1]]
 
     def input_audit(self):
@@ -962,6 +991,8 @@ class NativeBioreactorAssembly:
         and the final state after terminal operations. Adjacent solve windows
         share the already applied endpoint. Call reset before replaying.
         """
+        if self.unit.result is not None and self.time_grid[0] != self.unit.elapsed_time:
+            raise RuntimeError("Continue from the last endpoint or call reset() before replaying.")
         if self._reset_required:
             raise RuntimeError("Incomplete scheduled solve. Call reset() before retrying.")
         audit = self.input_audit()
@@ -1000,10 +1031,15 @@ class NativeBioreactorAssembly:
                 (time_grid > start) & (time_grid < end)], end]
             self.unit.solve_unit(time_grid=grid, verbose=verbose)
             histories.append(self.unit.result)
+            if self.unit.stopped_by_event or self.unit.elapsed_time < end:
+                self._reset_required = False
+                return tuple(histories)
         terminal = [event for time, event in scheduled if time == final_time]
         if terminal:
             for event in terminal:
                 self._apply_event(event)
+            if any(event['event_type'] == 'flow' for event in terminal):
+                self.unit._compile_stream_workspaces()
             histories.append(self._snapshot(final_time))
         self._reset_required = False
         return tuple(histories)
@@ -1100,6 +1136,7 @@ def build_bioreactor(case: Mapping, definition: Optional[Mapping] = None,
     if policy == "working-volume":
         initial_volume_m3 = BioreactorUnitConverter.convert(initial_volume_l, 'L', 'm3')  # [m3]
         mechanisms.append(WorkingVolume(phase, initial_volume_m3, allow_outlets=mode == "continuous"))
+    native_volume_l = BioreactorUnitConverter.convert(phase.vol, 'm3', 'L')  # [L], before overrides
     phase.mechanisms = mechanisms
     integrator = _integrator(case["numerics"])
     controller = None
@@ -1112,9 +1149,10 @@ def build_bioreactor(case: Mapping, definition: Optional[Mapping] = None,
         # Only requesting metabolic mechanisms receive signed outlet rates.
         mechanism.requires_outlet_rates = bool(getattr(mechanism, 'requires_inlet_rates', False))
         unit.controller.target_volume = phase.vol  # [m3]; explicit, reproducible level target
-        if policy == 'working-volume':
+        if policy == 'working-volume' or density_mechanism is not None:
             outlet = LiquidStream(thermo_path, mass_flow=0., mass_frac=phase.mass_frac, temp=phase.temp)
-            outlet.mechanisms = [DeclaredStreamDensity(phase.mass / phase.vol, PhaseRef('liquid', 0))]
+            source = PhaseRef('liquid', 0) if policy == 'working-volume' else None
+            outlet.mechanisms = [DeclaredStreamDensity(phase.mass / phase.vol, source)]
             unit.Outlet = outlet
     unit.intraphase_processes = [
         IntraPhaseProcess(PhaseRef("liquid", 0), item) for item in mechanisms
@@ -1126,14 +1164,38 @@ def build_bioreactor(case: Mapping, definition: Optional[Mapping] = None,
     events = tuple(_normalize_event(event, phase) for event in definition["recipes"][recipe_name])
     for event in events:
         _feed_composition(event)
+        if event.get('volume_l', 0.) < 0. or event.get('volume_l_h', 0.) < 0.:
+            raise ValueError('volume and flow must be nonnegative')
+        if event.get('density_kg_l', density) <= 0.:
+            raise ValueError('density must be positive')
+        if carrier_species in event.get('concentrations_mmol_l', {}):
+            raise ValueError('feed concentrations must exclude the carrier')
+        if event['event_type'] == 'flow':
+            if mode == 'batch':
+                raise ValueError('continuous feed requires fed-batch or continuous operation')
+            if (event['volume_l_h'] > 0. and policy == 'native' and density_mechanism is not None
+                    and not consistent_quantity(event.get('density_kg_l', density) * 1000.,
+                                                density_mechanism.density)):
+                raise ValueError('inlet density disagrees with native volume')
     time_unit = case['recipe'].get('time_unit')
     if time_unit is not None and time_unit not in _TIME_FACTORS:
         raise ValueError('unsupported recipe time_unit')
     runtime_s = _quantity_seconds(operation['runtime'], 'runtime')  # [s]
-    for event in events:
-        event_time = _event_time_seconds(event, time_unit)  # [s]
+    active_inlets = set()
+    for event_time, event in _ordered_events(events, time_unit):  # [s], operation
         if event_time > runtime_s:
             raise ValueError('recipe event time exceeds the declared runtime')
+        if event['event_type'] != 'flow':
+            continue
+        name = event.get('inlet', 'inlet')
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError('inlet identifier must be a nonempty string')
+        if event['volume_l_h'] > 0.:
+            active_inlets.add(name)
+        elif name in active_inlets:
+            active_inlets.remove(name)
+        else:
+            raise ValueError(f"cannot stop unknown inlet {name!r}")
     return NativeBioreactorAssembly(
         unit, phase, mechanism, _time_grid(operation, case["numerics"]),
         events, time_unit, density, carrier_species, complete, str(thermo_path),
@@ -1146,7 +1208,7 @@ def build_bioreactor(case: Mapping, definition: Optional[Mapping] = None,
                                          'working volume does not certify mass or elemental closure.'),
             'density': density_report, 'volume_policy': policy,
             'initial_mass_kg': mass_kg, 'initial_volume_l': initial_volume_l,
-            'native_initial_volume_l': BioreactorUnitConverter.convert(phase.vol, 'm3', 'L'),  # [L]
+            'native_initial_volume_l': native_volume_l,  # [L]
             'temperature_k': temperature_k,
             'material_limiter': unit.limiter_policy,
             'thermal_mode': 'isothermal',
