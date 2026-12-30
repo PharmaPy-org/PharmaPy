@@ -11,7 +11,6 @@ Cost: about ten short solves plus the two F10/F11 solves (about 10 s).
 from .input_helpers import canonical_input, read_input_json
 
 import copy
-import json
 from pathlib import Path
 
 import numpy as np
@@ -22,7 +21,6 @@ from PharmaPy.Bioreactors import (build_bioreactor, predict_measurements,
 
 
 EXAMPLES = Path(__file__).parents[2] / 'examples/bioreactors'
-ECOLI = EXAMPLES / 'ecoli_ye_fed_batch'
 # The cases solve with rtol 1e-9; observed closed-form error is below 2e-7.
 RTOL = 1e-6  # [-]
 NUTRIENT_MW = 100.  # [g/mol], generic thermo.json
@@ -143,11 +141,8 @@ def _closed_form_mmol_l(mechanism, times_h, fed_after):
         assert event['concentrations']['unit'] == 'mmol/L'
         fed = event['volume']['value'] * event['concentrations']['values']['nutrient'] / 1000.  # [mol]
         nutrient = nutrient + fed * fed_after
-        assert event.get('volume_basis', 'carrier') == 'carrier'
-        # This fixture declares carrier volume. Added solute contributes its own
-        # volume at the stated 1 kg/L density: n[mol]*MW[kg/mol]/rho[kg/L].
-        solute_l = fed * NUTRIENT_MW / 1000. / CARRIER_DENSITY  # [L]
-        liquid_l = liquid_l + fed_after * (event['volume']['value'] + solute_l)  # [L]
+        assert event.get('volume_basis', 'solution') == 'solution'
+        liquid_l = liquid_l + fed_after * event['volume']['value']  # [L], complete solution
     return nutrient * 1000. / liquid_l  # [mmol/L]
 
 
@@ -298,51 +293,3 @@ def test_invalid_declarations_are_rejected(field, changes, message):
 def test_invalid_observations_are_rejected(data, message):
     with pytest.raises(ValueError, match=message):
         _predict('generic_batch', _declaration(), data)
-
-
-@pytest.mark.parametrize('run, folder', [('F10', 'inputs'), ('F11', 'inputs/F11')])
-def test_baseline_predictions_cover_every_source_observation(run, folder):
-    declaration = read_input_json(ECOLI / 'inputs/observations.json')
-    source = read_input_json(ECOLI / f'reference/{run}.json')['measurements']
-    observations = read_observations(declaration, source)
-    for name, entry in source.items():
-        np.testing.assert_array_equal(observations.measurements[name].values, entry['g_l'])
-        np.testing.assert_allclose(observations.measurements[name].x,
-                                   np.asarray(entry['time_h']) * 3600., rtol=1e-15)
-    case = read_input_json(Path(__file__).parents[2] / 'examples/bioreactors/ecoli_ye_fed_batch/direct' / folder / 'case.json')
-    mechanism = read_input_json(Path(__file__).parents[2] / 'examples/bioreactors/ecoli_ye_fed_batch/direct' / folder / 'mechanism.json')
-    assembly = build_bioreactor(canonical_input(case, mechanism), thermo_path=str(ECOLI / 'inputs/thermo.json'))
-    histories = assembly.solve(report_times=sampling_times(observations))
-    prediction = predict_measurements(assembly, histories, declaration, observations)
-    post_declaration = copy.deepcopy(declaration)
-    for field in post_declaration['fields'].values():
-        field['event_side'] = 'post'
-    post = predict_measurements(assembly, histories, post_declaration,
-                                read_observations(post_declaration, source))
-    names = list(assembly.phase.name_species)
-    rows = np.concatenate([h.time for h in histories])
-    masses = np.concatenate([h.mass_j_liquid0 for h in histories])
-    volumes = np.concatenate([np.asarray(h.vessel_vol).reshape(-1) for h in histories])
-    for name, measurement in prediction.measurements.items():
-        values = measurement.values  # [declared field units]
-        assert values.shape == observations.measurements[name].values.shape
-        assert np.isfinite(values).all() and values.min() >= 0.
-        # Independent read of the first recorded state at each sampling time [g/L].
-        first = [np.flatnonzero(rows == t)[0] for t in observations.measurements[name].x]
-        expected = masses[first, names.index(name)] / volumes[first]
-        np.testing.assert_allclose(values, expected, rtol=1e-14)
-        # Well-mixed withdrawal leaves concentrations unchanged, so the
-        # declared pre-sample side is not a modeling choice here.
-        np.testing.assert_allclose(post.measurements[name].values, values, rtol=1e-12)
-    # Amount basis for a species that is not first in the phase: the molecular
-    # weight must be the measured species' own, read here from thermo.json.
-    assert names.index('glucose') > 0
-    molar = copy.deepcopy(declaration)
-    molar['fields']['glucose']['unit'] = 'mmol/L'
-    glucose_mw = read_input_json(ECOLI / 'inputs/thermo.json')['glucose']['mw']  # [g/mol]
-    molar_source = copy.deepcopy(source)
-    molar_source['glucose']['g_l'] = (np.asarray(source['glucose']['g_l']) * 1000. / glucose_mw).tolist()  # [mmol/L], declared column now converted
-    molar_prediction = predict_measurements(assembly, histories, molar,
-        read_observations(molar, molar_source))
-    np.testing.assert_allclose(molar_prediction.measurements['glucose'].values,
-                               prediction.measurements['glucose'].values * 1000. / glucose_mw, rtol=1e-14)

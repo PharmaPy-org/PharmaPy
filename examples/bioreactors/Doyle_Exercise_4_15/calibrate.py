@@ -18,14 +18,15 @@ from typing import Optional
 import numpy as np
 import scipy
 import PharmaPy
-from PharmaPy.Bioreactors import simulate_measurements
+from PharmaPy.Bioreactors import simulate_measurements, BioreactorUnitConverter
+from PharmaPy.Bioreactors.input_format import _finite_number
 from PharmaPy.ParamEstim import Experiment, Measurement, ParameterEstimation
 from PharmaPy.Records import CalibrationRecord, DataSource, ModelRevision, Transformation
 
 if __package__:
-    from .generate_synthetic import generate, new_output, workflow_assets, write_rows
+    from .generate_synthetic import generate, new_output, workflow_assets, write_rows, load_configuration, read_study
 else:
-    from generate_synthetic import generate, new_output, workflow_assets, write_rows
+    from generate_synthetic import generate, new_output, workflow_assets, write_rows, load_configuration, read_study
 
 
 HERE = Path(__file__).resolve().parent
@@ -181,8 +182,8 @@ def prepare_experiments(folder: Path, settings: dict, *,
         raise ValueError('parameter names/order and dimensionless units must match the model declaration')
     for key in ('dx_finitediff', 'zero_noise_scale_g_l',
                 'replay_parameter_atol', 'replay_prediction_atol_g_l'):
-        value = settings[key]  # [-] or [g/L], as named/documented in calibration.json
-        if not np.isscalar(value) or not np.isfinite(value) or value <= 0.:
+        value = settings[key]  # [-] or [g/L], as declared in the study settings
+        if not _finite_number(value) or value <= 0.:
             raise ValueError(f'{key} must be positive and finite')
     declaration = settings['observation_declaration']
     if (declaration['time_unit'] != 'h'
@@ -210,7 +211,7 @@ def prepare_experiments(folder: Path, settings: dict, *,
                     raise ValueError('zero_noise_scale_g_l must be positive and finite')
                 std = np.full(values.shape, scale)  # [g/L]
             measurements[field] = Measurement(field, times, values,
-                uncertainty=std, units='g/L', basis='mass concentration', x_units='s')
+                uncertainty=std, units='g/L', basis='concentration', x_units='s')
         model = json.loads((folder/'inputs'/f'{name}.json').read_text())
         experiments[name] = Experiment(measurements, kwargs=dict(case=model,
             parameter_names=tuple(settings['parameter_names']), declaration=declaration,
@@ -277,9 +278,9 @@ def fit_decision(criterion: str, evidence: dict, settings: dict) -> dict:
     count = len(settings['parameter_names'])
     shape = (2,) if count == 1 else (2, count)
     resolution = settings['replay_parameter_atol']  # [-]
-    ranks = np.asarray(evidence.get('local_rank'))  # [-]
+    ranks = np.asarray(evidence.get('local_rank'), dtype=object)  # [-]
     if (evidence.get('parameter_resolution') != resolution
-            or ranks.shape != (2,) or ranks.dtype.kind not in 'iu' or np.any(ranks < 0)):
+            or ranks.shape != (2,) or any(type(rank) is not int or rank < 0 for rank in ranks)):
         raise ValueError('Invalid fit acceptance rank or parameter resolution')
     # Check individual entries before NumPy promotes mixed Boolean and numeric data.
     for key in ('feasible_displacements', 'local_information'):
@@ -417,6 +418,29 @@ def prediction_rows(experiments: dict, splits: dict, parameters,
     return rows
 
 
+def prediction_metrics(rows: list) -> dict:
+    """Summarize the saved fit and held-out rows separately.
+
+    Parameters
+    ----------
+    rows : list of dict
+        Prediction rows with concentrations and scales [g/L] and standardized residuals [-].
+
+    Returns
+    -------
+    dict
+        Counts, RMSE [g/L] and fitted and neutral weighted sums of squares [-] by split.
+    """
+    metrics = {}
+    for split in ('fit', 'validation'):
+        selected = [row for row in rows if row['split'] == split]
+        residuals = np.array([row['residual_g_l'] for row in selected])  # [g/L]
+        metrics[split] = dict(count=len(selected), rmse_g_l=float(np.sqrt(np.mean(residuals**2))),
+            weighted_sse=float(sum(row['standardized_residual']**2 for row in selected)),
+            neutral_weighted_sse=float(sum(((row['neutral_g_l']-row['observed_g_l'])/row['residual_scale_g_l'])**2 for row in selected)))
+    return metrics
+
+
 def source_evidence() -> dict:
     """Capture actual code revision, dirty state, versions and source checksums.
 
@@ -446,7 +470,8 @@ def source_evidence() -> dict:
 
 # Orchestrate existing inputs, generation, estimation and evidence outputs.
 def run_workflow(output: Path, *, settings: Optional[dict] = None,
-                 design: Optional[dict] = None) -> dict:
+                 design: Optional[dict] = None, configuration: Optional[dict] = None,
+                 thermo_path: Optional[Path] = None) -> dict:
     """Generate, fit, validate and save this one reproducible example.
 
     Parameters
@@ -454,9 +479,14 @@ def run_workflow(output: Path, *, settings: Optional[dict] = None,
     output : Path
         New or empty destination. All generated artifacts stay outside source.
     settings : dict, optional
-        Existing calibration.json configuration, with documented units.
+        Estimation-section override, with parameters [-] and observations [g/L].
     design : dict, optional
-        Existing generator design override, chiefly for short qualifications.
+        Generator design override, chiefly for short qualifications.
+    configuration : dict, optional
+        Unified process/design/estimation/verification declaration. Explicit
+        settings and design override their respective sections; inputs are copied.
+    thermo_path : Path, optional
+        Native property database; defaults to this example's inputs/thermo.json.
 
     Returns
     -------
@@ -473,17 +503,24 @@ def run_workflow(output: Path, *, settings: Optional[dict] = None,
         Input validation, parameter domain, reference or native integration fails.
     """
     output = new_output(output)
-    settings = deepcopy(settings if settings is not None else
-                        json.loads((HERE/'inputs/calibration.json').read_text()))
-    manifest = generate(output/'data', truth_theta=settings['truth_theta'], design=design)
+    configuration = load_configuration(configuration)
+    if settings is not None:
+        configuration['estimation'] = deepcopy(settings)
+    if design is not None:
+        configuration['design'] = deepcopy(design)
+    settings = configuration['estimation']
+    thermo_path = HERE/'inputs/thermo.json' if thermo_path is None else Path(thermo_path)
+    manifest = generate(output/'data', truth_theta=settings['truth_theta'], configuration=configuration)
     (output/'inputs').mkdir()
-    hybrid = json.loads((HERE/'inputs/hybrid.json').read_text())
+    hybrid = configuration['process']
+    volume = hybrid['operation']['initial_volume']  # [declared volume unit]
+    volume_l = BioreactorUnitConverter.convert(volume['value'], volume['unit'], 'L')  # [L]
     for entry in manifest['design']['experiments']:
         model = deepcopy(hybrid)
-        model['recipes']['continuous'][0]['volume_flow'] = {'value': entry['dilution_h_inv'], 'unit': 'L/h'}  # [L/h], 1 L working volume
-        model['operation']['runtime']['value'] = manifest['design']['sample_times_h'][-1]  # [h], observed window
+        model['recipes']['continuous'][0]['volume_flow'] = {'value': entry['dilution_h_inv']*volume_l, 'unit': 'L/h'}  # [L/h], Q=D*V
+        model['operation']['runtime'] = {'value': manifest['design']['sample_times_h'][-1], 'unit': 'h'}  # [h], observed window
         (output/'inputs'/f"{entry['name']}.json").write_text(json.dumps(model, indent=2, allow_nan=False)+'\n')
-    (output/'inputs/thermo.json').write_bytes((HERE/'inputs/thermo.json').read_bytes())
+    (output/'inputs/thermo.json').write_bytes(thermo_path.read_bytes())
     (output/'inputs/calibration.json').write_text(json.dumps(settings, indent=2, allow_nan=False)+'\n')
     experiments, splits, _ = prepare_experiments(output, settings)
     estimator = fit_experiments(experiments, splits, settings)
@@ -493,18 +530,17 @@ def run_workflow(output: Path, *, settings: Optional[dict] = None,
     layout = estimator.get_residual_layout()
     layout['weighted_residual'] = estimator.info_opt['fun']  # [-]
     layout.to_csv(output/'fit-residual-layout.csv', index=False)
+    acceptance = assess_fit(estimator, settings)
     for name, experiment in experiments.items():
         model = deepcopy(experiment.kwargs['case'])
         model['parameters']['corrections']['theta'] = float(fitted[0])  # [-]
-        (output/'inputs'/f'{name}-fitted.json').write_text(json.dumps(model, indent=2, allow_nan=False)+'\n')
-    metrics = {}
-    for split in ('fit', 'validation'):
-        selected = [row for row in rows if row['split'] == split]
-        residuals = np.array([row['residual_g_l'] for row in selected])  # [g/L]
-        metrics[split] = dict(count=len(selected), rmse_g_l=float(np.sqrt(np.mean(residuals**2))),
-            weighted_sse=float(sum(row['standardized_residual']**2 for row in selected)),
-            neutral_weighted_sse=float(sum(((row['neutral_g_l']-row['observed_g_l'])/row['residual_scale_g_l'])**2 for row in selected)))
-    acceptance = assess_fit(estimator, settings)
+        fitted_json = json.dumps(model, indent=2, allow_nan=False)+'\n'
+        (output/'inputs'/f'{name}-fitted.json').write_text(fitted_json)
+        if acceptance['accepted']:
+            folder = output/'fitted'/name
+            folder.mkdir(parents=True)
+            (folder/'mechanism.json').write_text(fitted_json)
+            (folder/'thermo.json').write_bytes((output/'inputs/thermo.json').read_bytes())
     evidence = source_evidence()
     training = {name: experiments[name] for name in estimator.experim_names}
     source = DataSource('Doyle synthetic observations', 'synthetic', 'public',
@@ -538,7 +574,7 @@ def run_workflow(output: Path, *, settings: Optional[dict] = None,
             if manifest['design']['noise_fractions'][settings['noise_label']] else
             'inverse information with numerical scales; not statistical uncertainty'),
         fitted_experiments=list(estimator.experim_names), heldout_experiments=[name for name in splits if splits[name] == 'validation'],
-        field_order=list(settings['observation_declaration']['fields']), metrics=metrics,
+        field_order=list(settings['observation_declaration']['fields']), metrics=prediction_metrics(rows),
         model=evidence,
         sha256=file_checksums(output))
     (output/'fit-report.json').write_text(json.dumps(report, indent=2, allow_nan=False)+'\n')
@@ -565,7 +601,7 @@ def replay(output: Path, *, refit: bool = False) -> dict:
     Raises
     ------
     ValueError
-        Asset/source checksums, stored identities, predictions or refit disagree.
+        Assets, identities, optimizer outcome, residuals, metrics, predictions or refit disagree.
 
     Notes
     -----
@@ -583,7 +619,7 @@ def replay(output: Path, *, refit: bool = False) -> dict:
         if not path.is_file() or digest(path) != checksum:
             raise ValueError(f'workflow asset checksum mismatch: {name}')
     manifest = json.loads((output/'data/manifest.json').read_text())
-    if not workflow_assets(manifest['design']) <= checksums.keys():
+    if not workflow_assets(manifest['design'], fitted=report['fit_acceptance']['accepted']) <= checksums.keys():
         raise ValueError('Workflow checksum inventory is incomplete')
     current = source_evidence()
     for key in ('package_source_sha256', 'example_source_sha256'):
@@ -592,6 +628,10 @@ def replay(output: Path, *, refit: bool = False) -> dict:
     settings = json.loads((output/'inputs/calibration.json').read_text())
     record = CalibrationRecord.load(output/'calibration-record.json')
     experiments, splits, _ = prepare_experiments(output, settings)
+    outcome = record.solver.outcome
+    counters = {key: outcome[key] for key in ('num_iter', 'num_fun_eval')}
+    if report.get('stop_criterion') != outcome['stop_criterion'] or report.get('optimizer_counters') != counters:
+        raise ValueError('Report and native optimizer outcome disagree')
     acceptance = report['fit_acceptance']
     decision = fit_decision(report['stop_criterion'], acceptance, settings)
     if (any(acceptance.get(key) is not value for key, value in decision.items())
@@ -622,14 +662,24 @@ def replay(output: Path, *, refit: bool = False) -> dict:
     for expected, observed in zip(stored, actual):
         if any(str(expected[key]) != str(observed[key]) for key in ('experiment', 'split', 'field')) or float(expected['time_s']) != observed['time_s']:
             raise ValueError('replay prediction identity/order differs')
-        if any(float(expected[key]) != observed[key] for key in ('observed_g_l', 'residual_scale_g_l')):
+        for key in ('observed_g_l', 'residual_scale_g_l', 'predicted_g_l', 'neutral_g_l',
+                    'residual_g_l', 'standardized_residual'):
+            expected[key] = float(expected[key])  # [g/L] except standardized residual [-]
+            if not isfinite(expected[key]):
+                raise ValueError('stored predictions must be finite')
+        if any(expected[key] != observed[key] for key in ('observed_g_l', 'residual_scale_g_l')):
             raise ValueError('Replay observations or residual scales differ')
-        stored_value = float(expected['predicted_g_l'])  # [g/L]
-        if not np.isfinite(stored_value):
-            raise ValueError('stored predictions must be finite')
-        discrepancy = max(discrepancy, abs(stored_value-observed['predicted_g_l']))  # [g/L]
+        # CSV round-trips the saved floats. Only the fresh solve needs a tolerance.
+        residual = expected['predicted_g_l'] - expected['observed_g_l']  # [g/L]
+        if (expected['residual_g_l'] != residual
+                or expected['standardized_residual'] != residual / expected['residual_scale_g_l']):
+            raise ValueError('Saved residuals disagree with predictions')
+        for key in ('predicted_g_l', 'neutral_g_l'):
+            discrepancy = max(discrepancy, abs(expected[key] - observed[key]))  # [g/L]
     if discrepancy > settings['replay_prediction_atol_g_l']:
         raise ValueError('replayed predictions exceed the declared concentration budget')
+    if report.get('metrics') != prediction_metrics(stored):
+        raise ValueError('Reported metrics disagree with saved predictions')
     result = dict(converged=report['converged'], prediction_max_abs_g_l=discrepancy)
     if refit:
         inputs = record.estimation_inputs()
@@ -666,12 +716,14 @@ def main() -> None:
 
     Notes
     -----
-    ``--settings`` and ``--design`` select ordinary JSON inputs for a new run.
+    ``--input`` selects a benchmark beside inputs/ or an earlier embedded study.
+    ``--settings`` and ``--design`` remain optional section overrides.
     Replay always uses saved inputs. Nonconvergence is reported with exit code 2;
     input/solver errors propagate and never become successful fits.
     """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, default=HERE/'outputs/calibration')
+    parser.add_argument('--input', type=Path)
     parser.add_argument('--settings', type=Path)
     parser.add_argument('--design', type=Path)
     parser.add_argument('--replay', action='store_true')
@@ -679,12 +731,15 @@ def main() -> None:
     arguments = parser.parse_args()
     if arguments.refit and not arguments.replay:
         parser.error('--refit requires --replay')
-    if arguments.replay and (arguments.settings is not None or arguments.design is not None):
+    if arguments.replay and any(value is not None for value in
+                                (arguments.input, arguments.settings, arguments.design)):
         parser.error('replay uses saved settings/design; do not supply replacements')
+    configuration, thermo_path = (None, None) if arguments.input is None else read_study(arguments.input)
     settings = None if arguments.settings is None else json.loads(arguments.settings.read_text())
     design = None if arguments.design is None else json.loads(arguments.design.read_text())
     result = (replay(arguments.output, refit=arguments.refit) if arguments.replay
-              else run_workflow(arguments.output, settings=settings, design=design))
+              else run_workflow(arguments.output, settings=settings, design=design,
+                                configuration=configuration, thermo_path=thermo_path))
     print(json.dumps(result, indent=2, allow_nan=False))
     if not result['converged']:
         raise SystemExit(2)

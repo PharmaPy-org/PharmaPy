@@ -1,5 +1,6 @@
 """Generate local Doyle 4.15 estimation data; never fit or change simulator code."""
 import argparse
+from copy import deepcopy
 import csv
 import hashlib
 import json
@@ -8,6 +9,7 @@ from typing import Optional
 
 import numpy as np
 from scipy.integrate import solve_ivp
+from PharmaPy.Bioreactors import BioreactorUnitConverter
 
 if __package__:
     from .run_benchmarks import reference_rates
@@ -17,14 +19,87 @@ else:
 HERE = Path(__file__).resolve().parent
 
 
+# Read the ordinary forward model and the optional synthetic study separately.
+def read_study(path: Path) -> tuple[dict, Path]:
+    """Resolve a Doyle benchmark or an earlier self-contained study.
+
+    Parameters
+    ----------
+    path : Path
+        Study JSON beside the forward inputs directory.
+
+    Returns
+    -------
+    tuple of dict and Path
+        Calibration sections in their declared units and matching thermo file.
+
+    Raises
+    ------
+    ValueError
+        The study is incomplete or would replace a different configured provider.
+    """
+    path = Path(path)
+    benchmark = json.loads(path.read_text())
+    if not isinstance(benchmark, dict):
+        raise ValueError('Expected a calibration study mapping')
+    if 'process' in benchmark:
+        return benchmark, path.parent/'thermo.json'
+    folder = path.parent/'inputs'
+    model = json.loads((folder/'mechanism.json').read_text())
+    study = benchmark.get('calibration')
+    if (not isinstance(study, dict) or not {'design', 'estimation', 'rate_provider'} <= study.keys()
+            or not isinstance(study['rate_provider'], dict)
+            or not {'reference_numerics', 'acceptance'} <= benchmark.keys()):
+        raise ValueError('Calibration requires design, estimation, rate provider and reference settings')
+    if model.get('rate_provider') not in (None, study['rate_provider']):
+        raise ValueError('Calibration would replace the configured rate provider')
+    model['rate_provider'] = study['rate_provider']
+    verification = {key: benchmark[key] for key in ('reference_numerics', 'acceptance')}
+    config = dict(process=model, design=study['design'], estimation=study['estimation'],
+                  verification=verification)
+    return config, folder/'thermo.json'
+
+
+def load_configuration(configuration: Optional[dict] = None) -> dict:
+    """Copy the calibration declaration without changing caller-owned inputs.
+
+    Parameters
+    ----------
+    configuration : dict, optional
+        Process (native declared units), design (h, 1/h, g/L), estimation
+        (dimensionless parameters and g/L observations), and verification
+        (relative tolerances [-], concentration tolerances [g/L], steps [h]).
+        Defaults to this example's forward inputs and benchmark.json.
+
+    Returns
+    -------
+    dict
+        Independent configuration with those four named sections.
+
+    Raises
+    ------
+    ValueError
+        Required sections are missing, unknown, or not mappings.
+    """
+    config = read_study(HERE/'benchmark.json')[0] if configuration is None else deepcopy(configuration)
+    sections = {'process', 'design', 'estimation', 'verification'}
+    if (not isinstance(config, dict) or not sections <= config.keys()
+            or config.keys() - sections - {'$comment'}
+            or any(not isinstance(config[key], dict) for key in sections)):
+        raise ValueError('calibration input requires process, design, estimation and verification mappings')
+    return config
+
+
 # Reserve the same filenames during generation and record replay.
-def workflow_assets(design: dict) -> set:
+def workflow_assets(design: dict, *, fitted: bool = False) -> set:
     """List required relative paths and reject ambiguous output names.
 
     Parameters
     ----------
     design : dict
         Named experiments and noise levels [-].
+    fitted : bool, optional
+        Include the portable forward pairs exported after fit acceptance.
 
     Returns
     -------
@@ -47,6 +122,8 @@ def workflow_assets(design: dict) -> set:
     paths.extend(f'data/{label}.csv' for label in labels)
     for name in names:
         paths.extend((f'inputs/{name}.json', f'inputs/{name}-fitted.json'))
+        if fitted:
+            paths.extend((f'fitted/{name}/mechanism.json', f'fitted/{name}/thermo.json'))
     if len({path.casefold() for path in paths}) != len(paths):
         raise ValueError('experiment or noise filename conflicts with another workflow asset')
     return set(paths)
@@ -95,7 +172,8 @@ def write_rows(path: Path, fields: list, rows: list) -> None:
 
 
 def generate(output: Path, *, truth_theta: float = 0., design: dict = None,
-             inhibition_g_l: Optional[float] = None) -> dict:
+             inhibition_g_l: Optional[float] = None,
+             configuration: Optional[dict] = None) -> dict:
     """Generate existing CSV assets with independently checked synthetic truth.
 
     Parameters
@@ -113,6 +191,10 @@ def generate(output: Path, *, truth_theta: float = 0., design: dict = None,
         the original generator exactly. This is a declared synthetic design
         assumption, not a fitted or experimentally established property.
 
+    configuration : dict, optional
+        Unified calibration declaration; process parameters retain their
+        declared units. Explicit design overrides its design section.
+
     Returns
     -------
     dict
@@ -127,14 +209,15 @@ def generate(output: Path, *, truth_theta: float = 0., design: dict = None,
     FileExistsError
         The destination is not empty.
     """
-    config = (json.loads((HERE/'inputs/synthetic_design.json').read_text())
-              if design is None else json.loads(json.dumps(design, allow_nan=False)))
-    hybrid = json.loads((HERE/'inputs/hybrid.json').read_text())
+    workflow = load_configuration(configuration)
+    config = workflow['design'] if design is None else deepcopy(design)
+    workflow['design'] = config
+    hybrid = workflow['process']
     bounds = hybrid['rate_provider']['validity_domain']['theta']  # [-]
     if not np.isfinite(truth_theta) or not bounds[0] <= truth_theta <= bounds[1]:
         raise ValueError('truth_theta must lie in the declared hybrid domain')
-    model = json.loads((HERE/'inputs/mechanism.json').read_text())
-    benchmark = json.loads((HERE/'benchmark.json').read_text())
+    model = deepcopy(hybrid)
+    benchmark = workflow['verification']
     parameters = model['parameters']
     if inhibition_g_l is not None:
         if not np.isscalar(inhibition_g_l) or not np.isfinite(inhibition_g_l) or inhibition_g_l <= 0:
@@ -143,7 +226,8 @@ def generate(output: Path, *, truth_theta: float = 0., design: dict = None,
     times = np.asarray(config['sample_times_h'], dtype=float)  # [h]
     if (times.ndim != 1 or not times.size or not np.isfinite(times).all()
             or times[0] < 0. or times[-1] <= 0. or np.any(np.diff(times) <= 0.)
-            or times[-1] > model['operation']['runtime']['value']):
+            or times[-1] > BioreactorUnitConverter.convert(
+                model['operation']['runtime']['value'], model['operation']['runtime']['unit'], 'h')):
         raise ValueError('sample_times_h must increase within the model runtime')
     if (not isinstance(config['realizations'], int) or config['realizations'] < 1
             or not np.isfinite(config['absolute_sd_g_l']) or config['absolute_sd_g_l'] < 0.
@@ -160,7 +244,15 @@ def generate(output: Path, *, truth_theta: float = 0., design: dict = None,
     if concentrations['unit'] != 'g/L':
         raise ValueError('independent synthetic reference requires feed concentrations in g/L')
     feed = concentrations['values']['substrate']  # [g/L], validated reference basis
-    initial = np.array([4.5, 1., 0.])  # [g/L]; Exercise 4.15 nominal state
+    volume = model['operation']['initial_volume']  # [declared volume unit]
+    volume_l = BioreactorUnitConverter.convert(volume['value'], volume['unit'], 'L')  # [L]
+    amounts = model['state']['species']  # [declared mass unit]
+    mass_g = BioreactorUnitConverter.convert(
+        np.array([amounts['amounts'][name] for name in ('biomass', 'substrate', 'product')]),
+        amounts['unit'], 'g')  # [g]
+    if not np.isfinite(volume_l) or volume_l <= 0. or not np.isfinite(mass_g).all() or np.any(mass_g < 0.):
+        raise ValueError('synthetic reference requires positive finite volume and nonnegative finite masses')
+    initial = mass_g / volume_l  # [g/L]
     output = new_output(output)
     output.mkdir(parents=True, exist_ok=True)
     truth_rows, observations = [], {label: [] for label in config['noise_fractions']}
@@ -183,8 +275,10 @@ def generate(output: Path, *, truth_theta: float = 0., design: dict = None,
         maximum_disagreement = max(maximum_disagreement, disagreement)
         if disagreement > benchmark['acceptance']['reference_agreement_g_l']:
             raise RuntimeError('Independent reference solvers disagree')
+        initial_equivalent = initial[1] + initial[0]/parameters['yields']['biomass']  # [g/L substrate equivalent]
+        equivalent = feed + (initial_equivalent-feed)*np.exp(-experiment['dilution_h_inv']*times)  # [g/L], CSTR balance E'=D(feed-E)
         np.testing.assert_allclose(truth[:, 1]+truth[:, 0]/parameters['yields']['biomass'],
-                                   feed, rtol=0., atol=benchmark['acceptance']['equivalent_substrate_g_l'])
+                                   equivalent, rtol=0., atol=benchmark['acceptance']['equivalent_substrate_g_l'])
         for index, time_h in enumerate(times):
             for column, variable in enumerate(('biomass', 'substrate')):
                 truth_rows.append(dict(experiment=experiment['name'], split=experiment['split'],
@@ -221,9 +315,8 @@ def generate(output: Path, *, truth_theta: float = 0., design: dict = None,
         rows={label: len(rows) for label, rows in observations.items()},
         negative_observations={label: int(sum(row['value_g_l'] < 0 for row in rows)) for label, rows in observations.items()},
         source_sha256={str(path.relative_to(HERE)): hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in [Path(__file__), HERE/'inputs/synthetic_design.json',
-                         HERE/'inputs/mechanism.json', HERE/'inputs/hybrid.json',
-                         HERE/'run_benchmarks.py', HERE/'benchmark.json']},
+            for path in [Path(__file__), HERE/'run_benchmarks.py']},
+        configuration=workflow,
         sha256={path.name: hashlib.sha256(path.read_bytes()).hexdigest()
                 for path in sorted(output.glob('*.csv'))})
     if inhibition_g_l is not None:
@@ -238,8 +331,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, default=HERE/'outputs/synthetic_data')
     parser.add_argument('--theta', type=float, default=0.)
+    parser.add_argument('--input', type=Path, default=HERE/'benchmark.json')
     arguments = parser.parse_args()
-    report = generate(arguments.output, truth_theta=arguments.theta)
+    configuration, _ = read_study(arguments.input)
+    report = generate(arguments.output, truth_theta=arguments.theta, configuration=configuration)
     print(json.dumps({key: report[key] for key in ('rows', 'maximum_reference_disagreement_g_l', 'negative_observations')}, indent=2))
 
 

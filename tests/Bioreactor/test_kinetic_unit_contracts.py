@@ -75,6 +75,7 @@ def test_unknown_or_incomplete_units_fail_explicitly(unit):
 @pytest.mark.integration
 @pytest.mark.parametrize('decay', [1., 4.])  # [1/s]; distinct rate bindings, not fitted values
 def test_typed_output_reaches_native_source_in_correct_time_basis(decay):
+    """Check source and independent diagnostic units at the public boundary."""
     document = configured_case('scipy')
     document['parameters']['rates']['decay'] = decay
     expression = relation('first-order-death', coefficient={'parameter': 'rates.decay'},
@@ -91,6 +92,15 @@ def test_typed_output_reaches_native_source_in_correct_time_basis(decay):
     np.testing.assert_allclose(history.mass_j_liquid0[:, 0], .001*np.exp(-decay*history.time), rtol=1e-6, atol=1e-11)  # [kg]
     np.testing.assert_allclose(np.asarray(history.raw_loss_liquid0).reshape(-1), 3600.*decay*np.exp(-decay*history.time), rtol=1e-6, atol=1e-5)  # [g/(L h)]; reported/reference rule retains its original units
     assert assembly.input_audit()['construction']['kinetic_units']['declared_relationship_contracts'] == 2
+    # A diagnostic retains its declared hourly scale even when it is not a species source.
+    mismatch = deepcopy(document)
+    kinetics = mismatch['model']['kinetics']
+    kinetics['rule_graph'].append(dict(identifier='diagnostic', expression=expression))
+    kinetics['reported_rates']['raw_loss'].update(rule='diagnostic', unit='g/(L s)')
+    with pytest.raises(ValueError, match='reported rate'):
+        build_bioreactor(mismatch, thermo_path=EXAMPLE/'thermo.json')
+    kinetics['reported_rates']['raw_loss']['unit'] = 'kg/(m3 h)'  # same scale as g/(L h)
+    build_bioreactor(mismatch, thermo_path=EXAMPLE/'thermo.json')
     # Relabelling a directly referenced hourly loss per second breaks mass closure.
     mismatch = deepcopy(document)
     mismatch['model']['kinetics']['rule_graph'][1]['expression']['units'].update(
@@ -105,6 +115,15 @@ def test_typed_output_reaches_native_source_in_correct_time_basis(decay):
     expression['units'] = {'coefficient': '1/s', 'population': 'cell', 'output': 'cell/h'}
     with pytest.raises(ValueError, match='incompatible biological or physical basis'):
         build_bioreactor(document, thermo_path=EXAMPLE/'thermo.json')
+
+
+@pytest.mark.unit
+# [g/L, 1/h] force sum overflow, product overflow and product underflow, respectively.
+@pytest.mark.parametrize('scale,maximum', [(1.e308, 1.), (1.e308, 1.e308), (1.e-200, 1.e-200)])
+def test_half_saturation_at_extreme_scales(scale, maximum):
+    """Equal substrate and affinity give half the maximum at any finite scale."""
+    expression = relation('monod', maximum=maximum, substrate=scale, half_saturation=scale)
+    assert evaluate(expression) == pytest.approx(maximum / 2., rel=0., abs=0.)  # exact binary halving
 
 
 @pytest.mark.unit

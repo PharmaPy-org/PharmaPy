@@ -10,17 +10,18 @@ import json
 from pathlib import Path
 
 import numpy as np
+from PharmaPy.Bioreactors import BioreactorUnitConverter
 
 if __package__:
     from . import tabulated_growth
     from .calibrate import (CONVERGED_REASONS, assess_fit, digest, file_checksums,
                             fit_experiments, prediction_rows, prepare_experiments, source_evidence)
-    from .generate_synthetic import generate, new_output, write_rows
+    from .generate_synthetic import generate, new_output, write_rows, load_configuration
 else:
     import tabulated_growth
     from calibrate import (CONVERGED_REASONS, assess_fit, digest, file_checksums,
                            fit_experiments, prediction_rows, prepare_experiments, source_evidence)
-    from generate_synthetic import generate, new_output, write_rows
+    from generate_synthetic import generate, new_output, write_rows, load_configuration
 
 
 HERE = Path(__file__).resolve().parent
@@ -191,15 +192,18 @@ def run_comparison(output: Path) -> dict:
     output = new_output(output)
     benchmark = json.loads((HERE/'benchmark.json').read_text())
     assumptions = benchmark['mismatch_design']
-    design = json.loads((HERE/'inputs/synthetic_design.json').read_text())
+    configuration = load_configuration()
+    design = configuration['design']
     largest = max(entry['dilution_h_inv'] for entry in design['experiments'] if entry['split'] == 'fit')  # [1/h].
     design['experiments'].append(dict(name='heldout_extrapolation', split='validation',
         dilution_h_inv=largest*assumptions['extrapolation_dilution_factor']))
-    base = json.loads((HERE/'inputs/hybrid.json').read_text())
+    base = configuration['process']
+    volume = base['operation']['initial_volume']  # [declared volume unit]
+    volume_l = BioreactorUnitConverter.convert(volume['value'], volume['unit'], 'L')  # [L]
     feed = base['recipes']['continuous'][0]['concentrations']['values']['substrate']  # [g/L].
     inhibition = feed*assumptions['inhibition_to_feed_ratio']  # [g/L]; synthetic design, not calibration.
-    manifest = generate(output/'data', design=design, inhibition_g_l=inhibition)
-    settings = json.loads((HERE/'inputs/calibration.json').read_text())
+    manifest = generate(output/'data', inhibition_g_l=inhibition, configuration=configuration)
+    settings = configuration['estimation']
     report = dict(assumptions=assumptions, truth=manifest, models={}, model=source_evidence(),
         limits='Synthetic model discrimination, one noise realization, exact known inputs; no experimental validation or unique parameter recovery.')
     report['truth_peak_growth_h_inv'] = base['parameters']['rates']['mu_max']/(1.+2.*np.sqrt(
@@ -217,8 +221,8 @@ def run_comparison(output: Path) -> dict:
                                 'the Haldane truth and noise design; no truth rate is passed to fitting.')
         for entry in design['experiments']:
             model = deepcopy(case)
-            model['recipes']['continuous'][0]['volume_flow']['value'] = entry['dilution_h_inv']  # [L/h]; existing one-liter working volume.
-            model['operation']['runtime']['value'] = design['sample_times_h'][-1]  # [h].
+            model['recipes']['continuous'][0]['volume_flow'] = {'value': entry['dilution_h_inv']*volume_l, 'unit': 'L/h'}  # [L/h], Q=D*V
+            model['operation']['runtime'] = {'value': design['sample_times_h'][-1], 'unit': 'h'}  # [h]
             (folder/'inputs'/f"{entry['name']}.json").write_text(json.dumps(model, indent=2)+'\n')
         (folder/'inputs/thermo.json').write_bytes((HERE/'inputs/thermo.json').read_bytes())
         (folder/'inputs/calibration.json').write_text(json.dumps(selected, indent=2)+'\n')

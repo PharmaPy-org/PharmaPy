@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from examples.bioreactors.Doyle_Exercise_4_15.generate_synthetic import generate
+from examples.bioreactors.Doyle_Exercise_4_15.generate_synthetic import generate, load_configuration
 from examples.bioreactors.Doyle_Exercise_4_15.run_benchmarks import reference_rates
 
 
@@ -34,7 +34,7 @@ def tabulated_case(tmp_path):
         conversion factors [g/mmol], yield [gDW/g substrate].
     """
     from examples.bioreactors.Doyle_Exercise_4_15 import tabulated_growth
-    config = json.loads((HERE/'inputs/hybrid.json').read_text())
+    config = load_configuration()['process']
     config['operation']['runtime'] = {'unit': 'h', 'value': 2.}  # [h]; transient contract check.
     config['state']['species']['amounts'].update(biomass=2.5, substrate=2.)  # [g]; initial substrate equivalent is 7 g/L.
     config['recipes']['continuous'][0]['concentrations']['values']['substrate'] = 8.  # [g/L]; unequal to initial equivalent.
@@ -68,7 +68,7 @@ def test_haldane_reference_does_not_require_product_inhibition():
 
 def test_mismatch_generation_uses_independent_truth_and_preserves_inputs(tmp_path):
     """A short noise-free derivative check uses the original initial inventory."""
-    design = json.loads((HERE/'inputs/synthetic_design.json').read_text())
+    design = load_configuration()['design']
     design['experiments'] = design['experiments'][:1]
     design['sample_times_h'] = [0., 1e-6, .5]  # [h]; short increment isolates the analytic initial derivative.
     design['noise_fractions'] = {'noise_0pct': 0.}  # [-]; exact synthetic truth for derivative qualification.
@@ -127,7 +127,7 @@ def test_tabulated_public_builder_preserves_yield_invariant(tmp_path, backend):
 def test_comparison_models_preserve_balances_and_exclude_truth_parameters():
     """Three kinetic choices share inventory/feed and never receive Haldane Ki."""
     from examples.bioreactors.Doyle_Exercise_4_15.compare_kinetics import model_case
-    base = json.loads((HERE/'inputs/hybrid.json').read_text())
+    base = load_configuration()['process']
     design = json.loads((HERE/'benchmark.json').read_text())['mismatch_design']
     for kind, count in (('monod', 1), ('hybrid', 1), ('table', 3)):
         case, names, seed = model_case(base, kind, design)
@@ -136,7 +136,7 @@ def test_comparison_models_preserve_balances_and_exclude_truth_parameters():
         assert case['model']['kinetics']['species_mass_rates'] == base['model']['kinetics']['species_mass_rates']
         assert 'Ki' not in case['parameters']['affinities']
         assert len(names) == len(seed) == count
-    assert base == json.loads((HERE/'inputs/hybrid.json').read_text())
+    assert base == load_configuration()['process']
 
 
 @pytest.mark.slow
@@ -146,13 +146,13 @@ def test_comparison_fit_cannot_use_heldout_measurements(tmp_path, kind):
     from copy import deepcopy
     from examples.bioreactors.Doyle_Exercise_4_15.calibrate import prepare_experiments
     from examples.bioreactors.Doyle_Exercise_4_15.compare_kinetics import model_case
-    design = json.loads((HERE/'inputs/synthetic_design.json').read_text())
+    design = load_configuration()['design']
     design['sample_times_h'] = [0., 1., 3.]  # [h]; enough transient information for a one-parameter separation check.
     design['noise_fractions'] = {'noise_0pct': 0.}  # [-]; isolate split membership from sampling noise.
     generate(tmp_path/'data', design=design, inhibition_g_l=20.)  # [g/L]; comparison's declared synthetic Ki.
     inputs = tmp_path/'inputs'
     inputs.mkdir()
-    base = json.loads((HERE/'inputs/hybrid.json').read_text())
+    base = load_configuration()['process']
     assumptions = json.loads((HERE/'benchmark.json').read_text())['mismatch_design']
     case, names, seed = model_case(base, kind, assumptions)
     for entry in design['experiments']:
@@ -160,7 +160,7 @@ def test_comparison_fit_cannot_use_heldout_measurements(tmp_path, kind):
         case['operation']['runtime']['value'] = design['sample_times_h'][-1]  # [h].
         (inputs/f"{entry['name']}.json").write_text(json.dumps(case))
     (inputs/'thermo.json').write_bytes((HERE/'inputs/thermo.json').read_bytes())
-    settings = json.loads((HERE/'inputs/calibration.json').read_text())
+    settings = load_configuration()['estimation']
     settings.update(parameter_names=list(names), parameter_units=['-']*len(names),
                     parameter_seed=seed, noise_label='noise_0pct')
     experiments, splits, _ = prepare_experiments(tmp_path, settings, parameter_names=names)

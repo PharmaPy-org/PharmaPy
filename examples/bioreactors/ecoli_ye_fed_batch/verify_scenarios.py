@@ -108,7 +108,7 @@ def feed_scenario(config: dict, solution_mass: float, mass_fraction: float, dens
     return scenario
 
 
-def solve_rows(config: dict, times: np.ndarray, *, include_accepted: bool = False) -> np.ndarray:
+def solve_rows(config: dict, times: np.ndarray, *, thermo_path: Path, include_accepted: bool = False) -> np.ndarray:
     """Return native accepted states at requested reporting coordinates.
 
     Parameters
@@ -117,6 +117,8 @@ def solve_rows(config: dict, times: np.ndarray, *, include_accepted: bool = Fals
         Explicit source/scenario inputs.
     times : ndarray
         Reporting times [h].
+    thermo_path : Path
+        Property file paired with the run configuration.
     include_accepted : bool, optional
         Append accepted-flux oxygen demand [g/(L h)] for reconciled inputs.
 
@@ -128,7 +130,7 @@ def solve_rows(config: dict, times: np.ndarray, *, include_accepted: bool = Fals
         Shape (n, 9); with include_accepted, shape (n, 10), with accepted
         demand [g/(L h)] in the last column.
     """
-    assembly = build_bioreactor(config, thermo_path=EXAMPLE/'inputs/thermo.json')
+    assembly = build_bioreactor(config, thermo_path=thermo_path)
     histories = assembly.solve(report_times=np.asarray(times)*3600, verbose=False)  # [s]; 3600 s/h.
     indices = [assembly.phase.name_species.index(name) for name in SPECIES]
     rows = []
@@ -249,7 +251,7 @@ def main() -> None:
     parser.add_argument('--output', type=Path, default=EXAMPLE/'outputs/applicability')
     output = parser.parse_args().output
     output.mkdir(parents=True, exist_ok=True)
-    assumptions = read_json(EXAMPLE/'inputs/provenance.json')['scenario_assumptions']
+    assumptions = read_json(EXAMPLE/'reference/provenance.json')['scenario_assumptions']
     processing = assumptions['logged_feed_processing_density']
     perturbation = assumptions['initial_biomass_factor']
     if processing['unit'] != 'g/L' or perturbation['unit'] != '-':
@@ -266,8 +268,8 @@ def main() -> None:
         raise ValueError('Oxygen records must declare percent air saturation and hours')
     scores, oxygen_summary = [], {}
     for run in ('F10', 'F11'):
-        suffix = 'mechanism.json' if run == 'F10' else 'F11/mechanism.json'
-        nominal = read_json(EXAMPLE/'reconciliation/inputs'/suffix)
+        folder = EXAMPLE/'reference/inputs/reconciliation'/run
+        nominal = read_json(folder/'mechanism.json')
         reference = read_json(EXAMPLE/f'reference/{run}.json')
         logged_mass = sum(records['experiments'][run]['Feed']['vals'])*processing_density  # [g].
         scenarios = {'nominal': nominal,
@@ -282,12 +284,13 @@ def main() -> None:
         dot_times = np.array(dot['time_h'])  # [h].
         in_window = (dot_times >= 0) & (dot_times <= nominal['operation']['runtime']['value'])
         observation_times = [time for values in reference['measurements'].values() for time in values['time_h']]
-        grid = np.unique(np.concatenate((reference['simulation']['time_h'], observation_times, dot_times[in_window])))  # [h].
+        assembly = build_bioreactor(nominal, thermo_path=folder/'thermo.json')
+        grid = np.unique(np.concatenate((assembly.time_grid / 3600., observation_times, dot_times[in_window])))  # [h].
         solutions = {}
         for label, config in scenarios.items():
             print(f'{run}: {label}', flush=True)
             (output/f'{run}_{label}_scenario.json').write_text(json.dumps(config, indent=2)+'\n')
-            rows = solve_rows(config, grid, include_accepted=True)
+            rows = solve_rows(config, grid, thermo_path=folder/'thermo.json', include_accepted=True)
             save_table(output/f'{run}_{label}_applicability.csv',
                        ('time_h', *SPECIES, 'volume_l', 'specific_oxygen_g_gdw_h', 'oxygen_g_l_h', 'accepted_oxygen_g_l_h'), rows)
             solutions[label] = at_times(rows, grid)
@@ -308,7 +311,7 @@ def main() -> None:
             measured_times, measured_values = measured_points(reference, species)  # [h], [g/L].
             axis.scatter(measured_times, measured_values, s=12, color='black', label='Measurements')
             if species == 'biomass':
-                axis.scatter([0.], [reference['simulation']['biomass'][0]], marker='x',
+                axis.scatter([0.], [reference['measurements']['biomass']['g_l'][0]], marker='x',
                              color='gray', label='Source initial assumption')
             axis.set(title=species, xlabel='Time [h]', ylabel='Concentration [g/L]')
         axes[0].legend(fontsize=8)
@@ -341,9 +344,9 @@ def main() -> None:
                                'undefined_driving_force_observations': int((~valid).sum())}
     save_table(output/'scenario_rmse.csv', ('run', 'scenario', 'species', 'rmse_g_l'), scores)
     (output/'oxygen_applicability_summary.json').write_text(json.dumps(oxygen_summary, indent=2)+'\n')
-    evidence_paths = [Path(__file__), EXAMPLE/'inputs/thermo.json', EXAMPLE/'inputs/provenance.json',
+    evidence_paths = [Path(__file__),
                       *sorted((EXAMPLE/'reference').glob('*.json')),
-                      *sorted((EXAMPLE/'reconciliation/inputs').rglob('*.json'))]
+                      *sorted((EXAMPLE/'reference/inputs/reconciliation').rglob('*.json'))]
     manifest = {
         'source_sha256': {str(path.relative_to(EXAMPLE)): hashlib.sha256(path.read_bytes()).hexdigest()
                           for path in evidence_paths},

@@ -1,6 +1,6 @@
 {
   "schema_version": 3,
-  "$comment": "Schema 3: physical setup in operation; solver settings in numerical. Optional exponential-saturation correction: parameters.corrections.theta=0 [-] preserves the baseline. Each corrected substrate-dependent rate uses its own substrate and half-saturation concentration as the explicit reference scale (same concentration units). This scale choice is a configuration assumption, not a fitted correction. Derived balances and yields remain linked to these rates.",
+  "$comment": "Exercise 4.15. mu=mu_mechanistic*exp(theta*S/(S+S_ref)). S_ref=Ks=1 g/L is a fixed feature scale. theta=0 is exactly neutral; |theta|<=ln(2) is a design restriction giving a multiplier between 1/2 and 2 for S>=0. The calibration domain S<=10 g/L and X<=5 g/L follows the nominal sterile-feed yield invariant. Formal MW=1000 g/mol makes mmol/L numerically equal to g/L only in this benchmark. The hybrid rules explicitly convert concentration [mmol/L] to [g/L] using each formal molecular weight divided by 1000 mmol/mol before applying mass-basis equations and domain bounds.",
   "mechanism": "configured-kinetics",
   "operation": {
     "carrier_density_kg_l": 1.0,
@@ -63,7 +63,35 @@
     "kinetics": {
       "rule_graph": [
         {
-          "identifier": "mu",
+          "identifier": "substrate_g_l",
+          "expression": {
+            "op": "multiply",
+            "args": [
+              {
+                "concentration": "substrate"
+              },
+              {
+                "constant": "substrate_g_per_mmol"
+              }
+            ]
+          }
+        },
+        {
+          "identifier": "biomass_g_l",
+          "expression": {
+            "op": "multiply",
+            "args": [
+              {
+                "concentration": "biomass"
+              },
+              {
+                "constant": "biomass_g_per_mmol"
+              }
+            ]
+          }
+        },
+        {
+          "identifier": "mu_mechanistic",
           "expression": {
             "relationship": "monod",
             "inputs": {
@@ -71,12 +99,46 @@
                 "parameter": "rates.mu_max"
               },
               "substrate": {
-                "concentration": "substrate"
+                "ref": "substrate_g_l"
               },
               "half_saturation": {
                 "parameter": "affinities.Ks"
               }
-            },
+            }
+          }
+        },
+        {
+          "identifier": "feature",
+          "expression": {
+            "op": "divide",
+            "args": [
+              {
+                "ref": "substrate_g_l"
+              },
+              {
+                "op": "add",
+                "args": [
+                  {
+                    "ref": "substrate_g_l"
+                  },
+                  {
+                    "constant": "feature_scale_g_l"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "identifier": "theta",
+          "expression": {
+            "parameter": "corrections.theta"
+          }
+        },
+        {
+          "identifier": "mu",
+          "expression": {
+            "ref": "mu_mechanistic",
             "correction": {
               "type": "exponential-saturation",
               "parameters": {
@@ -84,13 +146,11 @@
                   "parameter": "corrections.theta"
                 },
                 "reference_concentration": {
-                  "parameter": "affinities.Ks"
+                  "constant": "feature_scale_g_l"
                 }
               },
-              "concentration_unit": "mmol/L",
-              "input": {
-                "concentration": "substrate"
-              }
+              "concentration_unit": "g/L",
+              "input": "substrate_g_l"
             }
           }
         },
@@ -103,7 +163,7 @@
                 "ref": "mu"
               },
               {
-                "concentration": "biomass"
+                "ref": "biomass_g_l"
               }
             ]
           }
@@ -126,6 +186,18 @@
               }
             ]
           }
+        },
+        {
+          "identifier": "domain_substrate",
+          "expression": {
+            "ref": "substrate_g_l"
+          }
+        },
+        {
+          "identifier": "domain_biomass",
+          "expression": {
+            "ref": "biomass_g_l"
+          }
         }
       ],
       "species_mass_rates": {
@@ -133,7 +205,11 @@
         "substrate": "consumption"
       },
       "rate_unit": "g/(L h)",
-      "constants": {}
+      "constants": {
+        "feature_scale_g_l": 1.0,
+        "substrate_g_per_mmol": 1.0,
+        "biomass_g_per_mmol": 1.0
+      }
     }
   },
   "network": null,

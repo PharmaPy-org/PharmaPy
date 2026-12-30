@@ -288,9 +288,8 @@ def test_pathway_callback_keeps_feed_event_sides_and_physical_units():
                   declaration={'schema_version': 1, 'time_unit': 'h', 'fields': fields},
                   thermo_path=folder / 'thermo.json')
     prediction = simulate_measurements([0.], [3. * HOUR_S], **kwargs)  # [g/L, mmol/L]
-    # With zero uptake, the 3 h feed adds 5 mmol nutrient and 0.1 kg carrier.
-    # Nutrient MW=100 g/mol adds 0.0005 kg; rho=1 kg/L fixes final liquid volume.
-    expected_post_g_l = 1.5 / 1.1005  # [g/L], 15 mmol * 0.1 g/mmol / liquid volume
+    # With zero uptake, the 3 h feed adds 5 mmol nutrient and 0.1 L of solution.
+    expected_post_g_l = 1.5 / 1.1  # [g/L], 15 mmol * 0.1 g/mmol / liquid volume
     np.testing.assert_allclose(prediction, [[expected_post_g_l, 10.]], rtol=0., atol=CONCENTRATION_ATOL)
 
 
@@ -338,17 +337,20 @@ def test_shared_estimator_fits_real_native_trajectory_and_zero_seed_derivative()
 
 @pytest.mark.parametrize('values,names,message', [
     ([0., 0.], ('corrections.theta',), 'parameter vector'),
+    ([False, 1.], ('corrections.theta', 'rates.mu_max'), 'finite'),
     ([float('nan')], ('corrections.theta',), 'finite'),
     ([0.], ('corrections.missing',), 'unknown parameter'),
     ([0., 0.], ('corrections.theta', 'corrections.theta'), 'unique'),
 ])
 def test_invalid_parameter_bindings_fail_before_simulation(values, names, message):
+    """Reject malformed scalar bindings before assigning trial parameter values."""
     with pytest.raises(ValueError, match=message):
         simulate_measurements(values, [0.], **callback_inputs(configuration(True), names))
 
 
-@pytest.mark.parametrize('times', [[], [[0.]], [float('nan')], [-1.], [9. * HOUR_S]])
+@pytest.mark.parametrize('times', [[], [[0.]], [False, HOUR_S], [float('nan')], [-1.], [9. * HOUR_S]])
 def test_invalid_requested_times_are_actionable(times):
+    """Reject nonnumeric, malformed and out-of-window sampling times [s]."""
     with pytest.raises(ValueError, match='time|times'):
         simulate_measurements([0.], times, **callback_inputs(configuration(True)))
 

@@ -76,7 +76,7 @@ def reference_rates(time_h, state, dilution_h, parameters, substrate_feed,
         Synthetic log correction [-]. Zero preserves the textbook equations.
     feature_scale_g_l : float, optional
         Positive feature scale [g/L]. Defaults to the textbook Ks, as declared
-        in hybrid.json. This is a fixed design assumption, not a fitted affinity.
+        in inputs/mechanism.json. This is a fixed design assumption, not a fitted affinity.
 
     Returns
     -------

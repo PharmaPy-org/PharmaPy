@@ -24,7 +24,7 @@ so the assets can be relocated.
 
 ## Explicit experimental-design choices
 
-`inputs/synthetic_design.json` declares all sampling/noise settings. The new
+The `calibration.design` section of `benchmark.json` declares all sampling/noise settings. The new
 0.06 and 0.14/h fitting conditions and 0.12/h held-out condition are our synthetic
 design. The positive steady-state substrate spans
 approximately 0.43 to 2.33 g/L, bracketing Ks=1 g/L. This improves excitation

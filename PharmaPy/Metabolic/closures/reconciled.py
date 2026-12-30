@@ -22,6 +22,7 @@ from scipy.optimize import Bounds, LinearConstraint, NonlinearConstraint, linpro
 from .base import (FluxSolution, MetabolicEnvironment, MetabolicInfeasibleError,
                    MetabolicNumericalError)
 from ..network import MetabolicNetworkDefinition
+from ..pathways import _check_real_values, _identifier_tuple
 
 
 # SLSQP uses an absolute stopping criterion in normalized coordinates.
@@ -80,7 +81,8 @@ class ReconciliationTarget:
             The reaction is empty, a value is nonfinite, or the scale is not
             positive.
         """
-        if not self.reaction_id:
+        _check_real_values((self.value, self.scale), 'target value and scale')
+        if not isinstance(self.reaction_id, str) or not self.reaction_id.strip():
             raise ValueError("reconciliation targets require a reaction ID.")
         if not np.isfinite([self.value, self.scale]).all() or self.scale <= 0.0:
             raise ValueError("target values must be finite and scales positive.")
@@ -836,9 +838,10 @@ class RateReconciledMFAClosure:
             The tolerance is invalid or a regularized reaction is repeated.
         """
         self.network = network
-        self.internal_reaction_ids = tuple(internal_reaction_ids)
+        self.internal_reaction_ids = _identifier_tuple(internal_reaction_ids, 'internal reaction IDs')
         if len(set(self.internal_reaction_ids)) != len(self.internal_reaction_ids):
             raise ValueError("internal reaction IDs must be unique.")
+        _check_real_values(tolerance, 'tolerance')
         self.tolerance = float(tolerance)  # [-]
         if not np.isfinite(self.tolerance) or self.tolerance <= 0.0:
             raise ValueError("tolerance must be finite and positive.")
@@ -1215,6 +1218,7 @@ class RateReconciledMFAClosure:
             No qualified solution was found.
         """
         self.last_diagnostics = None
+        _check_real_values(internal_scale, 'internal_scale')
         if not np.isfinite(internal_scale) or internal_scale <= 0.0:
             raise ValueError("internal_scale must be finite and positive.")
         if not targets:
@@ -1363,6 +1367,8 @@ class RateReconciledMFAClosure:
         MetabolicNumericalError
             An endpoint fails optimization or original-problem checks.
         """
+        _check_real_values((optimum, fraction, internal_scale), 'FVA optimum, fraction and internal_scale')
+        _check_real_values(nominal_fluxes, 'nominal_fluxes')
         if not np.isfinite(optimum) or optimum < 0.:
             raise ValueError("FVA optimum must be finite and nonnegative.")
         if not np.isfinite(fraction) or fraction < 0.0:

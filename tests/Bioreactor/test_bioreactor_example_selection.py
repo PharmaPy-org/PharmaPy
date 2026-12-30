@@ -12,10 +12,9 @@ import pytest
 
 EXAMPLES = Path(__file__).parents[2] / 'examples/bioreactors'
 DIRECT = (
-    ('Doyle_Exercise_4_15/inputs/mechanism.json', 'mu'),
-    ('Doyle_Exercise_4_15/inputs/hybrid.json', 'mu_mechanistic'),
+    ('Doyle_Exercise_4_15/inputs/mechanism.json', 'mu_mechanistic'),
     ('generic_chemostat/inputs/kinetics/mechanism.json', 'biomass_rate'),
-    ('ecoli_ye_fed_batch/reconciliation/inputs/mechanism.json', 'q_s'),
+    ('ecoli_ye_fed_batch/reconciliation/inputs/F10/mechanism.json', 'q_s'),
     ('ecoli_ye_fed_batch/reconciliation/inputs/F11/mechanism.json', 'q_s'),
 )
 NOTEBOOKS = (

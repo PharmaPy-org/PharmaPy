@@ -152,9 +152,11 @@ def test_workflow_notebook_inputs_and_exports(tmp_path, notebook, relocate):
         Use copied forward inputs rather than the repository defaults.
     """
     assert (notebook.parent / 'README.md').is_file()
-    assert (notebook.parent / 'inputs/mechanism.json').is_file()
-    thermo = (notebook.parent.parent if notebook == RECONCILIATION else notebook.parent) / 'inputs/thermo.json'
-    assert thermo.is_file()
+    inputs = notebook.parent / 'inputs'
+    folders = [inputs / 'F10', inputs / 'F11'] if notebook == RECONCILIATION else [inputs]
+    for folder in folders:
+        assert (folder / 'mechanism.json').is_file()
+        assert (folder / 'thermo.json').is_file()
     result = subprocess.run([sys.executable, '-c',
         "import runpy, pathlib, sys; "
         "runpy.run_path(sys.argv[1])['_check_notebook'](pathlib.Path(sys.argv[2]), "
@@ -188,6 +190,20 @@ def test_workflow_notebook_uses_library_directly(notebook):
         assert forbidden not in executable
     for cell in cells:
         compile(''.join(cell['source']), str(notebook), 'exec')
+
+
+@pytest.mark.parametrize('route', ['direct', 'reconciliation'])
+def test_workbook_rejects_duplicate_run_names(route):
+    notebook = EXAMPLES / 'ecoli_ye_fed_batch' / route / 'workflow.ipynb'
+    cells = [''.join(cell['source']) for cell in json.loads(notebook.read_text())['cells']
+             if cell['cell_type'] == 'code']
+    namespace = {'__name__': '__notebook__'}
+    for cell in cells[:2]:
+        exec(cell, namespace)
+    runs = namespace['configurations']
+    runs.append(runs[0])
+    with pytest.raises(ValueError, match='unique run names'):
+        exec(cells[2], namespace)
 
 
 def test_runtime_does_not_depend_on_notebooks_or_example_runners():

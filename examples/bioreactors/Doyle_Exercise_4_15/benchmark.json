@@ -1,12 +1,12 @@
 {
   "source": "Seborg, Edgar, Mellichamp and Doyle, Process Dynamics and Control, fourth edition (2017)",
   "acceptance": {
-    "trajectory_max_abs_g_l": 0.00001,
-    "reference_agreement_g_l": 1e-7,
-    "refinement_max_abs_g_l": 0.00001,
-    "equivalent_substrate_g_l": 0.000001,
-    "constant_volume_l": 1e-9,
-    "nonnegative_g_l": 1e-9
+    "trajectory_max_abs_g_l": 1e-05,
+    "reference_agreement_g_l": 1e-07,
+    "refinement_max_abs_g_l": 1e-05,
+    "equivalent_substrate_g_l": 1e-06,
+    "constant_volume_l": 1e-09,
+    "nonnegative_g_l": 1e-09
   },
   "reference_numerics": {
     "rtol": 1e-11,
@@ -61,5 +61,122 @@
     "tolerance_refinement_factor": 10.0,
     "step_refinement_factor": 2.0,
     "basis": "Synthetic comparison design. Ki=2*feed exposes substrate inhibition within the existing 0..feed domain. Held-out D=1.1*largest training D probes washout beyond training. Four evenly spaced substrate nodes give three free positive rates without using truth-law values or its peak. Starts use original Monod node rates and a 10% increase. Tenfold tighter ODE tolerances and half maximum step test numerical sensitivity; original benchmark error budgets remain unchanged."
+  },
+  "calibration": {
+    "design": {
+      "seed": 4152026,
+      "realizations": 20,
+      "sample_times_h": [
+        0,
+        0.5,
+        1,
+        2,
+        3,
+        4,
+        6,
+        8,
+        12,
+        16,
+        24,
+        36,
+        48,
+        72,
+        100
+      ],
+      "noise_fractions": {
+        "noise_0pct": 0,
+        "noise_1pct": 0.01,
+        "noise_5pct": 0.05
+      },
+      "absolute_sd_g_l": 0.001,
+      "experiments": [
+        {
+          "name": "fit_low_dilution",
+          "split": "fit",
+          "dilution_h_inv": 0.06
+        },
+        {
+          "name": "fit_high_dilution",
+          "split": "fit",
+          "dilution_h_inv": 0.14
+        },
+        {
+          "name": "heldout_dilution",
+          "split": "validation",
+          "dilution_h_inv": 0.12
+        }
+      ]
+    },
+    "estimation": {
+      "$comment": "Synthetic calibration workflow. Truth ln(1.2) is the previously declared small positive log correction. Mechanistic mu_max, Ks, Y, initial states and feeds are treated as exact. Noise settings and entire-experiment holdout come from the design section. Only one alternative noise realization is fitted at a time. The explicit 1e-4 theta step is qualified by derivative refinement for this example, independent of the shared nonzero-step default. tol_fun=0 deliberately disables residual-norm termination for noisy data; gradient/step/budget criteria remain active. Replay budgets use the established handoff concentration budget and five forward-difference steps, not statistical confidence limits. LM does not enforce bounds; the existing provider rejects out-of-domain trials.",
+      "truth_theta": 0.1823215567939546,
+      "noise_label": "noise_1pct",
+      "realization": 0,
+      "parameter_names": [
+        "corrections.theta"
+      ],
+      "parameter_units": [
+        "-"
+      ],
+      "parameter_seed": [
+        0.0
+      ],
+      "dx_finitediff": 0.0001,
+      "zero_noise_scale_g_l": 1.0,
+      "optim_options": {
+        "max_fun_eval": 100,
+        "eps_1": 1e-08,
+        "eps_2": 1e-08,
+        "tol_fun": 0.0
+      },
+      "replay_parameter_atol": 0.0005,
+      "replay_prediction_atol_g_l": 1e-07,
+      "observation_declaration": {
+        "schema_version": 1,
+        "time_unit": "h",
+        "fields": {
+          "substrate": {
+            "species": "substrate",
+            "quantity": "concentration",
+            "unit": "g/L",
+            "event_side": "post",
+            "time_key": "time_h",
+            "value_key": "value_g_l"
+          },
+          "biomass": {
+            "species": "biomass",
+            "quantity": "concentration",
+            "unit": "g/L",
+            "event_side": "post",
+            "time_key": "time_h",
+            "value_key": "value_g_l"
+          }
+        }
+      }
+    },
+    "rate_provider": {
+      "type": "rule-graph",
+      "identifier": "doyle-synthetic-hybrid",
+      "version": "1",
+      "output_units": {
+        "growth": "g/(L h)",
+        "consumption": "g/(L h)"
+      },
+      "validity_domain": {
+        "theta": [
+          -0.6931471805599453,
+          0.6931471805599453
+        ],
+        "domain_substrate": [
+          0.0,
+          10.0
+        ],
+        "domain_biomass": [
+          0.0,
+          5.0
+        ]
+      },
+      "extrapolation": "error"
+    }
   }
 }

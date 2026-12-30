@@ -8,7 +8,9 @@ Core uses SciPy; generated thermo inputs and records stay in tmp_path.
 from .input_helpers import build_case, read_input_json
 
 import json
+from functools import partial
 from pathlib import Path
+from PharmaPy.IntegratorBackends import _inventory_rates
 
 import numpy as np
 import pytest
@@ -213,31 +215,32 @@ def test_flow_changes_stop_and_multiple_inlets_follow_native_volume_balance(tmp_
         np.testing.assert_allclose(history.vessel_vol, .001, rtol=1e-9, atol=1e-14)
 
 
-def test_native_rhs_callback_does_not_alias_previous_derivative(tmp_path):
+@pytest.mark.parametrize('inventory', [False, True])
+def test_native_rhs_callback_does_not_alias_previous_derivative(tmp_path, inventory):
     """SciPy must retain its previous derivative when the vessel reuses buffers.
 
     Parameters
     ----------
     tmp_path : Path
         Temporary inputs.
+    inventory : bool
+        Exercise the inventory rate callback used during integration.
     """
-    from PharmaPy.IntegratorBackends import _inventory_rates
-    case, model, path = continuous_inputs(tmp_path, growth=False)
-    assembly = build_case((case, model, path))
+    assembly = build_case(continuous_inputs(tmp_path, growth=False))
     assembly._set_inlet(assembly.events[0])
     unit = assembly.unit
     unit.compile_structure()
-    states = unit.create_solver_init_states()
-    settings = dict(constrained=np.array([],dtype=int), boundary_tolerance=np.zeros_like(states),
-                    unit=unit, rate_tolerance=np.zeros_like(states))
-    first = _inventory_rates(0., states, **settings)
-    saved = first.copy()
-    changed = states.copy()
-    changed[2] *= .5  # [kgDW]; change only separate biomass inventory
-    second = _inventory_rates(0., changed, **settings)
+    states = unit.create_solver_init_states()  # [native state units]
+    rhs = partial(_inventory_rates, unit=unit) if inventory else unit.integrator.make_rhs(unit)
+    first = rhs(0., states)  # [native state units/s]
+    saved = first.copy()  # [native state units/s]
+    changed = states.copy()  # [native state units]
+    changed[2] *= .5  # [kgDW], halve the biomass to halve its washout rate
+    second = rhs(0., changed)  # [native state units/s]
     assert not np.shares_memory(first, second)
     np.testing.assert_array_equal(first, saved)
-    assert second[2] != first[2]
+    assert first[2] < 0.
+    assert second[2] == pytest.approx(first[2] / 2., abs=0.)
 
 
 @pytest.mark.parametrize('basis', ['biomass', 'cells'])
@@ -250,11 +253,10 @@ def test_reconciliation_outlet_advects_material_states_but_not_exposure(basis):
         Source fixture population basis; coefficients remain unchanged.
     """
     if basis == 'biomass':
-        folder = ROOT/'examples/bioreactors/ecoli_ye_fed_batch/reconciliation/inputs'
-        thermo = ROOT/'examples/bioreactors/ecoli_ye_fed_batch/inputs/thermo.json'
+        folder = ROOT/'examples/bioreactors/ecoli_ye_fed_batch/reconciliation/inputs/F10'
     else:
         folder = Path(__file__).parent/'fixtures/synthetic_culture/inputs'
-        thermo = folder/'thermo.json'
+    thermo = folder/'thermo.json'
     case, model = [read_input_json(folder/f'{name}.json') for name in ('case','mechanism')]
     case['operation'].update(mode='continuous',volume_policy='working-volume')
     case['operation']['runtime'] = {'unit': 'h', 'value': 1.}

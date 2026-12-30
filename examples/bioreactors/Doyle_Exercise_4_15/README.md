@@ -12,16 +12,17 @@ For the separate automated numerical comparisons, from this folder run:
 PYTHONPATH=../../.. OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python run_benchmarks.py
 ```
 
-Only this example's scenarios are declared in `benchmark.json`. Inputs and the
+The optional `benchmark.json` defines the textbook checks and synthetic study. Inputs and the
 unexecuted notebook are committable; generated `outputs/` remain local and ignored.
 The runner is self-contained, requiring no Alterable files.
 
 ## Optional synthetic hybrid and estimation connection
 
-`inputs/hybrid.json` extends the textbook model with
+The forward and calibration workbooks both read `inputs/mechanism.json` and
+`inputs/thermo.json`. The growth law is
 `mu = mu_Monod * exp(theta * S/(S + S_ref))` [1/h], using substrate S [g/L].
 The fixed scale S_ref=1 g/L equals Ks; only theta [-] is fitted. Theta=0
-recovers the mechanistic model. The configured |theta|<=ln(2) restricts the
+recovers the mechanistic model. The calibration bound |theta|<=ln(2) restricts the
 multiplier to [1/2, 2] for nonnegative substrate.
 
 Biomass production and substrate consumption use the same corrected growth,
@@ -54,7 +55,7 @@ fits theta=ln(1.2) from noiseless biomass/substrate observations over 8 h at
 D=0.1/h, then predicts the held-out D=0.12/h case. Both fields use g/L and
 1 g/L numerical residual scales.
 
-The separate stress suite uses the existing `synthetic_design.json` noise
+The separate stress suite uses the existing calibration `design` section noise
 assumptions: independent Gaussian errors with standard deviation
 `sqrt((0.001 g/L)^2 + (fraction * concentration)^2)`, at 1% and 5% relative
 noise. It checks two seeded realizations, three interior starting coefficients,
@@ -85,13 +86,14 @@ require a new or empty destination. Experiment names must leave room for
 their fitted files and the reserved calibration and thermo inputs. Noise
 labels must be distinct from `truth`. Zero noise is identified by its value. Generation and fitting are separate functions in the
 existing example; the generator itself still performs no fitting.
-Optional `--settings` and `--design` select other explicit JSON inputs for a
-new run. Replay uses the saved inputs and rejects replacement settings.
+The synthetic example reads `benchmark.json` beside `inputs/`. Its `calibration`
+section sets fitting bounds, experiments, noise and optimizer settings. These
+limits apply to the study. A forward run needs only the two process files.
+Use `--input` to select a relocated benchmark or an earlier combined study.
+`--settings` and `--design` override the corresponding sections. Replay uses
+saved inputs.
 
-`inputs/calibration.json` declares the nonneutral truth, selected noise level
-and realization, parameter seed, finite-difference step, optimizer settings,
-field/parameter order and replay budgets. `inputs/synthetic_design.json` retains
-the 15 reporting times through 100 h, the two entire training experiments at
+The design retains the 15 reporting times through 100 h, the two entire training experiments at
 D=0.06/h and 0.14/h, and the untouched D=0.12/h validation experiment. The
 generator independently cross-checks DOP853 and Radau. Only one alternative
 realization is fitted; the 20 generated realizations are never pooled as
@@ -113,7 +115,9 @@ Generated evidence includes:
 
 - Original observation CSVs, truth and generator manifest under `data/`.
 - Native input JSON for each experiment, copied thermo input, saved numerical
-  configuration, and separate `*-fitted.json` files under `inputs/`.
+  configuration and `*-fitted.json` replay files under `inputs/`.
+- For accepted fits, point Step 1 of `workbook.ipynb` at `fitted/<experiment>/`
+  in the output directory. Each folder contains a standalone mechanism and thermo pair.
 - `predictions.csv` with experiment/field identity, held-out membership,
   observations, fitted and neutral predictions, residuals and numerical scales.
 - `fit-residual-layout.csv` from the shared estimator, showing exactly which
@@ -124,7 +128,8 @@ Generated evidence includes:
   state, versions and content checksums.
 
 Replay checks assets, source hashes, parameter and experiment identities,
-covariance and numerical acceptance before comparing predictions. Relative
+covariance, optimizer outcome, residuals and split metrics. It compares both
+fitted and neutral predictions against the concentration tolerance. Relative
 paths use forward slashes and replay also reads Windows separators. Keep the
 same source files when moving a run. Only the thermo path is rebound.
 `--refit` uses the native record and `CalibrationRecord.check_rerun`. The
@@ -397,15 +402,16 @@ declared noise model.
 
 ## Kinetics selection
 
-Select `monod` in the `mu` rule of `inputs/mechanism.json`, or the `mu_mechanistic` rule of `inputs/hybrid.json`. Inputs bind `rates.mu_max` [1/h], `affinities.Ks` [g/L], and substrate. The hybrid retains its explicit mass conversions and exponential correction. The calibration workbook still fits only `corrections.theta`; its independent synthetic-data generator assumes Monod growth. A different truth/model requires a separately qualified calibration design.
+The `mu_mechanistic` rule in `inputs/mechanism.json` binds `rates.mu_max` [1/h],
+`affinities.Ks` [g/L] and substrate concentration [g/L]. The synthetic study
+assumes Monod growth and fits only `corrections.theta`.
 
 Step 2 lists available forms through `relationship_catalog()`. See
 [named relationship inputs](../../../doc/online_docs/bioreactors/USER_GUIDE.md#select-a-named-relationship).
 
 ### Configurable correction
 
-`inputs/hybrid.json` now declares the existing multiplier with the generic
-`correction` convenience on the `mu` expression. Its base remains the separately
+The `mu` expression declares the multiplier through `correction`. Its base remains the separately
 named `mu_mechanistic` rate. Select that base relationship independently, and set
 `parameters.corrections.theta` [-] to choose correction strength; zero retains
 the base exactly. The reference concentration remains the declared

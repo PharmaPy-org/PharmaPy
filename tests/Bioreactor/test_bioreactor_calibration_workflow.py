@@ -58,7 +58,7 @@ def settings():
     dict
         Native parameter/solver settings, units recorded in calibration.json.
     """
-    return json.loads((EXAMPLE/'inputs/calibration.json').read_text())
+    return generate_synthetic.load_configuration()['estimation']
 
 
 @pytest.fixture
@@ -70,7 +70,7 @@ def short_design():
     dict
         Existing design, times [h] through 2 h and two alternative realizations.
     """
-    design = json.loads((EXAMPLE/'inputs/synthetic_design.json').read_text())
+    design = generate_synthetic.load_configuration()['design']
     design['sample_times_h'] = SAMPLE_H.tolist()  # [h]
     design['realizations'] = 2  # [-], bounded mechanical qualification, not coverage
     return design
@@ -90,8 +90,8 @@ def workflow_base(tmp_path_factory):
     tuple
         Artifact directory and fit report (theta [-], predictions [g/L]).
     """
-    settings = json.loads((EXAMPLE/'inputs/calibration.json').read_text())
-    design = json.loads((EXAMPLE/'inputs/synthetic_design.json').read_text())
+    study = generate_synthetic.load_configuration()
+    settings, design = study['estimation'], study['design']
     design['sample_times_h'] = SAMPLE_H.tolist()  # [h], qualification window
     design['realizations'] = 2  # [-], alternative realizations remain unpooled
     output = tmp_path_factory.mktemp('doyle-workflow')/'reference'
@@ -226,7 +226,7 @@ def test_native_record_roundtrip_preserves_training_data_and_estimator_inputs(wo
         for field, actual in saved.measurements.items():
             original = expected.measurements[field]
             assert actual.units == original.units == 'g/L'
-            assert actual.basis == original.basis == 'mass concentration'
+            assert actual.basis == original.basis == 'concentration'
             assert actual.x_units == original.x_units == 's'
             np.testing.assert_array_equal(actual.x, original.x)
             np.testing.assert_array_equal(actual.values, original.values)
@@ -397,6 +397,7 @@ def test_budget_exhaustion_is_saved_as_nonconvergence(tmp_path, settings, short_
     report = json.loads(completed.stdout)
     assert report['converged'] is False
     assert report['stop_criterion'] == 'Maximum iterations exceeded'
+    assert not (output/'fitted').exists()
     assert json.loads((output/'fit-report.json').read_text())['converged'] is False
     assert calibrate.replay(output)['converged'] is False
 
@@ -408,6 +409,21 @@ def test_changed_native_inputs_observations_and_predictions_are_rejected(workflo
     path = output/asset
     path.write_bytes(path.read_bytes()+b'\n')
     with pytest.raises(ValueError, match='asset checksum mismatch'):
+        calibrate.replay(output)
+
+
+@pytest.mark.parametrize('field', ['metrics', 'stop_criterion', 'optimizer_counters'])
+def test_replay_rejects_inconsistent_summary(workflow, field):
+    """Change only the report, leaving observations and the native fit intact."""
+    output, report = workflow
+    if field == 'metrics':
+        report[field]['validation']['weighted_sse'] += 1.  # [-] one squared standardized residual
+    elif field == 'stop_criterion':
+        report[field] = next(reason for reason in calibrate.CONVERGED_REASONS if reason != report[field])
+    else:
+        report[field]['num_iter'] += 1
+    (output/'fit-report.json').write_text(json.dumps(report))
+    with pytest.raises(ValueError, match='metrics|optimizer outcome'):
         calibrate.replay(output)
 
 
@@ -446,7 +462,7 @@ def test_replay_reads_windows_checksums(workflow):
 
 
 @pytest.mark.parametrize('field,value', [
-    ('local_rank', [0, 0]), ('local_information', [0., 0.]),
+    ('local_rank', [True, 1]), ('local_rank', [0, 0]), ('local_information', [0., 0.]),
     ('feasible_displacements', [False, 0.]), ('local_information', [-1., 1.]),
     ('feasible_displacements', [1., 1.]), ('parameter_resolution', 1.),
 ])
@@ -468,11 +484,13 @@ def test_refit_rechecks_information(workflow):
         calibrate.replay(output, refit=True)
 
 
-def test_replay_requires_complete_evidence(workflow):
+@pytest.mark.parametrize('path', ['inputs/{name}-fitted.json', 'fitted/{name}/mechanism.json',
+                                  'fitted/{name}/thermo.json'])
+def test_replay_requires_complete_evidence(workflow, path):
     """An omitted checksum cannot hide a missing standalone fitted input."""
     output, report = workflow
     name = report['heldout_experiments'][0]
-    asset = f'inputs/{name}-fitted.json'
+    asset = path.format(name=name)
     (output/asset).unlink()
     del report['sha256'][asset]
     (output/'fit-report.json').write_text(json.dumps(report))
@@ -480,20 +498,31 @@ def test_replay_requires_complete_evidence(workflow):
         calibrate.replay(output)
 
 
-def test_wrong_parameters_and_nonfinite_cached_predictions_fail_replay(workflow):
+@pytest.mark.parametrize('field,message', [
+    ('neutral_g_l', 'concentration budget'), ('residual_g_l', 'residual'),
+    ('standardized_residual', 'residual'), ('predicted_g_l', 'stored predictions must be finite'),
+])
+def test_replay_checks_saved_prediction_values(workflow, field, message):
+    """Re-export a single inconsistent value with a matching file checksum."""
     output, report = workflow
-    saved = deepcopy(report)
+    path = output/'predictions.csv'
+    with path.open() as stream:
+        rows = list(csv.DictReader(stream))
+    # One unit [g/L] or [-] exceeds replay precision. Also reject a nonfinite fitted value.
+    rows[0][field] = 'nan' if field == 'predicted_g_l' else float(rows[0][field]) + 1.
+    generate_synthetic.write_rows(path, list(rows[0]), rows)
+    report['sha256'][path.name] = calibrate.digest(path)
+    (output/'fit-report.json').write_text(json.dumps(report))
+    with pytest.raises(ValueError, match=message):
+        calibrate.replay(output)
+
+
+def test_replay_rejects_wrong_parameters(workflow):
+    """The report must reproduce the native record's fitted parameter [-]."""
+    output, report = workflow
     report['fitted_parameters']['corrections.theta'] = 0.  # [-], deliberately wrong neutral prediction
     (output/'fit-report.json').write_text(json.dumps(report))
     with pytest.raises(ValueError, match='native record parameter values disagree'):
-        calibrate.replay(output)
-    with (output/'predictions.csv').open() as stream:
-        rows = list(csv.DictReader(stream))
-    rows[0]['predicted_g_l'] = 'nan'
-    generate_synthetic.write_rows(output/'predictions.csv', list(rows[0]), rows)
-    saved['sha256']['predictions.csv'] = calibrate.digest(output/'predictions.csv')
-    (output/'fit-report.json').write_text(json.dumps(saved))
-    with pytest.raises(ValueError, match='stored predictions must be finite'):
         calibrate.replay(output)
 
 
@@ -515,17 +544,20 @@ def test_existing_outputs_and_invalid_selection_are_not_silently_replaced(workfl
 
 
 def test_exported_fitted_input_runs_through_the_ordinary_forward_api(workflow, settings):
+    """The exported pair must run without reading a calibration declaration."""
     from PharmaPy.Bioreactors import build_bioreactor, predict_measurements
 
     output, report = workflow
-    model = json.loads((output/'inputs/heldout_dilution-fitted.json').read_text())
+    pair = output/'fitted/heldout_dilution'
+    model = json.loads((pair/'mechanism.json').read_text())
+    assert model == json.loads((output/'inputs/heldout_dilution-fitted.json').read_text())
     theta = report['fitted_parameters']['corrections.theta']  # [-]
     assert model['parameters']['corrections']['theta'] == theta
-    assembly = build_bioreactor(model, thermo_path=output/'inputs/thermo.json')
+    assembly = build_bioreactor(model, thermo_path=pair/'thermo.json')
     from PharmaPy.ParamEstim import Experiment, Measurement
     expected = independent_prediction(theta, SAMPLE_H*HOUR_S, .12)  # [g/L]
     observations = Experiment({name: Measurement(name, SAMPLE_H*HOUR_S, expected[:, column],
-        units=field['unit'], event_side=field['event_side'])
+        units=field['unit'], basis=field['quantity'], x_units='s', event_side=field['event_side'])
         for column, (name, field) in enumerate(settings['observation_declaration']['fields'].items())})
     histories = assembly.solve(report_times=SAMPLE_H*HOUR_S)
     predicted = predict_measurements(assembly, histories,
@@ -548,11 +580,12 @@ def test_companion_notebook_executes_from_both_launch_directories(tmp_path, work
     assert result.returncode == 0, result.stdout+result.stderr
 
 
-@pytest.mark.parametrize('key,value', [('dx_finitediff', 0.),
+@pytest.mark.parametrize('key,value', [('dx_finitediff', 0.), ('replay_prediction_atol_g_l', True),
     ('replay_parameter_atol', float('nan')), ('replay_prediction_atol_g_l', -1.)])
 def test_invalid_numerical_settings_are_rejected_before_fitting(workflow, settings, key, value):
+    """Reject Boolean and invalid numerical steps or replay budgets."""
     output, _ = workflow
-    settings[key] = value  # [theta], [theta], [g/L], respectively; invalid declarations
+    settings[key] = value  # [-] for theta or [g/L] for predictions
     with pytest.raises(ValueError, match=f'{key} must be positive and finite'):
         calibrate.prepare_experiments(output, settings)
 
@@ -664,3 +697,98 @@ def test_generation_preserves_truth_units_and_seed(tmp_path, short_design):
             values = np.array([float(row['value_g_l']) for row in selected])  # [g/L]
             np.testing.assert_array_equal(recorded_times, short_design['sample_times_h'])
             np.testing.assert_allclose(values, expected[:, column], rtol=0., atol=CONCENTRATION_ATOL)
+
+
+def test_study_and_embedded_configuration_select_the_same_process(tmp_path):
+    """Relocated legacy studies retain the embedded model and adjacent properties."""
+    study = EXAMPLE/'benchmark.json'
+    assert 'process' not in json.loads(study.read_text())['calibration']
+    config, thermo = generate_synthetic.read_study(study)
+    assert thermo == study.parent/'inputs/thermo.json'
+    legacy = tmp_path/'calibration.json'
+    legacy.write_text(json.dumps(config))
+    assert generate_synthetic.read_study(legacy) == (config, tmp_path/'thermo.json')
+    # A study cannot silently replace a provider selected in the forward case.
+    (tmp_path/'inputs').mkdir()
+    model = config['process']
+    model['rate_provider']['identifier'] = 'different-provider'
+    (tmp_path/'inputs/mechanism.json').write_text(json.dumps(model))
+    shutil.copyfile(study, tmp_path/'benchmark.json')
+    with pytest.raises(ValueError, match='replace the configured rate provider'):
+        generate_synthetic.read_study(tmp_path/'benchmark.json')
+
+
+@pytest.mark.parametrize('entry_point', ['api', 'cli'])
+def test_single_configuration_drives_generation_fit_and_replay(tmp_path, entry_point):
+    """A changed process reaches both the independent truth and native fitting.
+
+    Parameters
+    ----------
+    tmp_path : Path
+        New output directory; all generated artifacts remain disposable.
+    entry_point : str
+        Public Python call or CLI with relocated input and property files.
+    """
+    config = generate_synthetic.load_configuration()
+    config['process']['parameters']['rates']['mu_max'] = .16  # [1/h], distinct from nominal 0.2
+    config['design']['sample_times_h'] = SAMPLE_H.tolist()  # [h], existing short fixture
+    config['design']['realizations'] = 2  # [-], paired alternatives retained
+    config['estimation']['noise_label'] = 'noise_0pct'
+    config['estimation']['truth_theta'] = 0.  # [-], exactly neutral synthetic control
+    config['estimation']['parameter_seed'] = [.1]  # [-], nonneutral interior starting point
+    if entry_point == 'cli':
+        config['process']['operation']['initial_volume'] = {'value': .002, 'unit': 'm3'}  # [m3], 2 L
+        config['process']['operation']['initial_mass_kg'] = 2.  # [kg], declared density 1 kg/L
+        config['process']['state']['species'] = {
+            'unit': 'kg', 'amounts': {'biomass': .008, 'substrate': .002, 'product': 0.}}  # [kg], X=4 and S=1 g/L
+    original = deepcopy(config)
+    output = tmp_path/'single-input'
+    if entry_point == 'api':
+        report = calibrate.run_workflow(output, configuration=config,
+                                        thermo_path=EXAMPLE/'inputs/thermo.json')
+    else:
+        path = tmp_path/'selected.json'
+        study = deepcopy(config)
+        inputs = tmp_path/'inputs'
+        inputs.mkdir()
+        process = study.pop('process')
+        benchmark = study.pop('verification')
+        study['rate_provider'] = process['rate_provider']
+        process['rate_provider'] = None
+        benchmark['calibration'] = study
+        (inputs/'mechanism.json').write_text(json.dumps(process))
+        path.write_text(json.dumps(benchmark))
+        (inputs/'thermo.json').write_bytes((EXAMPLE/'inputs/thermo.json').read_bytes())
+        completed = subprocess.run([sys.executable, '-m', 'examples.bioreactors.Doyle_Exercise_4_15.calibrate',
+            '--input', str(path), '--output', str(output)],
+            cwd=ROOT, text=True, capture_output=True, check=True)
+        report = json.loads(completed.stdout)
+    assert config == original
+    assert report['converged']
+    assert report['fitted_parameters']['corrections.theta'] == pytest.approx(0., abs=FIT_ATOL)
+    manifest = json.loads((output/'data/manifest.json').read_text())
+    assert manifest['parameters']['rates'] == original['process']['parameters']['rates']
+    saved = json.loads((output/'inputs/fit_low_dilution.json').read_text())
+    assert saved['parameters']['rates'] == original['process']['parameters']['rates']
+    if entry_point == 'cli':
+        np.testing.assert_array_equal(manifest['initial_g_l'], [4., 1., 0.])  # [g/L], independently converted from 2 L inventory
+        np.testing.assert_allclose(saved['recipes']['continuous'][0]['volume_flow']['value'],
+                                   .12, rtol=1e-14, atol=0.)  # [L/h], 0.06/h * 2 L; roundoff margin for two multiplications
+    assert manifest['configuration'] == original
+    assert report['metrics']['validation']['rmse_g_l'] < CONCENTRATION_ATOL
+    assert calibrate.replay(output, refit=True)['converged']
+
+
+@pytest.mark.parametrize('section', ['process', 'design', 'estimation', 'verification'])
+def test_single_configuration_rejects_missing_sections(section):
+    """An incomplete declaration must not silently reload bundled defaults.
+
+    Parameters
+    ----------
+    section : str
+        Required configuration section removed from an otherwise valid input.
+    """
+    config = generate_synthetic.load_configuration()
+    del config[section]
+    with pytest.raises(ValueError, match='requires process, design, estimation and verification'):
+        generate_synthetic.load_configuration(config)
