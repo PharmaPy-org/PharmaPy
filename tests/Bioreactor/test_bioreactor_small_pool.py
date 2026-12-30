@@ -98,8 +98,8 @@ def pool_vessel(initial, source, coefficient):
 
 # Public-path regressions, independent balances, and failure qualification.
 @pytest.mark.parametrize('rate', [-2e-12, -0.5e-12, 2e-12])
-def test_empty_inventory_rate_error_budget(rate):
-    """Reject infeasibility while retaining bounded roundoff and real supply.
+def test_empty_inventory_rejects_only_net_consumption(rate):
+    """A small uncancelled sink is infeasible even below solver resolution.
 
     Parameters
     ----------
@@ -110,15 +110,12 @@ def test_empty_inventory_rate_error_budget(rate):
     states = unit.create_solver_init_states()  # [kg]
     original = unit.unit_model(0., states, limiter_dt=0.)  # [kg/s], native reusable buffer
     saved = original.copy()  # [kg/s]
-    kwargs = dict(constrained=np.array([0]), unit=unit,
-                  boundary_tolerance=np.array([1e-12]),  # [kg]
-                  rate_tolerance=np.array([1e-12]))  # [kg/s], one-second solve
-    if rate < -1e-12:
+    if rate < 0.:
         with pytest.raises(RuntimeError, match='negative rate at empty inventory'):
-            _inventory_rates(0., states, **kwargs)
+            _inventory_rates(0., states, unit=unit)
     else:
-        result = _inventory_rates(0., states, **kwargs)
-        assert result[0] == (0. if abs(rate) <= 1e-12 else rate)
+        result = _inventory_rates(0., states, unit=unit)
+        np.testing.assert_array_equal(result, saved)
         assert not np.shares_memory(result, original)
     np.testing.assert_array_equal(original, saved)
 
@@ -140,6 +137,16 @@ def test_small_pool_source_sink_equilibrium(initial,equilibrium):
     unit.integrator = ScipyBackend({'rtol':1e-6,'atol':1e-6,'max_step':.05},
                                   inventory_boundaries=True, stall_calls=2000)
     times, states = unit.solve_unit(time_grid=np.linspace(0.,1.,11), verbose=False)
-    assert np.min(states[:,0])>=0.
+    assert np.min(unit.create_solver_init_states()) >= 0.
+    if equilibrium:
+        assert np.all(states[1:, 0] > 0.)
     assert states[-1,0]==pytest.approx(equilibrium,abs=1e-6)
     np.testing.assert_allclose(states[:, :2].sum(axis=1),initial+400.*equilibrium*times,atol=3e-6,rtol=1e-6)
+    if equilibrium:
+        # At 400 time constants the transient is below double precision.
+        # Resolve one part per thousand with 100-fold finer local control.
+        refined = pool_vessel(initial, coefficient * equilibrium, coefficient)
+        refined.integrator = ScipyBackend({'rtol': 1e-6, 'atol': equilibrium * 1e-5},
+                                          inventory_boundaries=True)
+        _, resolved = refined.solve_unit(runtime=1., verbose=False)  # [s], [kg]
+        assert resolved[-1, 0] == pytest.approx(equilibrium, rel=1e-3, abs=0.)

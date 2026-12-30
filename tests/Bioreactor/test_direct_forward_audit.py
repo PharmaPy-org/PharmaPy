@@ -5,20 +5,20 @@ import json
 from pathlib import Path
 import numpy as np
 import pytest
-from PharmaPy.Bioreactors import read_observations
+from PharmaPy.Bioreactors import read_observations, sampling_times
 from PharmaPy.Bioreactors.diagnostics import (inventory_report, refinement_report, validity_report, observation_report)
 from PharmaPy.Bioreactors.verification import run_convergence
 from .direct_helpers import native_case
 
 pytestmark = pytest.mark.integration
-DIRECT_INPUTS = Path(__file__).parents[2] / 'examples/bioreactors/direct_kinetics'
+DIRECT_INPUTS = Path(__file__).parents[2] / 'examples/bioreactors/direct_kinetics/batch/inputs'
 
 
 # Compare fresh numerical trials against a closed-form material balance.
 @pytest.mark.parametrize('conserved_mass', [None, 1.])  # [kg]; optional known closed-batch total.
 def test_convergence_trials_preserve_analytical_solution_and_failed_settings(conserved_mass):
     """First-order batch conversion conserves 1 kg; a bad method stays failed."""
-    case = json.loads((DIRECT_INPUTS / 'batch.json').read_text())
+    case = json.loads((DIRECT_INPUTS / 'mechanism.json').read_text())
     original = deepcopy(case)
     times = np.array([0., 900., 1800.])  # [s]; initial, intermediate and terminal states.
     settings = [{}, {'relative_tolerance': 1e-10}, {'method': 'invalid-method'}]  # [-]; tenfold refinement.
@@ -60,6 +60,12 @@ def test_native_inventory_ledger_accounts_for_feed_and_sample_without_mutation()
     jump = -(initial + feed*900.) * (.05/1.025)  # [kg]; exact well-mixed sample at 0.25 h
     budget = np.full(len(names), 1e-10)  # [kg]; much tighter than physical inventories, above ODE roundoff
     error = np.zeros(len(names))  # [kg]; constant rates integrate exactly
+    with pytest.raises(ValueError, match='real numbers'):
+        inventory_report(assembly, histories, ledger=ledger, jumps_kg=[[0., 0.]],
+                         budget_kg=[True, True], quadrature_error_kg=error)
+    with pytest.raises(ValueError, match='scalar'):
+        assembly.balance_report(histories, ledger=ledger, jumps_kg=[jump],
+                                invariants={'mass': dict.fromkeys(names, [1.])})  # [kg/kg], invalid vectors
     result = inventory_report(assembly, histories, ledger=ledger, jumps_kg=[jump],
         budget_kg=budget, quadrature_error_kg=error,
         invariants={'mass': dict.fromkeys(names, 1.)}, invariant_budget={'mass': 1e-10})
@@ -133,18 +139,48 @@ def test_observation_report_matches_times_and_keeps_unobserved_tail_unscored():
 
 
 @pytest.mark.parametrize('side, expected', [('pre', 1.), ('post', 3./1.1)])
-def test_observation_report_preserves_event_side(side, expected):
+@pytest.mark.parametrize('time_h', [.25, .07])  # [h], same-unit control and mixed-unit pulse
+def test_observation_report_preserves_event_side(side, expected, time_h):
+    """Verify a 1 g charge before and a 3 g charge after the same pulse.
+
+    Parameters
+    ----------
+    side : str
+        Sample immediately before or after the event.
+    expected : float
+        Nutrient concentration [g/L] from the independent mixing balance.
+    time_h : float
+        Observation time [h].
+    """
     assembly = native_case(pulse=True)
+    if time_h == .07:
+        assembly.events[0]['time'] = {'value': 252., 'unit': 's'}  # [s], exactly 0.07 h
     declaration = {'schema_version': 1, 'time_unit': 'h', 'fields': {'substrate': {
         'species': 'nutrient', 'quantity': 'concentration', 'unit': 'g/L', 'event_side': side,
         'time_key': 't', 'value_key': 'y'}}}
     # 1 g in 1 L before; add 2 g in 0.1 L, then 3 g in 1.1 L after.
-    observations = read_observations(declaration, {'substrate': {'t': [.25], 'y': [expected]}})
-    histories = assembly.solve(report_times=[900.])
+    observations = read_observations(declaration, {'substrate': {'t': [time_h], 'y': [expected]}})
+    histories = assembly.solve(report_times=sampling_times(observations))
     field = observation_report(assembly, histories, declaration, observations)['fields']['substrate']
     assert field['event_side'] == side
     assert field['metrics']['all']['rmse'] < 1e-8
     assert field['unobserved_head'] and field['unobserved_tail']
+
+
+@pytest.mark.parametrize("column", ["t", "", None])
+def test_measurement_requires_separate_columns(column):
+    """Reject reused or missing concentration columns.
+
+    Parameters
+    ----------
+    column : str or None
+        Invalid value key paired with the time column t.
+    """
+    field = dict(species='nutrient', quantity='concentration', unit='g/L',
+                 event_side='pre', time_key='t', value_key=column)
+    declaration = dict(schema_version=1, time_unit='h', fields={'substrate': field})
+    with pytest.raises(ValueError, match='distinct nonempty'):
+        read_observations(declaration, {'substrate': {'t': [1.]}})  # [h], time only
 
 
 def test_refinement_distinguishes_adjacent_representable_times():
@@ -175,8 +211,104 @@ def test_refinement_rejects_one_step_gap_between_event_sides():
     (dict(reference_index=True), 'reference_index'),
 ])
 def test_convergence_rejects_boolean_quantities_and_indices(overrides, message):
-    case = json.loads((DIRECT_INPUTS / 'batch.json').read_text())
+    case = json.loads((DIRECT_INPUTS / 'mechanism.json').read_text())
     options = dict(report_times=[0., 1.], reference_index=0)  # [s] valid comparison grid
     options.update(overrides)
     with pytest.raises(ValueError, match=message):
         run_convergence(case, DIRECT_INPUTS / 'thermo.json', [{}, {}], **options)
+
+
+def test_continuation_cannot_supply_a_missing_event_side_or_change_species():
+    assembly = native_case(pulse=True)
+    assembly.time_grid = np.array([0., 900.])  # [s], pulse at the first window endpoint
+    first = assembly.solve()
+    assembly.time_grid = np.array([900., 1200.])  # [s], starts after the pulse
+    second = assembly.solve()
+    field = dict(species='nutrient', quantity='concentration', unit='g/L',
+                 event_side='pre', time_key='t', value_key='y')
+    declaration = dict(schema_version=1, time_unit='s', fields={'substrate': field})
+    observations = read_observations(declaration, {'substrate': {'t': [900.], 'y': [1.]}})
+    with pytest.raises(ValueError, match='event side'):
+        observation_report(assembly, second, declaration, observations)
+    assembly.time_grid = np.array([1200., 1800.])  # [s], advance beyond the saved history
+    assembly.solve()
+    # The endpoint snapshot and restart both represent the same post-feed state.
+    post_only = first[-1:] + second
+    for history in (second, post_only):
+        with pytest.raises(ValueError, match='event side'):
+            observation_report(assembly, history, declaration, observations)
+    field['species'] = 'water'
+    with pytest.raises(ValueError, match='identity'):
+        observation_report(assembly, first, declaration, observations)
+    field.update(species='nutrient', event_side='post')
+    # Both replicates see 3 g in 1.1 L, regardless of the repeated restart row.
+    data = {'substrate': {'t': [900., 900.], 'y': [3./1.1, 3./1.1]}}  # [s], [g/L]
+    post = read_observations(declaration, data)
+    report = observation_report(assembly, post_only, declaration, post)
+    assert report['fields']['substrate']['metrics']['all']['rmse'] < 1.e-8  # [g/L], mixing budget
+
+
+def test_saved_feed_audit_is_independent_of_the_current_window():
+    assembly = native_case(pulse=True)
+    assembly.time_grid = np.array([0., 900.])  # [s], endpoint pulse with unspecified composition
+    first = assembly.solve()
+    expected = [{'time_s': 900., 'composition': 'unspecified'}]  # [s], one physical addition
+    assert assembly.diagnostics(first)['incomplete_additions'] == expected
+    assert assembly.diagnostics(first[:-1])['incomplete_additions'] == []
+    assembly.time_grid = np.array([900., 1200.])  # [s], restart after the pulse
+    second = assembly.solve()
+    assembly.time_grid = np.array([1200., 1800.])  # [s], no scheduled feeds
+    last = assembly.solve()
+    assert assembly.input_audit()['feed_composition'] == 'COMPLETE'
+    assert assembly.diagnostics(last)['incomplete_additions'] == []
+    assert assembly.diagnostics(first + second)['incomplete_additions'] == expected
+
+
+@pytest.mark.parametrize('time_s, side, expected', [(0., 'pre', 1.), (1800., 'post', 3./1.1)])
+def test_endpoint_snapshot_preserves_its_event_side(time_s, side, expected):
+    """Check isolated snapshots on both sides of a 2 g pulse in 0.1 L.
+
+    Parameters
+    ----------
+    time_s : float
+        Pulse time [s] at the start or end of the half-hour batch.
+    side : str
+        Recorded side of the pulse.
+    expected : float
+        Nutrient concentration [g/L] from the 1 g initial charge in 1 L.
+    """
+    assembly = native_case(pulse=True)
+    assembly.events[0]['time'] = dict(value=time_s, unit='s')
+    histories = assembly.solve()
+    snapshot = histories[:1] if side == 'pre' else histories[-1:]
+    field = dict(species='nutrient', quantity='concentration', unit='g/L',
+                 event_side=side, time_key='t', value_key='y')
+    declaration = dict(schema_version=1, time_unit='s', fields={'substrate': field})
+    data = {'substrate': {'t': [time_s], 'y': [expected]}}  # [s], [g/L]
+    report = observation_report(assembly, snapshot, declaration, read_observations(declaration, data))
+    assert report['fields']['substrate']['metrics']['all']['rmse'] < 1.e-8  # [g/L], mixing budget
+    field['event_side'] = 'post' if side == 'pre' else 'pre'
+    with pytest.raises(ValueError, match='event side'):
+        observation_report(assembly, snapshot, declaration, read_observations(declaration, data))
+
+
+def test_history_validation_across_public_reports():
+    assembly = native_case(pulse=True)
+    histories = assembly.solve()
+    assembly.diagnostics(histories)
+    with pytest.raises(ValueError, match='tolerance'):
+        assembly.diagnostics(histories, depletion_tolerance_mmol=True)
+    with pytest.raises(ValueError, match='history'):
+        assembly.diagnostics([])
+    with pytest.raises(ValueError, match='invariant'):
+        assembly.balance_report(histories, invariant_budget={'mass': 1.})
+    wrong = deepcopy(histories)
+    wrong[0].di_states['mass_j_liquid0']['index'] = list(reversed(assembly.phase.name_species))
+    with pytest.raises(ValueError, match='column order'):
+        refinement_report(histories, histories, wrong, scales={'mass_j_liquid0': [.001, 1.]}, tolerance=.1)
+    with pytest.raises(ValueError, match='species'):
+        assembly.diagnostics(wrong)
+    wrong = deepcopy(histories)
+    wrong[0].time[0] = np.nan
+    with pytest.raises(ValueError, match='history'):
+        assembly.diagnostics(wrong)
