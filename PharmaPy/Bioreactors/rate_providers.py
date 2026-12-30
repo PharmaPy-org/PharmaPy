@@ -58,11 +58,13 @@ class RateProviderResult:
             Rate and unit names differ or are empty, a rate is nonfinite, a unit is
             empty, or the identity or version is missing.
         """
-        rates = {str(name): float(value) for name, value in self.rates.items()}  # [per-output units declared in self.units]
-        units = {str(name): str(value) for name, value in self.units.items()}
+        if not all(_finite_number(value) for value in self.rates.values()):
+            raise ValueError("provider rates must be finite real numbers")
+        rates = {name: float(value) for name, value in self.rates.items()}  # [per-output units declared in self.units]
+        units = dict(self.units)
         if not rates or set(rates) != set(units):
             raise ValueError("provider rates and units must have identical nonempty names")
-        if not np.isfinite(list(rates.values())).all() or any(not unit for unit in units.values()):
+        if any(not isinstance(unit, str) or not unit.strip() for unit in units.values()):
             raise ValueError("provider rates must be finite and units nonempty")
         if not self.provider_id or not self.version:
             raise ValueError("provider identity and version are required")
@@ -138,7 +140,8 @@ class RuleGraphRateProvider:
         self.expected_outputs = tuple(expected_outputs)
         _validate_graph(definition, self.expected_outputs)
         units = declaration.get("output_units")
-        if not isinstance(units, Mapping) or not set(self.expected_outputs) <= set(units):
+        if (not isinstance(units, Mapping) or set(self.expected_outputs) != set(units)
+                or any(not isinstance(unit, str) or not unit.strip() for unit in units.values())):
             raise ValueError("rule-graph output_units must cover all assigned outputs")
         self.units = {name: units[name] for name in self.expected_outputs}
         self.provider_id = str(declaration.get("identifier", "rule-graph"))
