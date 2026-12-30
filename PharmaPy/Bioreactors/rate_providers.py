@@ -58,11 +58,13 @@ class RateProviderResult:
             Rate and unit names differ or are empty, a rate is nonfinite, a unit is
             empty, or the identity or version is missing.
         """
-        rates = {str(name): float(value) for name, value in self.rates.items()}  # [per-output units declared in self.units]
-        units = {str(name): str(value) for name, value in self.units.items()}
+        if not all(_finite_number(value) for value in self.rates.values()):
+            raise ValueError("provider rates must be finite real numbers")
+        rates = {name: float(value) for name, value in self.rates.items()}  # [per-output units declared in self.units]
+        units = dict(self.units)
         if not rates or set(rates) != set(units):
             raise ValueError("provider rates and units must have identical nonempty names")
-        if not np.isfinite(list(rates.values())).all() or any(not unit for unit in units.values()):
+        if any(not isinstance(unit, str) or not unit.strip() for unit in units.values()):
             raise ValueError("provider rates must be finite and units nonempty")
         if not self.provider_id or not self.version:
             raise ValueError("provider identity and version are required")
@@ -138,7 +140,8 @@ class RuleGraphRateProvider:
         self.expected_outputs = tuple(expected_outputs)
         _validate_graph(definition, self.expected_outputs)
         units = declaration.get("output_units")
-        if not isinstance(units, Mapping) or not set(self.expected_outputs) <= set(units):
+        if (not isinstance(units, Mapping) or set(self.expected_outputs) != set(units)
+                or any(not isinstance(unit, str) or not unit.strip() for unit in units.values())):
             raise ValueError("rule-graph output_units must cover all assigned outputs")
         self.units = {name: units[name] for name in self.expected_outputs}
         self.provider_id = str(declaration.get("identifier", "rule-graph"))
@@ -200,13 +203,13 @@ _PROVIDER_FACTORIES: dict[str, Callable] = {
 
 
 # Register and construct providers through the public extension boundary.
-def register_rate_provider(provider_type, factory):
+def register_rate_provider(provider_type: str, factory: Callable) -> None:
     """Register one new provider constructor without replacing existing types.
 
     Parameters
     ----------
     provider_type : str
-        Name used in the ``rate_provider.type`` input field.
+        Nonblank name used in the ``rate_provider.type`` input field.
     factory : Callable
         ``factory(declaration, definition, expected_outputs)`` returning an
         object with ``evaluate(snapshot, conditions) -> RateProviderResult``.
@@ -214,12 +217,13 @@ def register_rate_provider(provider_type, factory):
     Raises
     ------
     ValueError
-        The name is empty, the factory is not callable, or the type is already
-        registered.
+        The name is not a nonblank string, the factory is not callable,
+        or the type is already registered.
     """
-    provider_type = str(provider_type)
-    if not provider_type or not isinstance(factory, Callable):
-        raise ValueError("provider registration requires a name and callable factory")
+    if not isinstance(provider_type, str) or not provider_type.strip():
+        raise ValueError("provider registration requires a nonblank string name")
+    if not isinstance(factory, Callable):
+        raise ValueError("provider registration requires a callable factory")
     if provider_type in _PROVIDER_FACTORIES:
         raise ValueError(f"biological-rate provider {provider_type!r} is already registered")
     _PROVIDER_FACTORIES[provider_type] = factory

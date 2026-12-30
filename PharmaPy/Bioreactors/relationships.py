@@ -6,7 +6,7 @@ No relationship introduces a reconciliation target or a hard constraint implicit
 """
 
 from copy import deepcopy
-from math import isfinite
+from .input_format import _finite_number
 
 
 # Build reusable equation graphs without organism-specific coefficients.
@@ -73,7 +73,7 @@ def _inhibited(x):
         Rule-graph expression in the units of ``rate``.
     """
     return _op('divide', x['rate'], _op('add', 1., *[
-        _op('divide', item['concentration'], item['constant']) for item in x['inhibitors']]))
+        _op('divide', _op('maximum', 0., item['concentration']), item['constant']) for item in x['inhibitors']]))
 
 
 def _yield_sum(x):
@@ -100,8 +100,8 @@ _FAMILIES = {
         {'maximum', 'substrate', 'half_saturation'}, {'half_saturation'}, {'maximum'}),
     'additive-inhibition': (_inhibited, {'rate', 'inhibitors'}, set(), set()),
     'yield-sum': (_yield_sum, {'terms'}, set(), set()),
-    'capacity-limited-rate': (lambda x: _op('multiply', x['rate'],
-        _op('divide', x['capacity'], _op('add', x['capacity'], x['rate']))),
+    'capacity-limited-rate': (lambda x: _op('multiply', _op('maximum', 0., x['rate']),
+        _op('divide', x['capacity'], _op('add', x['capacity'], _op('maximum', 0., x['rate'])))),
         {'rate', 'capacity'}, {'capacity'}, set()),
     'net-production': (lambda x: _op('subtract',
         _op('multiply', x['yield'], x['production']), x['consumption']),
@@ -141,8 +141,7 @@ def _scalar(value, parameters, name, positive=False):
             value = parameters[value['parameter']]
         except KeyError as error:
             raise ValueError(f'unknown relationship parameter {value["parameter"]!r}') from error
-    if (isinstance(value, bool) or not isinstance(value, (int, float))
-            or not isfinite(value) or (value <= 0 if positive else value < 0)):
+    if (not _finite_number(value) or (value <= 0 if positive else value < 0)):
         bound = 'positive' if positive else 'nonnegative'
         raise ValueError(f'{name} requires a finite {bound} scalar or parameter')
 

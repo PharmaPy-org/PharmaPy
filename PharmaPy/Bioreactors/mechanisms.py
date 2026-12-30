@@ -8,6 +8,8 @@ species, or fitted-parameter assumptions.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from copy import deepcopy
+from numbers import Real
 from types import SimpleNamespace
 from typing import Optional
 import numpy as np
@@ -27,12 +29,13 @@ from PharmaPy.Metabolic.closures.reconciled import (
 from PharmaPy.Metabolic.pathways import (
     ConfiguredPathwayModel,
     PathwayModelDefinition,
-    _reject_booleans,
+    _check_real_values,
 )
 
 from .culture import (CultureModelDefinition, CultureSnapshot,
                       _validate_graph, _evaluate, _references)
 from .BioreactorUnitConverter import BioreactorUnitConverter
+from .input_format import _finite_number
 from .inventory import InventoryAvailability, LinearInventoryAvailability
 from .rate_providers import RateProviderResult, build_rate_provider
 
@@ -89,8 +92,8 @@ class DeclaredStreamDensity(Mechanism):
         source_phase : PhaseRef, optional
             Vessel phase whose working-volume state sets outlet density.
         owning_phase : LiquidPhase, optional
-            Reactor mixture using the fixed density. Its concentration getters
-            use the same inventory/volume basis as its volume property.
+            Optional source reference retained for compatibility. The receiving
+            phase computes concentrations from its own composition.
 
         Raises
         ------
@@ -113,10 +116,7 @@ class DeclaredStreamDensity(Mechanism):
             Density property override; volume/flow setters remain native.
             Reactor mixtures also keep mass/molar concentrations consistent.
         """
-        overrides = {'density': self.get_density}
-        if self.owning_phase is not None:
-            overrides.update(mass_conc=self.get_mass_conc, mole_conc=self.get_mole_conc)
-        return overrides
+        return {'density': self.get_density}
 
     def get_density(self) -> float:
         """Return the current stream density.
@@ -148,28 +148,6 @@ class DeclaredStreamDensity(Mechanism):
             Density changes a property, never creates mass or energy.
         """
         return TransferResult({}, {'process': process}, 0.)
-
-    def get_mass_conc(self) -> np.ndarray:
-        """Return reactor concentrations on the declared mixture-volume basis.
-
-        Returns
-        -------
-        ndarray
-            Species concentrations [kg/m3], in the owning phase's species order.
-            Shape follows the native species inventory array.
-        """
-        return self.owning_phase.mass_frac * self.density
-
-    def get_mole_conc(self) -> np.ndarray:
-        """Return native molar concentrations using the same physical volume.
-
-        Returns
-        -------
-        ndarray
-            Species concentrations [mol/L], same shape/order as mass_conc.
-            Dividing kg/m3 by molecular weight [g/mol] yields mol/L exactly.
-        """
-        return self.get_mass_conc() / self.owning_phase.mw
 
     def update_state(self, completed_state, **kwargs):
         """Refresh an outlet from accepted/trial vessel state before resolution.
@@ -265,9 +243,25 @@ class WorkingVolume(Mechanism):
             Overrides for ``vol``, ``set_vol``, ``mass_conc``, ``mole_conc``,
             ``set_mass_conc`` and ``set_mole_conc``.
         """
-        return {"vol": self.get_volume, "set_vol": self.set_volume,
+        return {"stream_mechanisms": self.stream_mechanisms,
+                "vol": self.get_volume, "set_vol": self.set_volume,
                 "mass_conc": self.get_mass_conc, "mole_conc": self.get_mole_conc,
                 "set_mass_conc": self.set_mass_conc, "set_mole_conc": self.set_mole_conc}
+
+    def stream_mechanisms(self) -> list:
+        """Replace the vessel volume with the density of the withdrawn liquid.
+
+        Returns
+        -------
+        list
+            Mechanisms for a stream with the current mass-to-volume ratio
+            [kg/m3]. Changing its flow must not change the reactor volume.
+        """
+        phase = self.owning_phase
+        density = phase.mass / self.get_volume()  # [kg/m3]
+        mechanisms = [item for item in phase.mechanisms
+                      if item is not self and not isinstance(item, DeclaredStreamDensity)]
+        return [*mechanisms, DeclaredStreamDensity(density)]
 
     # Keep explicit volume and native concentration properties consistent.
     def get_volume(self):
@@ -470,6 +464,8 @@ class ConfiguredRates(Mechanism):
         """
         super().__init__()
         self.owning_phase = phase
+        if not all(_finite_number(value) for value in conditions.values()):
+            raise ValueError('conditions must be finite real numbers')
         self.conditions = dict(conditions)
         self.definition = SimpleNamespace(rule_graph=model['rule_graph'],
                                           parameters=parameters, constants=model.get('constants', {}))
@@ -487,7 +483,6 @@ class ConfiguredRates(Mechanism):
             raise ValueError('Rate outputs must map phase species to declared rules.')
         self.rate_scale = BioreactorUnitConverter.convert(  # [kg/(m3 s) per rate_unit]
             np.ones(len(phase.mw)), model['rate_unit'], 'kg/(m3 s)', molecular_weight_g_mol=phase.mw)
-        self.last_solution = None
 
         units = {name: model['rate_unit'] for name in self.outputs.values()}
         for entry in self.reported_rates.values():
@@ -497,6 +492,15 @@ class ConfiguredRates(Mechanism):
         declaration = rate_provider if rate_provider is not None else {
             'type': 'rule-graph', 'output_units': units}
         self.rate_provider = build_rate_provider(declaration, self.definition, tuple(units))
+        # Only the built-in direct graph consumes this fixed snapshot contract.
+        if declaration['type'] == 'rule-graph':
+            fields = {'concentration': set(phase.name_species), 'condition': set(conditions),
+                      'state': {'volume_l'}}
+            for rule in self.definition.rule_graph:
+                for field, names in fields.items():
+                    missing = _references(rule['expression'], field) - names
+                    if missing:
+                        raise ValueError(f"unknown {field} names {sorted(missing)}")
         self.expected_rate_units = units
         self.last_provider_result = None
 
@@ -540,7 +544,14 @@ class ConfiguredRates(Mechanism):
         process : IntraPhaseProcess
             Owner supplying the phase reference.
         """
+        phase = self.owning_phase
+        reserved = phase.amount_names | phase.composition_names | set(state_collection.names())
+        reserved.update(state.name for mechanism in phase.mechanisms
+                        for state in mechanism.solver_states)
+        suffix = f"_{process.phaseref.phase_type}{process.phaseref.index}"
         for name, entry in self.reported_rates.items():
+            if name.removesuffix(suffix) in reserved:
+                raise ValueError(f"reported_rates name {name!r} conflicts with a native state")
             state_collection.add(StateVariable(
                 name, 1, entry['unit'], state_type='post', phaseref=process.phaseref,
                 compute_value=self.compute_reported_rate), overwrite)
@@ -634,6 +645,43 @@ class ConfiguredRates(Mechanism):
                               {'rate_provider': result}, float(mass_rates.sum()))
 
 
+# Preserve exact stationarity when two resolved flows cancel at an empty pool.
+def _balance_supply(mass, source, transport, flux_count, step, transfer=0.):
+    """Close an adaptive supply balance in place and retain its signed roundoff.
+
+    Parameters
+    ----------
+    mass : ndarray
+        Species inventories [kg].
+    source : ndarray
+        Mechanism rates including transfer [kg/s], updated in place.
+    transport : ndarray
+        Net inlet and outlet rates [kg/s].
+    flux_count : int
+        Number of fluxes contributing to the source reconstruction.
+    step : float or None
+        Fixed time step [s], zero or None for adaptive integration.
+    transfer : ndarray or float, optional
+        Physical transfer included in the source [kg/s], zero by default.
+
+    Returns
+    -------
+    ndarray
+        Signed cancellation [kg/s]. Fixed steps retain discrete availability.
+    """
+    # Use the projected-direction roundoff budget of 32 eps per flux
+    # coordinate, scaled by the smaller opposing flow, never a solver tolerance.
+    precision = 32 * np.finfo(float).eps * flux_count  # [-]
+    supply = transport + transfer  # [kg/s]
+    demand = transfer - source  # [kg/s]
+    residual = source + transport  # [kg/s]
+    bound = precision * np.minimum(supply, demand)  # [kg/s]
+    balanced = ((not step) & (mass == 0.) & (supply > 0.) & (demand > 0.)
+                & (abs(residual) <= bound))
+    source[balanced] = -transport[balanced]
+    return np.where(balanced, residual, 0.)
+
+
 # Hand configured pathway rates to the native material and energy balances.
 class PathwayMetabolism(Mechanism):
     """Couple an arbitrary input-declared pathway LP to a native liquid phase.
@@ -704,7 +752,7 @@ class PathwayMetabolism(Mechanism):
         TypeError
             ``definition`` has the wrong type.
         ValueError
-            Biomass, transport coefficients, provider pairing or a transfer-cap
+            Biomass, transport fields or coefficients, provider pairing or a transfer-cap
             declaration is invalid. A transfer cap must equal
             ``kLa * C_sat`` within relative 1e-12, which allows only roundoff
             between the two declarations of the same product.
@@ -714,7 +762,7 @@ class PathwayMetabolism(Mechanism):
             definition = PathwayModelDefinition.from_mapping(definition)
         if not isinstance(definition, PathwayModelDefinition):
             raise TypeError("definition must be a PathwayModelDefinition or mapping")
-        _reject_booleans(biomass_kg, "biomass_kg")
+        _check_real_values(biomass_kg, "biomass_kg")
         biomass_kg = float(biomass_kg)  # [kgDW]
         if not np.isfinite(biomass_kg) or biomass_kg < 0.0:
             raise ValueError("biomass_kg must be finite and nonnegative")
@@ -734,13 +782,20 @@ class PathwayMetabolism(Mechanism):
         self.uptake_outputs = outputs
         self.biomass_kg = biomass_kg  # [kgDW]
         self.flux_time_unit = flux_time_unit
-        self.mass_transfer = tuple(dict(item) for item in mass_transfer)
-        for transfer in self.mass_transfer:
+        transfers = []
+        required = {'species', 'kla_per_s', 'saturation_mol_m3'}
+        for transfer in mass_transfer:
+            if not isinstance(transfer, Mapping) or set(transfer) != required:
+                raise ValueError(f"transport must declare exactly {sorted(required)}")
             if transfer['species'] not in definition.state_ids:
                 raise ValueError('transport species must be a declared pathway state')
-            values = [transfer['kla_per_s'], transfer['saturation_mol_m3']]
-            if not np.isfinite(values).all() or min(values) < 0.:
+            values = (transfer['kla_per_s'], transfer['saturation_mol_m3'])  # [1/s, mol/m3]
+            _check_real_values(values, 'transport coefficients')
+            if any(not isinstance(value, Real) or not np.isfinite(value) or value < 0.
+                   for value in values):
                 raise ValueError('transport coefficients must be finite and nonnegative')
+            transfers.append(dict(transfer))
+        self.mass_transfer = tuple(transfers)
         for rule in definition.uptake_constraints:
             if rule['type'] != 'transfer-cap':
                 continue
@@ -821,11 +876,16 @@ class PathwayMetabolism(Mechanism):
         Returns
         -------
         PathwayMetabolism
-            Shallow-copied mechanism with fresh timers.
+            Independent mechanism with fresh timers.
         """
         duplicate = object.__new__(type(self))
         memo[id(self)] = duplicate
-        duplicate.__dict__ = self.__dict__.copy()
+        # Preserve read-only aliases used by the solver and uptake provider.
+        definition = self.model.definition
+        for shared in (definition, definition.parameters, definition.exchange_matrix,
+                       definition.growth_coefficients):
+            memo[id(shared)] = shared
+        duplicate.__dict__ = deepcopy(self.__dict__, memo)
         duplicate._timers = {}
         return duplicate
 
@@ -951,6 +1011,11 @@ class PathwayMetabolism(Mechanism):
         species_mass_rate[indices] = self.unit_converter.mass_rates(  # [kg/s]
             source_matrix @ solution.fluxes + transfer_rates, np.asarray(phase.mw)[indices],
             amount_unit='mol', time_unit='s')
+        transfer_mass = np.zeros_like(species_mass_rate)  # [kg/s]
+        transfer_mass[indices] = self.unit_converter.mass_rates(
+            transfer_rates, np.asarray(phase.mw)[indices], amount_unit='mol', time_unit='s')
+        cancellation = _balance_supply(phase.mass_j, species_mass_rate, inlet_mass + outlet_mass,
+                                       len(solution.fluxes), self._step_s, transfer_mass)  # [kg/s]
         biomass_rate = solution.growth_rate * biomass * per_second  # [kgDW/s]
 
         return TransferResult(
@@ -958,7 +1023,8 @@ class PathwayMetabolism(Mechanism):
                 StateKey("mass_j", phase_ref): species_mass_rate,
                 StateKey("biomass_kg", phase_ref): biomass_rate,
             },
-            aux={"pathway_solution": solution, "rate_provider": provider_result},
+            aux={"pathway_solution": solution, "rate_provider": provider_result,
+                 "material_cancellation": {StateKey("mass_j", phase_ref): cancellation}},
             net_mass_rate=float(species_mass_rate.sum() + biomass_rate),
         )
 
@@ -1140,7 +1206,7 @@ class RateReconciledCulture(Mechanism):
             for name, units in state_names
         )
         for name, _ in state_names:
-            _reject_booleans(initial_state[name], name)
+            _check_real_values(initial_state[name], name)
             value = float(initial_state[name])  # [state-specific units declared in initial_state]
             if not np.isfinite(value) or value < 0.0:
                 raise ValueError(f"initial {name} must be finite and nonnegative")
@@ -1419,54 +1485,27 @@ class RateReconciledCulture(Mechanism):
                                self.unit_converter.growth_scale))
 
     # Return accepted source rates and the existing native thermal handoff.
-    def get_solver_state_rates(self, *, phase, completed_state, **kwargs):
-        """Evaluate kinetics, reconcile fluxes, and return native culture balances.
+    def _evaluate_balance(self, phase: LiquidPhase, completed_state: Mapping, **kwargs) -> TransferResult:
+        """Compute a full balance before publishing its rates and warm start.
 
         Parameters
         ----------
         phase : LiquidPhase
-            Current phase; supplies ``mass_j`` [kg], ``mw`` [g/mol] and ``vol``
-            [m3].
+            Native liquid phase with species masses [kg] and volume [m3].
         completed_state : Mapping
-            Native completed state with the population, product and IVCD states.
+            Native population, product and exposure states in declared units.
         **kwargs
-            ``inlet_rates`` maps the phase ``mass_j`` key to inlet mass rates
-            [kg/s], counted as supply in inventory constraints. Optional signed
-            ``outlet_rates`` reserve withdrawal on the same species/basis.
+            Signed inlet and outlet species rates [kg/s] by state key.
 
         Returns
         -------
         TransferResult
-            Species mass rates [kg/s]; population rates [10^6 cell/s] or
-            [kgDW/s]; product rate [g/s]; IVCD rate [10^6 cell day/(mL s)]; and the
-            flux solution and provider result in ``aux``.
+            Material [kg/s] and auxiliary state rates [state unit/s] with diagnostics.
 
         Raises
         ------
-        ValueError
-            WorkingVolume is absent, provider units disagree with the flux
-            basis, or a basal death rate, death increment, dead-cell removal or product rate
-            is negative.
-        MetabolicNumericalError
-            A post-reconciliation death increment invalidates fixed-step
-            inventories.
-        MetabolicInfeasibleError
-            Targets cannot be reconciled within the declared bounds.
-
-        Notes
-        -----
-        With a fixed step, frozen viable and dead populations solve the coupled
-        linear system exactly: ``X'=(growth-death)*X`` and
-        ``D'=death*X-dead_removal*D``. Death includes newly formed viable cells.
-        Exchange and product exposure retain the existing trapezoidal rule;
-        changing kinetic coefficients still requires step refinement.
-
-        ``aux['material_rate_error_budget']`` reports an explicitly audited
-        numerical feasibility budget [kg/s] for each material species. The
-        native vessel combines it with assembly roundoff at empty inventories;
-        this never changes a returned rate or replaces independent inventory
-        acceptance checks. It is not statistical/model uncertainty or a proven
-        forward-error bound for arbitrarily ill-conditioned reconciliation.
+        ValueError, MetabolicInfeasibleError, MetabolicNumericalError
+            Invalid rates, infeasible constraints or failed numerical checks.
         """
         phase_ref = self.solver_state_keys[0].phaseref
         values = {
@@ -1491,7 +1530,6 @@ class RateReconciledCulture(Mechanism):
         death = rules[outputs["death"]]  # [1/day]
         if not np.isfinite(death) or death < 0.:
             raise ValueError("basal death must be finite and nonnegative")
-        self.last_provider_result = provider_result
         exchange_fluxes = {  # [declared network flux units]
             reaction: rules[rule]
             for reaction, rule in dict(outputs["exchange_fluxes"]).items()
@@ -1519,9 +1557,6 @@ class RateReconciledCulture(Mechanism):
                     molecular_weight_g_mol=phase.mw) * self.definition.constants['seconds_per_day']  # [mmol/day]
         solution = self._solve(exchange_fluxes, self._availability(
             phase, rules, values, matrix, other, supply))
-        self.previous_solution = solution
-        self.last_solution = solution
-        self.last_rates = rules  # [declared provider output units]
         fluxes = dict(zip(solution.reaction_ids, solution.fluxes))  # [declared network flux units]
 
         viable = values[self.population_state]  # [10^6 cell] or [kgDW]
@@ -1553,7 +1588,7 @@ class RateReconciledCulture(Mechanism):
                                                solution.upper_bounds, availability):
                     raise MetabolicNumericalError('post-reconciliation death invalidates step inventories; '
                                                  'reduce the step or use adaptive integration')
-        self.last_population_rates = dict(growth=growth, basal_death=rules[outputs['death']],  # [rate fields: 1/day; growth_source: descriptive label]
+        population_rates = dict(growth=growth, basal_death=rules[outputs['death']],  # [rate fields: 1/day; growth_source: descriptive label]
             death_increment=extra_death, death=death, net_growth=growth-death,
             growth_source='accepted_flux' if outputs.get('growth_reaction') else 'kinetics')
         dead_removal = (rules[outputs["dead_removal"]]  # [1/day]
@@ -1634,6 +1669,9 @@ class RateReconciledCulture(Mechanism):
             raise MetabolicNumericalError('accepted metabolic source exceeds its original-unit '
                                           'numerical feasibility budget at an empty inventory')
 
+        cancellation = _balance_supply(phase.mass_j, species_rate, inlet_rate + outlet_rate,
+                                       len(solution.fluxes), step_s)  # [kg/s]
+
         product = self.definition.product_mapping
         product_rate = (fluxes[product["reaction"]]  # [g/day]
             * self.unit_converter.product_mass * average_viable * self.unit_converter.product_scale)
@@ -1652,9 +1690,78 @@ class RateReconciledCulture(Mechanism):
             state_rates = {key: value for key, value in state_rates.items()
                            if key.name in {'mass_j', 'product_g'}}
             state_rates[StateKey('biomass_kg', phase_ref)] = viable_rate  # [kgDW/s]
-        return TransferResult(
+        result = TransferResult(
             state_rates,
             {"flux_solution": solution, "rate_provider": provider_result,
+             "material_cancellation": {material_key: cancellation},
              "material_rate_error_budget": {material_key: material_budget}},
             float(species_rate.sum()),
         )
+        self.previous_solution = self.last_solution = solution
+        self.last_provider_result = provider_result
+        self.last_rates = rules  # [declared provider output units]
+        self.last_population_rates = population_rates
+        return result
+
+    def get_solver_state_rates(self, *, phase: LiquidPhase, completed_state: Mapping,
+                               **kwargs) -> TransferResult:
+        """Evaluate kinetics, reconcile fluxes, and return native culture balances.
+
+        Parameters
+        ----------
+        phase : LiquidPhase
+            Current phase; supplies ``mass_j`` [kg], ``mw`` [g/mol] and ``vol``
+            [m3].
+        completed_state : Mapping
+            Native completed state with the population, product and IVCD states.
+        **kwargs
+            ``inlet_rates`` maps the phase ``mass_j`` key to inlet mass rates
+            [kg/s], counted as supply in inventory constraints. Optional signed
+            ``outlet_rates`` reserve withdrawal on the same species/basis.
+
+        Returns
+        -------
+        TransferResult
+            Species mass rates [kg/s]; population rates [10^6 cell/s] or
+            [kgDW/s]; product rate [g/s]; IVCD rate [10^6 cell day/(mL s)]; and the
+            flux solution and provider result in ``aux``.
+
+        Raises
+        ------
+        ValueError
+            WorkingVolume is absent, provider units disagree with the flux
+            basis, or a basal death rate, death increment, dead-cell removal or product rate
+            is negative.
+        MetabolicNumericalError
+            A post-reconciliation death increment invalidates fixed-step
+            inventories.
+        MetabolicInfeasibleError
+            Targets cannot be reconciled within the declared bounds.
+
+        Notes
+        -----
+        With a fixed step, frozen viable and dead populations solve the coupled
+        linear system exactly: ``X'=(growth-death)*X`` and
+        ``D'=death*X-dead_removal*D``. Death includes newly formed viable cells.
+        Exchange and product exposure retain the existing trapezoidal rule;
+        changing kinetic coefficients still requires step refinement.
+
+        At an empty pool the two opposing flows are balanced only within
+        arithmetic roundoff. ``aux['material_cancellation']`` retains the signed
+        discrepancy [kg/s] before this adjustment, by material key.
+        ``aux['material_rate_error_budget']`` reports an explicitly audited
+        numerical feasibility budget [kg/s] for each material species. The
+        native vessel combines it with assembly roundoff at empty inventories;
+        this never changes a returned rate or replaces independent inventory
+        acceptance checks. It is not statistical/model uncertainty or a proven
+        forward-error bound for arbitrarily ill-conditioned reconciliation.
+        """
+        # The closure records its own diagnostics before the vessel checks finish.
+        diagnostics = self.closure.last_diagnostics
+        bound = self.last_reconciliation_relative_bound  # [-]
+        try:
+            return self._evaluate_balance(phase, completed_state, **kwargs)
+        except Exception:
+            self.closure.last_diagnostics = diagnostics
+            self.last_reconciliation_relative_bound = bound
+            raise

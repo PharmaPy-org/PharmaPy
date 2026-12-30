@@ -1,8 +1,6 @@
 """Independent equations and cross-family checks for declarative relationships."""
 
 from copy import deepcopy
-import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -125,6 +123,26 @@ def test_conflicting_ownership_and_forward_dependencies_fail():
 def test_equivalent_concentration_units(factor):
     assert evaluate(relation('saturating-uptake', maximum=4., substrate=2.*factor,
                              half_saturation=3.*factor)) == pytest.approx(1.6)
+
+
+def test_nonnegative_empirical_inputs_and_zero_division():
+    # With no physical inhibitor the rate is unchanged. Capacity cannot
+    # turn a negative trial uptake into production.
+    term = dict(concentration=-1., constant=1.)  # [mmol/L], trial at the unguarded pole
+    assert evaluate(relation('additive-inhibition', rate=2., inhibitors=[term])) == pytest.approx(2.)
+    assert evaluate(relation('capacity-limited-rate', rate=-1., capacity=1.)) == pytest.approx(0.)
+    with pytest.raises(ValueError, match='division by zero'):
+        evaluate(dict(op='divide', args=[1., 0.]))
+
+
+def test_monod_half_saturation_and_domain():
+    # Equal substrate and half-saturation concentrations give half capacity.
+    assert evaluate(dict(op='monod', args=[np.int64(2), 2.])) == pytest.approx(.5)
+    for substrate, constant in [(0., 0.), (1., -.5)]:  # [mmol/L] singular or amplifying
+        with pytest.raises(ValueError, match='half-saturation'):
+            evaluate(dict(op='monod', args=[substrate, constant]))
+
+
 
 
 

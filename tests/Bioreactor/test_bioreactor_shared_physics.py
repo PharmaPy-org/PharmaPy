@@ -2,6 +2,8 @@
 
 from .input_helpers import canonical_input, read_input_json
 
+
+from copy import deepcopy
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -71,6 +73,7 @@ def test_pathway_tie_break_preserves_small_physical_flux(coordinate_scale):
     assert result.primary_objective == pytest.approx(1.5, abs=1e-8)
 
 
+
 @pytest.mark.parametrize('backend', ['scipy', 'fixed-step'])
 @pytest.mark.parametrize('acetate', [0., 1e-5])
 def test_missing_uptake_rule_cannot_create_growth_from_empty_resource(backend, acetate):
@@ -137,6 +140,14 @@ def test_both_closures_use_actual_supply_and_same_inventory_interface(scale):
     assert p.mass_balance_residual_inf is None
     assert r.mass_balance_residual_inf < 1e-7
     assert r.inventory_violation_inf < 1e-7
+
+@pytest.mark.parametrize('amounts, matrix, rates', [
+    ([np.nan], [[1.]], [0.]), ([np.inf], [[1.]], [0.]), ([True], [[1.]], [0.]),
+    ([1.], [[1.]], []), ([1.], [[1j]], [0.]),
+    ([0., 1.], [[1.], [np.inf]], [0., 0.]), ([0., 1.], [[1.], [1.]], [0., False])])
+def test_inventory_validates_even_inactive_rows(amounts, matrix, rates):
+    with pytest.raises(ValueError, match='inventory'):
+        LinearInventoryAvailability.boundary(amounts, matrix, rates)
 
 
 def test_impossible_external_drain_is_reported_as_infeasible():
@@ -328,6 +339,31 @@ def test_unweighted_small_feasible_targets_retain_exchange_accuracy(magnitude):
 
 
 # Public schema and native results must preserve field identity across replay.
+@pytest.mark.parametrize('field', ['unexpected', 'kla_per_s', 'saturation_mol_m3'])
+def test_pathway_transport_rejects_extra_fields_and_booleans(field):
+    inputs = EXAMPLES / 'generic_batch/inputs'
+    case = json.loads((inputs / 'mechanism.json').read_text())
+    transport = dict(species='nutrient', kla_per_s=0., saturation_mol_m3=0.)  # [1/s, mol/m3], no transfer
+    transport[field] = True
+    case['transport'] = transport
+    with pytest.raises(ValueError, match='transport'):
+        build_bioreactor(case, thermo_path=inputs / 'thermo.json')
+
+
+def test_pathway_copy_owns_transport_and_conditions():
+    transfer = dict(species='glucose', kla_per_s=0., saturation_mol_m3=0.)  # [1/s, mol/m3], inactive
+    original = PathwayMetabolism(_model(), 1., mass_transfer=[transfer],
+                                 conditions={'enabled': False})  # [kgDW], unit biomass
+    copied = deepcopy(original)
+    copied.conditions['enabled'] = True
+    copied.mass_transfer[0]['kla_per_s'] = 1.  # [1/s], distinguish copies
+    assert original.conditions == {'enabled': False}
+    assert original.mass_transfer == (transfer,)
+    assert copied.model.definition is original.model.definition
+    assert copied.model.source_matrix is copied.model.definition.exchange_matrix
+    assert copied.model.growth_coefficients is copied.model.definition.growth_coefficients
+
+
 def test_pathway_json_rejects_boolean_coefficient():
     inputs = EXAMPLES / 'generic_batch/inputs'
     case = json.loads((inputs / 'mechanism.json').read_text())

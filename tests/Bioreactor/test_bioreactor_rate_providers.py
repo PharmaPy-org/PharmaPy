@@ -197,7 +197,7 @@ def test_conditional_rate_evaluates_only_selected_branch(condition, guarded_bran
     expected = 0.25 if condition > 0. else 0.5
     assert provider.evaluate(_snapshot(), {}).rates['growth'] == expected
     args[0] = 1. if guarded_branch == 1 else 0.
-    with pytest.raises(ZeroDivisionError):
+    with pytest.raises(ValueError, match='rule graph division by zero'):
         provider.evaluate(_snapshot(), {})
 
 

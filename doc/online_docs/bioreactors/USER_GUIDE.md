@@ -28,6 +28,19 @@ target concentrations use `{unit,value}` quantities; composition uses
 built-in provider validity settings. Registered providers retain their own
 explicit declaration contracts.
 
+A terminal state event stops the run before coincident or later operations.
+A zero-flow stop requires an active inlet of the same name.
+
+`semibatch` aliases `fed-batch`. A `flow` always uses solution volume.
+A `feed` defaults to `volume_basis: "solution"`, so its density includes
+the solutes. For older recipes that specify carrier volume before mixing,
+set `volume_basis: "carrier"` on the feed and use carrier density. Solute
+concentrations are per litre of the selected volume. Exclude the carrier
+from the solute list. Omitted density uses `carrier_density_kg_l`.
+
+`stock_to_target` tops up to a minimum. `target_concentration` specifies
+an exact target and rejects a decrease that addition cannot achieve.
+
 The idealized `target_concentration` addition requires explicit working volume: it
 adds solute without specifying displaced or added liquid volume. Native-volume
 operation rejects this event during construction, including a zero-dose target.

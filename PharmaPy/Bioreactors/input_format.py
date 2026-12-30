@@ -7,7 +7,6 @@ from numbers import Real
 import numpy as np
 
 from .BioreactorUnitConverter import BioreactorUnitConverter
-from .relationships import expand_relationships
 
 
 PATHWAY_FIELDS = (
@@ -174,7 +173,7 @@ def _provider_input(value):
     unknown = set(value) - allowed
     if unknown:
         raise ValueError(f'unsupported rule-graph provider fields: {sorted(unknown)}')
-    result = {key: item for key, item in value.items() if not _blank(item)}
+    result = {key: item for key, item in value.items() if item is not None}
     return result
 
 
@@ -282,6 +281,8 @@ def normalize_forward_inputs(document: dict, definition=None) -> tuple[dict, dic
         The declaration uses a removed layout, unknown fields, inactive model
         values, invalid parameter groups or unsupported molecular units.
     """
+    from .relationships import expand_relationships
+
     if definition is not None:
         raise ValueError('pass one combined schema-3 input alone; migrate separate case and mechanism inputs')
     if not isinstance(document, dict) or document.get('schema_version') != 3:
@@ -393,6 +394,6 @@ def normalize_forward_inputs(document: dict, definition=None) -> tuple[dict, dic
                                  if value is not None})
         model['uptake_constraints'] = active_rules
     case = dict(biology=dict(conditions=conditions, mechanism=kind),
-                numerics={key: value for key, value in numerical.items() if not _blank(value)},
+                numerics={key: value for key, value in numerical.items() if value is not None},
                 operation=operation, recipe=recipe)
     return case, result
