@@ -67,6 +67,19 @@ output-step units never determine physical event times. Volumes, flows, densitie
 and target concentrations use `{unit,value}`; compositions use `{unit,values}`.
 Unknown fields and events beyond runtime are errors.
 
+A terminal state event stops the run before coincident or later operations.
+A zero-flow stop requires an active inlet of the same name.
+
+`semibatch` aliases `fed-batch`. A `flow` always uses solution volume.
+A `feed` defaults to `volume_basis: "solution"`, so its density includes
+the solutes. For older recipes that specify carrier volume before mixing,
+set `volume_basis: "carrier"` on the feed and use carrier density. Solute
+concentrations are per litre of the selected volume. Exclude the carrier
+from the solute list. Omitted density uses `carrier_density_kg_l`.
+
+`stock_to_target` tops up to a minimum. `target_concentration` specifies
+an exact target and rejects a decrease that addition cannot achieve.
+
 `target_concentration` is an idealized solute addition without added liquid
 volume and requires `working-volume`, even for zero dose. Use `stock_to_target`
 with stock composition/density, or a volume-defined feed, for physical additions.
@@ -209,13 +222,12 @@ by that ideal-control assumption. Use the energy-balanced modes to predict
 thermal excursions. General control schedules beyond the exposed native linear
 ramp and dynamic utility models remain separate parity work.
 
-Populate actual applicable `cp_liq` correlations in the **existing**
-`thermo.json`; the shipped isothermal examples intentionally leave them blank.
-Native coefficients use the native database's molar polynomial convention,
-not mass-specific Cp. Missing properties raise an error rather than acquiring
-fabricated values. Positive heat capacity and the liquid-phase property model's
-validity over the simulated range are scientific prerequisites. The native
-balance is `sum(m_i Cp_i) dT/dt = Q_biology + Q_utility + Q_flows`.
+Energy balances require `cp_liq` in the existing `thermo.json`. Use native
+molar polynomial coefficients valid throughout the simulated temperature range.
+The vessel liquid and each incoming liquid must have finite, positive mass-specific
+heat capacity at their respective temperatures. Missing correlations raise an error.
+Isothermal and prescribed-temperature runs do not require these properties.
+The native balance is `sum(m_i Cp_i) dT/dt = Q_biology + Q_utility + Q_flows`.
 The thermal holdup is the native liquid phase: auxiliary cell-count or dry-
 biomass bookkeeping states do not automatically add a separate heat capacity.
 The chosen liquid property model must represent the intended culture holdup.
@@ -272,11 +284,12 @@ auxiliary state. Providers must preserve the declared rate and validity contract
 ## 4. Predict measured fields
 
 A measurement declaration (for example
-`examples/bioreactors/ecoli_ye_fed_batch/inputs/observations.json`) names each
+`examples/bioreactors/ecoli_ye_fed_batch/reference/observations.json`) names each
 measured field, the phase species it measures, `quantity: "concentration"`, the
 reported unit (such as `g/L` or `mmol/L`), the source-file `time_key` and
 `value_key`, and `event_side`. At a scheduled event time the solution holds the
-state before and after the event; `pre` selects the first, `post` the second.
+state before and after the event. Choose `pre` or `post` by physical side.
+A post-event snapshot and restart cannot supply a missing pre-event value.
 
 ```python
 observations = read_observations(declaration, reference["measurements"])
@@ -427,7 +440,7 @@ still identifies unknown compositions before a strict-input solve.
 
 ### Carrier, feed and mixture densities
 
-`carrier_density_kg_l` describes the carrier. A feed's `density_kg_l` describes
+`carrier_density_kg_l` describes the carrier. A feed's `density` quantity describes
 that feed. Neither should be silently interpreted as a measured reactor mixture
 density. The optional `operation.density` makes the initial mixture contract
 explicit, without another input file:

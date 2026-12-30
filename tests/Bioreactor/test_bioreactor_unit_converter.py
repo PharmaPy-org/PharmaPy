@@ -19,6 +19,16 @@ EXAMPLES = Path(__file__).parents[2] / 'examples/bioreactors'
 # Real fixture construction and independent qualification helpers.
 
 
+@pytest.mark.parametrize('basis', [False, 0, [], '', {
+    'exchange': dict(amount_unit='mol', normalization='cell', time_unit='h',
+                     biomass_g_per_million_cells=True),
+    'growth': dict(amount_unit='1', normalization='none', time_unit='h')}])
+def test_invalid_pathway_basis_fails_at_construction(basis):
+    folder = EXAMPLES / 'generic_batch/inputs'
+    case, model = [read_input_json(folder/name) for name in ('case.json', 'mechanism.json')]
+    model['model']['pathways']['flux_basis'] = basis
+    with pytest.raises(ValueError, match='flux_basis|biomass_g_per_million_cells'):
+        build_bioreactor(canonical_input(case, model), thermo_path=folder/'thermo.json')
 
 
 def test_arrays_native_phase_properties_and_invalid_values():

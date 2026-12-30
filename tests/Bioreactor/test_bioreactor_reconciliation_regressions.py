@@ -508,8 +508,9 @@ def test_native_diagnostics_distinguish_internal_selection_from_reactor_changes(
     assembly = build_case((case, config, thermo))
     targets = {name: config['parameters']['rates'][name]
                for name in config['model']['kinetics']['kinetic_outputs']['exchange_fluxes']}
+    histories = assembly.solve()
     assembly.mechanism.last_solution = assembly.mechanism._solve(targets)
-    report = assembly.diagnostics([])
+    report = assembly.diagnostics(histories)
     assert report['optimization']['tie_break']['guarantee'] == 'unique-on-primary-face'
     assert report['tie_break_reactor_reactions'] == []
     assert report['optimization']['tie_break']['primary_objective_change'] == 0.

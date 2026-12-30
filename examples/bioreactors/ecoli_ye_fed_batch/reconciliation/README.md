@@ -1,9 +1,8 @@
 # E. Coli Yeast-Extract Fed-Batch Process — rate reconciliation
 
-This configuration transfers source experiments F10 and F11 into
-`rate-reconciled-culture`. The source coefficients, initial phase amounts, feeds,
-samples, base additions and solver settings are unchanged. The parent README
-records the original source processing corrections and biological limitations.
+The two illustrative runs use the direct example's inventory and schedule.
+For source replay, follow the parent README and select
+`EXAMPLE / 'reference/inputs/reconciliation'` as `INPUT_ROOT`.
 The outputs distinguish kinetic oxygen demand from accepted-flux oxygen demand.
 The latter reuses Equation 19 with accepted oxidative, acetate, yeast-fraction
 and maintenance extents. Internal formal mmol rates divide by 1000 to recover
@@ -13,16 +12,12 @@ No coefficients are fitted here. The original direct-kinetic regression referenc
 
 Run `workflow.ipynb` with Run All. It uses the same six forward-only steps and
 native `build_bioreactor -> assembly.solve -> SemiBatchReactor.solve_unit` path.
-Inputs are under `inputs/` and `inputs/F11/`; the unchanged parent
-`../inputs/thermo.json` is shared. Outputs are CSV trajectories and PNG/SVG figures.
+Each of `inputs/F10/` and `inputs/F11/` contains its own `mechanism.json` and
+`thermo.json`. Outputs are CSV trajectories and PNG/SVG figures.
 There are no notebook-local mechanisms or solvers.
 
 ## Input field guide: rate-reconciliation template
 
-Use `inputs/mechanism.json` for F10 or `inputs/F11/mechanism.json` for F11.
-Both share `../inputs/thermo.json`; do not duplicate or silently substitute its
-properties. These are literature-calibrated reproduction cases with experimental
-observations.
 See the [parent source and assumptions](../README.md#source-and-corrections).
 
 | Section | Category | What to configure |
@@ -38,7 +33,7 @@ See the [parent source and assumptions](../README.md#source-and-corrections).
 | `recipes` | Required for this model | Feed flows, base additions and sampling times/volumes. These are operating inputs, not adjustable fitting corrections. |
 | `model.pathways`, `transport`, `flux_time_unit`, blank cell-count fields | Optional | Retain the inactive empty/null slots. Do not replace intentional zero rates or the zero product mapping with blanks. |
 | `numerical` | Numerical | Solver, requested time grid, tolerances, maximum step and Jacobian settings. |
-| Shared `thermo.json` | Required for this model / optional properties | Preserve molecular-weight bookkeeping and liquid densities; unused thermal properties stay blank. |
+| `thermo.json` | Required for this model / optional properties | Preserve molecular-weight bookkeeping and liquid densities; unused thermal properties stay blank. |
 
 Reconciliation weights/scales, constraints and secondary selection policies can
 affect accepted fluxes. They remain model choices, not harmless solver controls.
@@ -109,7 +104,7 @@ was added.
   to roundoff.
 - Accepted-state target deviations below `2e-6` after scaling by `max(1, |target|)`;
   network balance residual below `2e-7` in declared coordinates.
-- Experimental RMSE changes by less than `2e-4 g/L` from the frozen direct model.
+- In optional source replay, experimental RMSE changes by less than `2e-4 g/L` from the frozen direct model.
   This tests preservation of prior agreement, not a new industry accuracy standard.
 - Equivalent physical units and existing cell-based reconciliation regressions pass.
 
@@ -120,25 +115,5 @@ BIOREACTOR_RECONCILIATION_OUTPUT=examples/bioreactors/ecoli_ye_fed_batch/reconci
 MPLBACKEND=Agg python -m pytest tests/Bioreactor/test_bioreactor_ecoli_reconciliation.py -q
 ```
 
-`outputs/assessment.json` records the comparison with the source observations
-and direct-model trajectories.
-
-## Reference-branch outcome (historical)
-
-The full reference branch reported both runs passing the frozen-model preservation criteria.
-These historical numbers are not verification of subsequent backend changes. Maximum concentration
-changes from the direct implementation are 1.72e-6 g/L (F10) and 1.08e-6 g/L (F11).
-All checked accepted-state targets are retained exactly, with maximum network
-balance residual 2.40e-13. Experimental RMSEs remain:
-
-| g/L | F10 | F11 |
-| --- | --- | --- |
-| Biomass | 1.79174 | 1.65165 |
-| Glucose | 1.87115 | 1.63870 |
-| Acetate | 0.10722 | 0.10170 |
-
-The two-run forward workflow took approximately 13.7 s including export. Tightened
-integration reduces the F10 independent error below 8e-7 g/L; maximum-step
-refinement also remains within the original acceptance gate. Rerun the command above for current assessment and comparison files. These
-generated files are excluded from Git. See the validation ladder for the
-tested contracts and source revisions.
+`outputs/assessment.json` records the comparison with direct-model trajectories.
+The optional source audit also checks measurement RMSE.

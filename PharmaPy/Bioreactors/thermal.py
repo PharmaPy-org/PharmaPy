@@ -16,7 +16,7 @@ from PharmaPy.ProcessControl_Refactored import SimpleTemperatureController, Cont
 from PharmaPy.DataClasses import StateKey
 from PharmaPy.Mechanisms import Mechanism
 from PharmaPy.MultiPhaseVessel import MultiPhaseVessel
-from PharmaPy.Phases_Refactored import LiquidPhase
+from PharmaPy.Phases_Refactored import BasePhase, LiquidPhase
 from PharmaPy.Utilities import CoolingWater
 from .culture import _evaluate, _validate_references
 from .BioreactorUnitConverter import BioreactorUnitConverter
@@ -52,6 +52,28 @@ def positive_temperature(value: float, name: str = "temperature_k") -> float:
     if not np.isfinite(temperature) or temperature <= 0.0:
         raise ValueError(f"{name} must be finite and positive")
     return temperature
+
+
+def check_heat_capacity(liquid: BasePhase, name: str = "non-isothermal liquid") -> None:
+    """Check a liquid at its own temperature before using its enthalpy.
+
+    Parameters
+    ----------
+    liquid : BasePhase
+        Native liquid phase or stream at its current composition and temperature [K].
+    name : str, optional
+        Liquid identified in the error message.
+
+    Raises
+    ------
+    ValueError
+        Mass-specific heat capacity [J/(kg K)] is nonfinite or nonpositive.
+    MissingPropertyError
+        A required heat-capacity correlation is absent.
+    """
+    capacity = float(liquid.getCp())  # [J/(kg K)]
+    if not np.isfinite(capacity) or capacity <= 0.0:
+        raise ValueError(f"{name} heat capacity must be finite and positive")
 
 
 # Use the existing native mechanism heat-generation hook.
@@ -101,9 +123,7 @@ class ThermalBiology(Mechanism):
         """
         temperature = positive_temperature(phase.temp)  # [K]
         if hasattr(self, "thermal_expression"):
-            capacity = float(phase.getCp())  # [J/(kg K)]
-            if not np.isfinite(capacity) or capacity <= 0.0:
-                raise ValueError("non-isothermal liquid heat capacity must be finite and positive")
+            check_heat_capacity(phase)
         return temperature
 
     def get_heat_generation(self, aux: Mapping, completed_state: Mapping, time: float) -> float:
@@ -158,14 +178,17 @@ def attach_utility(unit: MultiPhaseVessel, declaration: Optional[Mapping]) -> No
 
 
 def mixed_temperature(phase: LiquidPhase, initial_temperature: float, added_mass: np.ndarray,
-                      feed_temperature: float) -> float:
+                      feed_temperature: float, *, initial_mass: Optional[np.ndarray] = None) -> float:
     """Conserve sensible enthalpy across an instantaneous liquid addition.
 
     Parameters
     ----------
     phase : LiquidPhase
-        Liquid after adding mass, with unchanged temperature and native
-        ideal-mixture sensible enthalpies. No heat of mixing is assumed.
+        Native liquid with ideal-mixture sensible enthalpies. No heat of
+        mixing is assumed. Pass the post-addition phase if initial_mass is omitted.
+    initial_mass : ndarray, optional
+        Pre-addition species masses [kg] in phase order. Supply these to
+        check the mixture before committing the event to the vessel.
     added_mass : ndarray
         Species masses added by the event [kg].
     initial_temperature, feed_temperature : float
@@ -180,21 +203,25 @@ def mixed_temperature(phase: LiquidPhase, initial_temperature: float, added_mass
     Raises
     ------
     ValueError
-        The native mixed temperature is nonfinite or nonpositive.
+        The feed heat capacity or mixed temperature is nonfinite or nonpositive.
     RuntimeError
         The native Mixer enthalpy inversion does not converge.
     """
     added_total = float(np.sum(added_mass))  # [kg]
-    if added_total == 0.0 or initial_temperature == feed_temperature:
+    if added_total == 0.0:
         return initial_temperature
-    initial_mass = np.asarray(phase.mass_j) - added_mass  # [kg]
+    feed = LiquidPhase(phase.path_data, mass=added_total,
+                       mass_frac=added_mass / added_total,
+                       temp=feed_temperature, verbose=False)
+    check_heat_capacity(feed, "feed")
+    if initial_temperature == feed_temperature:
+        return initial_temperature
+    if initial_mass is None:
+        initial_mass = np.asarray(phase.mass_j) - added_mass  # [kg]
     initial_total = float(initial_mass.sum())  # [kg]
     charge = LiquidPhase(phase.path_data, mass=initial_total,
                          mass_frac=initial_mass / initial_total,
                          temp=initial_temperature, verbose=False)
-    feed = LiquidPhase(phase.path_data, mass=added_total,
-                       mass_frac=added_mass / added_total,
-                       temp=feed_temperature, verbose=False)
     mixer = Mixer()
     mixer.Inlets = [charge, feed]
     _, _, temperature = mixer.solve_unit()  # [K]
@@ -203,7 +230,9 @@ def mixed_temperature(phase: LiquidPhase, initial_temperature: float, added_mass
 
 # Translate the optional thermal declaration into native constructor settings.
 def thermal_options(operation: Mapping, definition: Mapping, phase: LiquidPhase,
-                    mechanism: ThermalBiology) -> tuple[dict, Optional[Mapping]]:
+                    mechanism: ThermalBiology, *,
+                    continuous_controller: type[ContinuousVesselController] = ContinuousVesselController
+                    ) -> tuple[dict, Optional[Mapping]]:
     """Translate optional thermal JSON into native reactor constructor options.
 
     Parameters
@@ -223,6 +252,8 @@ def thermal_options(operation: Mapping, definition: Mapping, phase: LiquidPhase,
         temperature follows native control semantics and does not evaluate Cp.
     mechanism : ThermalBiology
         Biological mechanism to receive the heat expression.
+    continuous_controller : type, optional
+        Native continuous profile controller or its fixed-step event adapter.
 
     Returns
     -------
@@ -270,7 +301,7 @@ def thermal_options(operation: Mapping, definition: Mapping, phase: LiquidPhase,
         if not np.isclose(phase.temp, initial, rtol=0.0,
                           atol=8.0 * np.finfo(float).eps * max(1.0, abs(initial))):
             raise ValueError("operation.temperature_k must match temperature_profile at time zero")
-        controller_type = (ContinuousVesselController if operation["mode"] == "continuous"
+        controller_type = (continuous_controller if operation["mode"] == "continuous"
                            else SimpleTemperatureController)
         return {"isothermal": False, "controller": controller_type(temperature)}, None
     if mode not in {"adiabatic", "heat-transfer"}:
@@ -280,9 +311,7 @@ def thermal_options(operation: Mapping, definition: Mapping, phase: LiquidPhase,
         required.add("heat_transfer")
     if set(thermal) != required:
         raise ValueError(f"thermal {mode} requires exactly {sorted(required)}")
-    capacity = float(phase.getCp())  # [J/(kg K)]
-    if not np.isfinite(capacity) or capacity <= 0.0:
-        raise ValueError("non-isothermal liquid heat capacity must be finite and positive")
+    check_heat_capacity(phase)
     expression = thermal["heat_generation_w"]
     if (not isinstance(expression, (int, float, Mapping)) or isinstance(expression, bool)
             or (isinstance(expression, (int, float)) and not np.isfinite(expression))):

@@ -4,6 +4,7 @@ This adapter stores only PharmaPy CalibrationRecord objects. Snapshot hashes
 are checked at replay; no alternative serialization or optimizer is introduced.
 """
 from collections.abc import Mapping
+from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
@@ -20,13 +21,16 @@ from PharmaPy.DataClasses import StateCollection
 
 
 # Snapshot identity and native fields.
-def snapshot_hash(value: Mapping) -> str:
+def snapshot_hash(value: Mapping, *, output_order: Optional[Sequence[str]] = None) -> str:
     """Hash a finite JSON snapshot independently of mapping key order.
 
     Parameters
     ----------
     value : Mapping
         Scientific input with declared units, unchanged from its source.
+    output_order : sequence of str, optional
+        Native species, reported rate or measurement order. Older records
+        without this metadata retain their stored mapping order.
 
     Returns
     -------
@@ -38,6 +42,8 @@ def snapshot_hash(value: Mapping) -> str:
     ValueError, TypeError
         The snapshot contains nonfinite numbers or non-JSON values.
     """
+    if output_order is not None:
+        value = {'output_order': list(output_order), 'snapshot': value}
     return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False,
                                     separators=(',', ':')).encode()).hexdigest()
 
@@ -79,7 +85,7 @@ def native_fields(unit: object, histories: Sequence, experiment: str) -> list[Fi
     return result
 
 
-def validate_snapshots(record: CalibrationRecord) -> None:
+def _validated_observations(record: CalibrationRecord) -> Experiment:
     """Check replay input identity and declared parameter coverage before solving.
 
     Parameters
@@ -87,10 +93,15 @@ def validate_snapshots(record: CalibrationRecord) -> None:
     record : CalibrationRecord
         Native forward record with one experiment and input snapshots in kwargs.
 
+    Returns
+    -------
+    Experiment
+        Reconstructed measurements in declared units with sample times [s].
+
     Raises
     ------
     ValueError
-        Snapshot hashes, parameter coverage or prediction grids disagree.
+        Snapshots, observations, parameter coverage or prediction grids disagree.
     """
     if len(record.experiments) != 1:
         raise ValueError('forward replay requires exactly one recorded experiment')
@@ -100,18 +111,53 @@ def validate_snapshots(record: CalibrationRecord) -> None:
     snapshots = experiment.kwargs
     sources = {source.name: source for source in record.sources}
     for name in ('case', 'thermo', 'declaration', 'source_data'):
-        if name not in sources or sources[name].sha256 != snapshot_hash(snapshots[name]):
+        order = snapshots.get('output_order', {}).get(name)
+        if name not in snapshots or name not in sources or sources[name].sha256 != snapshot_hash(
+                snapshots[name], output_order=order):
             raise ValueError(f'input snapshot hash mismatch: {name}')
     parameters = _parameters(snapshots['case']['parameters'])  # [parameter-specific units]
     actual = {item.name: item.seed for item in record.parameters}  # [parameter-specific units]
     if parameters != actual:
         raise ValueError('record parameters must cover every input parameter with its declared seed')
+    declaration = dict(snapshots['declaration'])
+    channels = snapshots.get('output_order', {}).get('declaration')
+    if channels is not None:
+        declaration['fields'] = {name: declaration['fields'][name] for name in channels}
+    observations = read_observations(declaration, snapshots['source_data'])
+    if experiment.measurements.keys() != observations.measurements.keys():
+        raise ValueError('recorded observations differ from source channels')
+    for name, expected in observations.measurements.items():
+        stored = experiment.measurements[name]
+        # Replay is a lossless transformation, so no fitting tolerance applies.
+        if (stored.units != expected.units or stored.basis != expected.basis
+                or stored.x_units != expected.x_units or stored.event_side != expected.event_side
+                or not np.array_equal(stored.x, expected.x)
+                or not np.array_equal(stored.values, expected.values)
+                or not np.array_equal(stored.uncertainty, expected.uncertainty)):
+            raise ValueError(f'recorded observations differ from source for {name}')
     for field in record.fields:
         if field.identity.kind != 'measurement_prediction':
             continue
         measurement = experiment.measurements[field.name]
         if not np.array_equal(field.x, measurement.x) or field.values.shape != measurement.values.shape:
             raise ValueError('prediction grid and shape must match the native observation')
+    return observations
+
+
+def validate_snapshots(record: CalibrationRecord) -> None:
+    """Check a forward record without writing inputs or running the model.
+
+    Parameters
+    ----------
+    record : CalibrationRecord
+        Unfitted native record with source observations and replay inputs.
+
+    Raises
+    ------
+    ValueError
+        Inputs, parameters, observations or prediction grids disagree.
+    """
+    _validated_observations(record)
 
 
 # Example orchestration uses the shared record objects directly.
@@ -154,7 +200,11 @@ def forward_record(name: str, case: Mapping, thermo: Mapping, declaration: Mappi
     observations = read_observations(declaration, source_data)
     snapshots = dict(case=dict(case), thermo=dict(thermo),
                      declaration=dict(declaration), source_data=dict(source_data))
-    experiment = Experiment(observations.measurements, kwargs=snapshots)
+    order = {'thermo': list(thermo), 'declaration': list(observations.measurements)}
+    rates = case.get('model', {}).get('kinetics', {}).get('reported_rates')
+    if rates:
+        order['case'] = list(rates)
+    experiment = Experiment(observations.measurements, kwargs=dict(snapshots, output_order=order))
     values = _parameters(case['parameters'])  # [parameter-specific units]
     if set(values) != set(parameter_metadata):
         raise ValueError('metadata must cover every input parameter')
@@ -172,7 +222,8 @@ def forward_record(name: str, case: Mapping, thermo: Mapping, declaration: Mappi
                 ('basis', 'bounds_status', 'source') if key in metadata)))
     sharing = provenance['sharing_conditions']
     sources = [DataSource(key, provenance['origin'] if key == 'source_data' else 'unknown',
-                          sharing, sha256=snapshot_hash(value), role='replay snapshot',
+                          sharing, role='replay snapshot',
+                          sha256=snapshot_hash(value, output_order=order.get(key)),
                           description=('Original observations' if key == 'source_data' else
                                        'Caller-supplied replay configuration; origin not independently classified'))
                for key, value in snapshots.items()]
@@ -226,13 +277,19 @@ def replay_forward(record: CalibrationRecord, directory: Path, *, predict: bool 
         Snapshot identity fails, the destination contains a conflicting
         thermo.json, or the native process input is invalid.
     """
-    validate_snapshots(record)
+    observations = _validated_observations(record)
     experiment = next(iter(record.experiments.values()))
     inputs = experiment.kwargs
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     thermo_path = directory / 'thermo.json'
-    thermo = inputs['thermo']
+    # JSON formatters can sort keys. Only the recorded column sequence is authoritative.
+    order = inputs.get('output_order', {})
+    thermo = {name: inputs['thermo'][name] for name in order.get('thermo', inputs['thermo'])}
+    case = deepcopy(inputs['case'])
+    if 'case' in order:
+        kinetics = case['model']['kinetics']
+        kinetics['reported_rates'] = {name: kinetics['reported_rates'][name] for name in order['case']}
     payload = json.dumps(thermo, allow_nan=False)
     try:
         with thermo_path.open('x') as stream:
@@ -245,9 +302,8 @@ def replay_forward(record: CalibrationRecord, directory: Path, *, predict: bool 
         # Native mass columns follow species order. Property order is immaterial.
         if snapshot_hash(existing) != snapshot_hash(thermo) or list(existing) != list(thermo):
             raise ValueError('Existing thermo.json differs in content or species order')
-    assembly = build_bioreactor(inputs['case'], thermo_path=thermo_path)
-    observations = read_observations(inputs['declaration'], inputs['source_data'])
+    assembly = build_bioreactor(case, thermo_path=thermo_path)
     histories = assembly.solve(report_times=sampling_times(observations) if predict else None)
-    predictions = (predict_measurements(assembly, histories, inputs['declaration'], observations)
+    predictions = (predict_measurements(assembly, histories, observations.kwargs['declaration'], observations)
                    if predict else None)
     return assembly, histories, predictions

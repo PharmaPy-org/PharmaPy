@@ -12,7 +12,6 @@ Each forward run uses two files. The generic batch keeps both in `inputs/`.
 
 `build_bioreactor` constructs a native batch, semi-batch or continuous reactor.
 `assembly.solve()` runs it through `solve_unit`. No calibration file is required.
-The yeast-extract workbooks use one mechanism per run and share the property file.
 See the [configuration guide](../../doc/online_docs/bioreactors/USER_GUIDE.md)
 and [input templates](../../doc/online_docs/bioreactors/templates/README.md).
 

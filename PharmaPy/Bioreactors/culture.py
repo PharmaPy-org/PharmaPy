@@ -6,6 +6,7 @@ from types import MappingProxyType
 
 import numpy as np
 
+from PharmaPy.Metabolic.pathways import _identifier_tuple
 from .input_format import _finite_number
 
 
@@ -40,10 +41,14 @@ def _flatten(values, prefix=""):
         if isinstance(value, dict):
             result.update(_flatten(value, name))
         elif isinstance(value, (list, tuple)):
+            if not all(_finite_number(item) for item in value):
+                raise ValueError(f"{name} requires finite real numbers")
             result.update(
                 {f"{name}.{i}": float(item) for i, item in enumerate(value)}
             )
         else:
+            if not _finite_number(value):
+                raise ValueError(f"{name} requires a finite real number")
             result[name] = float(value)  # [per-entry declared units]
     return result
 
@@ -124,15 +129,16 @@ class CultureModelDefinition:
         object.__setattr__(self, "flux_basis", MappingProxyType({
             key: MappingProxyType(dict(value)) for key, value in (self.flux_basis or {}).items()
         }))
-        species = tuple(map(str, self.extracellular_species))
-        internal = tuple(map(str, self.internal_reactions))
+        species = _identifier_tuple(self.extracellular_species, 'extracellular species')
+        internal = _identifier_tuple(self.internal_reactions, 'internal reactions')
         if not species or len(species) != len(set(species)):
             raise ValueError("extracellular species must be nonempty and unique")
         if not internal or len(internal) != len(set(internal)):
             raise ValueError("internal reactions must be nonempty and unique")
         rules = tuple(MappingProxyType(dict(item)) for item in self.rule_graph)
         identifiers = [item.get("identifier") for item in rules]
-        if any(not item for item in identifiers) or len(identifiers) != len(set(identifiers)):
+        _identifier_tuple(identifiers, 'rule identifiers')
+        if len(identifiers) != len(set(identifiers)):
             raise ValueError("rule identifiers must be nonempty and unique")
         object.__setattr__(self, "extracellular_species", species)
         object.__setattr__(self, "internal_reactions", internal)
@@ -197,14 +203,14 @@ class CultureModelDefinition:
             _validate_graph(self)
             return
         bound = self.reconciliation_relative_bound  # [-]
-        if bound is None or not np.isfinite(bound) or bound < 0.5:
+        if not _finite_number(bound) or bound < 0.5:
             raise ValueError(
                 "reconciliation_relative_bound must be explicitly supplied "
                 "as a finite value of at least 0.5"
             )
         object.__setattr__(self, "reconciliation_relative_bound", float(bound))
         increment = self.reconciliation_bound_increment
-        if increment is None or not np.isfinite(increment) or increment <= 0.0:
+        if not _finite_number(increment) or increment <= 0.0:
             raise ValueError(
                 "reconciliation_bound_increment must be explicitly supplied "
                 "as a finite positive value"
@@ -374,6 +380,13 @@ def _validate_graph(definition, outputs=None):
     for rule in definition.rule_graph:
         if not isinstance(rule, Mapping) or set(rule) != {"identifier", "expression"}:
             raise ValueError("rules require only identifier and expression")
+        name = rule['identifier']
+        if not isinstance(name, str) or not name.strip() or name in available:
+            raise ValueError("rule identifiers must be unique nonempty strings")
+        for field, values in (('parameter', definition.parameters), ('constant', definition.constants)):
+            missing = _references(rule['expression'], field) - values.keys()
+            if missing:
+                raise ValueError(f"unknown {field} names {sorted(missing)}")
         if _references(rule['expression'], 'source_rate'):
             raise ValueError('source_rate requires the thermal source mapping')
         if _references(rule['expression'], 'accepted_flux'):
@@ -421,7 +434,8 @@ def _evaluate(expr, values, definition, state, conditions, accepted_fluxes=None)
     Raises
     ------
     ValueError
-        The operator is unsupported, or accepted fluxes are referenced before
+        The operator is unsupported, a Monod half-saturation constant is not
+        finite and positive, or accepted fluxes are referenced before
         reconciliation.
 
     Notes
@@ -430,7 +444,7 @@ def _evaluate(expr, values, definition, state, conditions, accepted_fluxes=None)
     negative concentration does not create negative uptake. ``quadratic``
     evaluates ``a x^2 + b x + c`` with ``args = (a, b, c, x)``.
     """
-    if isinstance(expr, (int, float)):
+    if _finite_number(expr):
         return float(expr)
     if set(expr) == {"ref"}:
         return values[expr["ref"]]
@@ -467,6 +481,8 @@ def _evaluate(expr, values, definition, state, conditions, accepted_fluxes=None)
     if op == "subtract":
         return args[0] - args[1]
     if op == "divide":
+        if args[1] == 0.:
+            raise ValueError('rule graph division by zero')
         return args[0] / args[1]
     if op == "negate":
         return -args[0]
@@ -478,7 +494,16 @@ def _evaluate(expr, values, definition, state, conditions, accepted_fluxes=None)
         return min(args)
     if op == "monod":
         concentration = max(args[0], 0.0)  # [concentration unit shared by both Monod operands]
-        return concentration / (args[1] + concentration)
+        half_saturation = args[1]  # [same concentration unit as substrate]
+        if not np.isfinite(args[0]):
+            raise ValueError('Monod substrate must be finite')
+        if not _finite_number(half_saturation) or half_saturation <= 0.:
+            raise ValueError('Monod half-saturation must be finite and positive')
+        # Divide by the larger operand before adding to avoid overflow.
+        if concentration > half_saturation:
+            return 1. / (1. + half_saturation / concentration)
+        ratio = concentration / half_saturation  # [-]
+        return ratio / (1. + ratio)
     if op == "quadratic":
         return args[0] * args[3] ** 2 + args[1] * args[3] + args[2]
     raise ValueError(f"unsupported kinetic operator {op!r}")
