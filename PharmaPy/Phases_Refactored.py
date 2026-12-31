@@ -562,7 +562,8 @@ class BasePhase(ThermoPhysicalManager):
         ----------
         value : array-like
             Species molar concentrations [mol/L], shape ``(num_species,)`` or
-            ``(num_points, num_species)``.
+            ``(num_points, num_species)``. Liquid phases with an active density
+            override accept 1D ``(num_species,)`` input only.
 
         Raises
         ------
@@ -631,7 +632,8 @@ class BasePhase(ThermoPhysicalManager):
         ----------
         value : array-like
             Species mass concentrations [kg/m**3], shape ``(num_species,)`` or
-            ``(num_points, num_species)``.
+            ``(num_points, num_species)``. Liquid phases with an active density
+            override accept 1D ``(num_species,)`` input only.
 
         Raises
         ------
