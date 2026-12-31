@@ -309,6 +309,13 @@ def test_continuation_after_coincident_terminal_event(backend, mode):
     assert second[-1].mass_j_liquid0[-1].sum() == pytest.approx(expected_final_mass, rel=0., abs=MASS_ATOL)
     assert len(assembly.unit.inlet_connections) == 0
 
+    assembly.reset()
+    assembly.time_grid = np.array([0., end_time_s])  # [s]
+    assembly.solve()
+    assert assembly.unit.stopped_by_event is True
+    assembly.reset()
+    assert assembly.unit.stopped_by_event is False
+
 
 @pytest.mark.integration
 def test_adjacent_windows_do_not_double_apply_boundary_event():
