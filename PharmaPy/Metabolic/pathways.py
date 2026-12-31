@@ -585,6 +585,30 @@ def _squared_norm_gradient(z: np.ndarray) -> np.ndarray:
     return 2.0 * z
 
 
+def _monod_rate(concentration: float, half: float, maximum: float = 1.) -> float:
+    """Evaluate maximum S / (K + S) without overflowing the sum or product.
+
+    Parameters
+    ----------
+    concentration, half : float
+        Nonnegative S and positive K on the same concentration basis.
+    maximum : float, optional
+        Limiting rate [declared rate unit], or unity for the saturation fraction [-].
+
+    Returns
+    -------
+    float
+        Rate in the units of maximum, zero at depletion.
+    """
+    if concentration <= 0.:
+        return 0.
+    ratio = float(half) / float(concentration)  # [-]
+    if np.isfinite(ratio):
+        return maximum / (1. + ratio)
+    # K/S overflow implies S < 1 and K + S rounds to K.
+    return maximum * concentration / half
+
+
 # Solve the configured primary problem and qualify secondary choices.
 class ConfiguredPathwayModel:
     """Solve an arbitrary input-declared pathway LP without biological identities.
@@ -659,12 +683,7 @@ class ConfiguredPathwayModel:
             half = parameters[rule["half_saturation_parameter"]]  # [mol/m3]
             if concentration <= self.depletion_tolerance:
                 return 0.0
-            # Normalize before adding so equal large inputs still give half capacity.
-            ratio = half / concentration  # [-]
-            if np.isfinite(ratio):
-                return maximum / (1. + ratio)
-            # Here concentration < 1 and adding it to half cannot affect rounding.
-            return maximum * concentration / half
+            return _monod_rate(concentration, half, maximum)
         if biomass <= 0.0:
             raise ValueError("transfer-cap uptake requires positive biomass concentration.")
         mass_transfer = parameters[rule["mass_transfer_parameter"]]  # [1/declared flux time unit]

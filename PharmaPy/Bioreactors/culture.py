@@ -2,17 +2,19 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from math import exp, isfinite
 from types import MappingProxyType
 
 import numpy as np
 
-from PharmaPy.Metabolic.pathways import _identifier_tuple
+from PharmaPy.Metabolic.pathways import _identifier_tuple, _monod_rate
 from .input_format import _finite_number
 
 
 # Operand counts follow the formulas in _evaluate. Reductions need at least one term.
 _OPERANDS = {'negate': 1, 'exp': 1, 'subtract': 2, 'divide': 2, 'monod': 2,
-             'greater-select': 3, 'quadratic': 4}
+             'saturating-uptake': 3,
+             'greater-select': 3, 'quadratic': 4, 'exponential-saturation': 3}
 _REDUCTIONS = {'add', 'multiply', 'minimum', 'maximum'}
 _LEAVES = {'ref', 'parameter', 'constant', 'concentration', 'state', 'condition', 'accepted_flux',
            'source_rate'}
@@ -447,7 +449,8 @@ def _evaluate(expr, values, definition, state, conditions, accepted_fluxes=None)
     Notes
     -----
     ``monod`` evaluates ``max(S, 0) / (K + max(S, 0))`` [-], so a roundoff-
-    negative concentration does not create negative uptake. ``quadratic``
+    negative concentration does not create negative uptake. ``saturating-uptake``
+    includes the maximum rate as its third operand. ``quadratic``
     evaluates ``a x^2 + b x + c`` with ``args = (a, b, c, x)``.
     """
     if _finite_number(expr):
@@ -492,24 +495,38 @@ def _evaluate(expr, values, definition, state, conditions, accepted_fluxes=None)
         return args[0] / args[1]
     if op == "negate":
         return -args[0]
+    if op == "exponential-saturation":
+        concentration, reference, theta = args  # [matching concentration units, theta dimensionless]
+        # At depletion, replay can undershoot zero by roundoff. Only the
+        # identity multiplier is independent of this feature. Keep the state intact.
+        if theta == 0. and isfinite(reference) and reference > 0.:
+            if -np.finfo(float).eps * reference <= concentration <= 0.:
+                return 1.
+        if not all(map(isfinite, args)) or concentration < 0. or reference <= 0.:
+            raise ValueError("correction requires a finite nonnegative input and positive reference")
+        # Equivalent form avoids overflow of x + K at large finite concentrations.
+        total = float(concentration) + float(reference)  # [declared concentration]
+        fraction = concentration / total if isfinite(total) else 1. / (1. + reference / concentration)  # [-]
+        try:
+            multiplier = exp(theta * fraction)  # [-]
+        except OverflowError as error:
+            raise ValueError("correction multiplier exceeds floating-point range") from error
+        if multiplier == 0.:
+            raise ValueError("correction multiplier underflowed to zero")
+        return multiplier
     if op == "exp":
         return float(np.exp(args[0]))
     if op == "maximum":
         return max(args)
     if op == "minimum":
         return min(args)
-    if op == "monod":
-        concentration = max(args[0], 0.0)  # [concentration unit shared by both Monod operands]
+    if op in ("monod", "saturating-uptake"):
         half_saturation = args[1]  # [same concentration unit as substrate]
         if not np.isfinite(args[0]):
             raise ValueError('Monod substrate must be finite')
         if not _finite_number(half_saturation) or half_saturation <= 0.:
             raise ValueError('Monod half-saturation must be finite and positive')
-        # Divide by the larger operand before adding to avoid overflow.
-        if concentration > half_saturation:
-            return 1. / (1. + half_saturation / concentration)
-        ratio = concentration / half_saturation  # [-]
-        return ratio / (1. + ratio)
+        return _monod_rate(*args)
     if op == "quadratic":
         return args[0] * args[3] ** 2 + args[1] * args[3] + args[2]
     raise ValueError(f"unsupported kinetic operator {op!r}")
