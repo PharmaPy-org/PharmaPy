@@ -7,6 +7,7 @@ ordinary native ``solve_unit`` calls.
 """
 
 from operator import itemgetter
+from functools import partial
 import json
 from copy import deepcopy
 from collections.abc import Mapping
@@ -23,7 +24,7 @@ from PharmaPy.ProcessControl_Refactored import DefaultContinuousVesselVolume
 from PharmaPy.Reactors_Refactored import BatchReactor, SemiBatchReactor, ContinuousReactor
 from PharmaPy.Streams_Refactored import LiquidStream
 
-from .mechanisms import ConfiguredRates, WorkingVolume, DeclaredStreamDensity
+from .mechanisms import ConfiguredRates, PathwayMetabolism, WorkingVolume, DeclaredStreamDensity
 from .input_format import _finite_number, _numeric_vector, normalize_forward_inputs
 from .numerical import inventory_limits
 from .construction_checks import consistent_quantity, density_contract, reaction_contract
@@ -37,6 +38,55 @@ _REACTORS = {
     "fed-batch": SemiBatchReactor,
     "semibatch": SemiBatchReactor,
 }
+
+
+class _ConstrainedScipyBackend(ScipyBackend):
+    """Differentiate on the feasible face of a stationary exhausted pool."""
+
+    def controlled_jacobian(self, num_states):
+        """Use native differences tangential to binding inventory constraints.
+
+        Parameters
+        ----------
+        num_states : int
+            Number of packed states.
+
+        Returns
+        -------
+        callable or None
+            Jacobian [state_i/(state_j s)] when controlled differences are enabled.
+        """
+        jacobian = super().controlled_jacobian(num_states)
+        if jacobian is None:
+            return None
+        return partial(self._face_jacobian, jacobian)
+
+    def _face_jacobian(self, jacobian, time, states):
+        """Remove normal probes that switch a depleted pool to a finite sink.
+
+        Parameters
+        ----------
+        jacobian : callable
+            Native controlled differences.
+        time : float
+            Solver time [s].
+        states : ndarray
+            Packed native inventories and auxiliary states [state units].
+
+        Returns
+        -------
+        ndarray
+            Tangential Jacobian [state_i/(state_j s)]. Neither the residual
+            nor the depletion events are modified. Refill remains unrestricted.
+        """
+        matrix = jacobian(time, states)
+        empty = [j for j in self._material_columns if states[j] == 0. and matrix[j, j] < 0.]
+        if empty:
+            rates = self._rhs(time, states)  # [state units/s]
+            for j in empty:
+                if rates[j] == 0.:
+                    matrix[:, j] = 0.
+        return matrix
 
 
 # Fixed steps evaluate outlet flow on the grid without adaptive root finding.
@@ -262,6 +312,51 @@ def _phase(thermo_path, mass_kg, species_amounts, amount_scale, carrier_species,
     return phase
 
 
+def _pathway_mechanism(definition, phase, operation, conditions):
+    """Build a ``PathwayMetabolism`` mechanism from normalized inputs.
+
+    Parameters
+    ----------
+    definition : Mapping
+        Normalized pathway mechanism declaration.
+    phase : LiquidPhase
+        Native phase whose solutes must equal the pathway states.
+    operation : Mapping
+        Case operation section; supplies ``carrier_species``.
+    conditions : Mapping[str, float]
+        Declared operating conditions.
+
+    Returns
+    -------
+    PathwayMetabolism
+        Configured mechanism.
+
+    Raises
+    ------
+    ValueError
+        States do not match the phase, transport is incomplete, or the flux
+        time unit is missing.
+    """
+    model = dict(definition["model"])
+    flux_basis = model.pop('flux_basis', None)
+    rule_graph = model.pop('rule_graph', ())
+    constants = model.pop('constants', {})
+    state = definition["state"]
+    phase_species = set(phase.name_species) - {operation["carrier_species"]}
+    if set(model["state_ids"]) != phase_species:
+        raise ValueError("pathway state_ids must exactly match phase solutes")
+    transport = definition.get("transport")
+    transfers = () if transport is None else (transport,)
+    flux_unit = definition.get("flux_time_unit")
+    if flux_unit is None:
+        raise ValueError("pathway mechanism must explicitly declare flux_time_unit")
+    mechanism = PathwayMetabolism(
+        model, state["biomass_kg"], flux_time_unit=flux_unit,
+        mass_transfer=transfers, flux_basis=flux_basis,
+        rate_provider=definition.get('rate_provider'), rule_graph=rule_graph,
+        constants=constants, conditions=conditions,
+    )
+    return mechanism
 
 
 
@@ -294,7 +389,7 @@ def _time_grid(operation, numerics):
     return grid
 
 
-def _integrator(numerics):
+def _integrator(numerics, *, pathway: bool = False):
     """Build the native integrator selected in the case numerics.
 
     Parameters
@@ -309,6 +404,8 @@ def _integrator(numerics):
         [state units].
         Optional ``inventory_acceptance`` declares named absolute error budgets
         with units, validated against compiled state metadata before solving.
+    pathway : bool, optional
+        Use the constrained Jacobian for a pathway flux model.
 
     Returns
     -------
@@ -363,7 +460,8 @@ def _integrator(numerics):
         method = numerics.get("method", "BDF")
         if method not in ("BDF", "Radau", "LSODA", "RK45", "RK23", "DOP853"):
             raise ValueError("scipy method must be BDF, Radau, LSODA, RK45, RK23 or DOP853")
-        return ScipyBackend(options, method=method, inventory_boundaries=True)
+        backend_type = _ConstrainedScipyBackend if pathway else ScipyBackend
+        return backend_type(options, method=method, inventory_boundaries=True)
     raise ValueError(f"unsupported native bioreactor backend {backend!r}")
 
 
@@ -845,6 +943,8 @@ class NativeBioreactorAssembly:
         if flow < 0.:
             raise ValueError('inlet flow must be nonnegative')
         name = event.get('inlet', 'inlet')
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError('inlet identifier must be a nonempty string')
         if flow == 0.:
             if name not in self._inlets:
                 raise ValueError(f"cannot stop unknown inlet {name!r}")
@@ -1233,7 +1333,22 @@ def build_bioreactor(case: Mapping, definition: Optional[Mapping] = None,
     state = definition["state"]
     carrier_species = str(operation["carrier_species"])
     mechanism_name = definition["mechanism"]
-    if mechanism_name == 'configured-kinetics':
+    if mechanism_name == "pathway-lp":
+        _require_keys(
+            definition,
+            {"mechanism", "transport", "flux_time_unit", "model", "recipes",
+             "state"},
+            "pathway mechanism input",
+            {'rate_provider'},
+        )
+        if not consistent_quantity(BioreactorUnitConverter.convert(state['liquid_volume_m3'], 'm3', 'L'),
+                                   initial_volume_l):
+            raise ValueError("pathway state volume disagrees with case initial_volume")
+        phase = _phase(
+            thermo_path, mass_kg, state["species_mol"], None,
+            carrier_species, temperature_k, amount_unit="mol",
+        )
+    elif mechanism_name == 'configured-kinetics':
         _require_keys(definition, {'mechanism', 'model', 'parameters', 'recipes', 'state'},
                       'configured kinetic input', {'rate_provider'})
         _require_keys(definition['model'], {'rule_graph', 'species_mass_rates', 'rate_unit'},
@@ -1246,11 +1361,16 @@ def build_bioreactor(case: Mapping, definition: Optional[Mapping] = None,
     density_mechanism, density_report = density_contract(operation, phase)
     conservation_report = reaction_contract(operation.get('conservation'), phase)
     conditions = dict(case["biology"]["conditions"])
-    mechanism = ConfiguredRates(phase, definition['model'], definition['parameters'], conditions,
-                                rate_provider=definition.get('rate_provider'))
+    if mechanism_name == "pathway-lp":
+        mechanism = _pathway_mechanism(definition, phase, operation, conditions)
+    elif mechanism_name == 'configured-kinetics':
+        mechanism = ConfiguredRates(phase, definition['model'], definition['parameters'], conditions,
+                                    rate_provider=definition.get('rate_provider'))
     policy = operation.get("volume_policy", "native")
     if policy not in {"native", "working-volume"}:
         raise ValueError("volume_policy must be native or working-volume")
+    if isinstance(mechanism, PathwayMetabolism) and policy != "working-volume":
+        raise ValueError("auxiliary population/product inventories require volume_policy=working-volume")
     mechanisms = [mechanism]
     if density_mechanism is not None:
         mechanisms.append(density_mechanism)
@@ -1259,7 +1379,7 @@ def build_bioreactor(case: Mapping, definition: Optional[Mapping] = None,
         mechanisms.append(WorkingVolume(phase, initial_volume_m3, allow_outlets=mode == "continuous"))
     native_volume_l = BioreactorUnitConverter.convert(phase.vol, 'm3', 'L')  # [L], before overrides
     phase.mechanisms = mechanisms
-    integrator = _integrator(case["numerics"])
+    integrator = _integrator(case["numerics"], pathway=isinstance(mechanism, PathwayMetabolism))
     controller = None
     if mode == 'continuous' and isinstance(integrator, FixedStepBackend):
         controller = _FixedStepVolumeControl()

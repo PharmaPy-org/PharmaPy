@@ -15,6 +15,7 @@ from numbers import Real
 import numpy as np
 
 
+
 # Centralize declared mass, molar, population, time, and rate-basis conversions.
 def _numbers(value):
     """Read a scalar or array without coercing Boolean measurements.
@@ -50,7 +51,19 @@ class BioreactorUnitConverter:
     ``CELLS`` to [cell]. Every factor is an exact SI prefix or calendar
     definition.
 
-    Additional mechanism-specific rate mappings are introduced with their mechanisms.
+    Parameters
+    ----------
+    flux_time_unit : str, optional
+        Pathway LP flux time unit, ``'1/s'``, ``'1/min'``, ``'1/h'`` or
+        ``'1/day'``.
+    flux_basis : Mapping, optional
+        Pathway ``exchange`` and ``growth`` basis declarations.
+
+    Raises
+    ------
+    ValueError
+        A time unit or basis declaration is unsupported or
+        inconsistent.
     """
 
     TIME = {"s": 1., "min": 60., "h": 3600., "day": 86400.}  # [s per declared time unit]
@@ -59,6 +72,49 @@ class BioreactorUnitConverter:
     MOLAR = {"mol": 1., "mmol": 1e-3, "umol": 1e-6, "nmol": 1e-9, "pmol": 1e-12, "fmol": 1e-15}  # [mol per declared amount unit]
     CELLS = {"cell": 1., "10^6 cell": 1e6}  # [cell per declared population unit]
 
+    def __init__(self, *, flux_time_unit=None, flux_basis=None):
+        """Compile the declared flux basis for one mechanism.
+
+        Parameters
+        ----------
+        flux_time_unit : str, optional
+            Pathway flux time unit, such as ``'1/h'``.
+        flux_basis : Mapping, optional
+            Pathway ``exchange`` and ``growth`` basis declarations.
+
+        Raises
+        ------
+        ValueError
+            The time unit or flux basis is unsupported or inconsistent.
+
+        Notes
+        -----
+        For a pathway mechanism, ``per_second`` [1/s per flux time unit] and
+        ``exchange_scale`` [mol/(kgDW time) per flux unit] are set.
+        """
+        if flux_time_unit is not None:
+            if flux_time_unit not in {'1/' + unit for unit in self.TIME}:
+                raise ValueError("pathway flux_time_unit must use s, min, h, or day")
+            self.per_second = 1. / self.TIME[flux_time_unit[2:]]  # [1/s per (1/declared time unit)]
+            self.exchange_scale = 1.  # [mol/(kgDW time) per flux unit]
+            if flux_basis is not None and not isinstance(flux_basis, Mapping):
+                raise ValueError('pathway flux_basis must be a mapping')
+            self.flux_basis = {} if flux_basis is None else dict(flux_basis)
+            if self.flux_basis:
+                if set(self.flux_basis) != {'exchange', 'growth'}:
+                    raise ValueError('pathway flux_basis requires exchange and growth')
+                exchange, growth = self.flux_basis['exchange'], self.flux_basis['growth']
+                for declaration in (exchange, growth):
+                    if not isinstance(declaration, Mapping) or declaration.get('time_unit') != flux_time_unit[2:]:
+                        raise ValueError('pathway bases must agree with flux_time_unit')
+                factor, _ = self.rate_basis(exchange, normalization='kgDW', time_unit=flux_time_unit[2:])  # [target rate unit / declared rate unit; unit label]
+                if exchange['amount_unit'] not in self.MOLAR:
+                    raise ValueError('pathway exchanges require molecular amount units')
+                self.exchange_scale = factor * self.MOLAR[exchange['amount_unit']]  # [mol/(kgDW time) per flux unit]
+                if not np.isfinite(self.exchange_scale) or self.exchange_scale <= 0.:
+                    raise ValueError('exchange basis conversion must be finite and positive')
+                if growth != dict(amount_unit='1', normalization='none', time_unit=flux_time_unit[2:]):
+                    raise ValueError('pathway growth must be specific growth in the declared time unit')
 
     # Read and validate declared input units.
     @classmethod
@@ -84,8 +140,13 @@ class BioreactorUnitConverter:
         """
         from .input_format import normalize_forward_inputs
         case = dict(case) if isinstance(case, Mapping) else json.loads(Path(case).read_text())
-        normalize_forward_inputs(case, mechanism)
-        return cls()
+        _, mechanism = normalize_forward_inputs(case, mechanism)
+        if mechanism['mechanism'] == 'pathway-lp':
+            return cls(flux_time_unit=mechanism['flux_time_unit'],
+                       flux_basis=mechanism['model'].get('flux_basis'))
+        if mechanism['mechanism'] == 'configured-kinetics':
+            return cls()
+        raise ValueError("unsupported biological mechanism")
 
     # Convert physical source rates and declared rate quantities.
     @classmethod
@@ -289,7 +350,10 @@ class BioreactorUnitConverter:
         """
         if value is None:
             raise ValueError(f"conversion requires {name}")
-        value = _numbers(value)  # [property unit specified by name]
+        try:
+            value = _numbers(value)  # [property unit specified by name]
+        except ValueError as error:
+            raise ValueError(f'{name} requires real numbers') from error
         if not np.isfinite(value).all() or np.any(value <= 0.):
             raise ValueError(f"{name} must be finite and positive")
         if scalar:
