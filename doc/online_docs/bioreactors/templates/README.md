@@ -47,8 +47,10 @@ before solving; its compatibility default is false.
 `stock_to_target` calculates stock volume and dilution under the declared constant
 density. The older `feed` event retains its carrier-volume convention, and
 `target_concentration` retains its solute-only convention. See the guide for units
-and complete event records. `operation.temperature_k` sets the isothermal liquid
-temperature; null keeps the native 298.15 K default.
+and complete event records. `operation.temperature_k` sets the initial liquid
+temperature. Null keeps the native 298.15 K default. Operation is isothermal by
+default. See the [user guide](../USER_GUIDE.md) for optional `operation.thermal`
+modes and heat-capacity requirements.
 
 For rate reconciliation, optional `model.kinetics.flux_basis` replaces opaque
 source-conversion factors with exchange, growth and product declarations. Each

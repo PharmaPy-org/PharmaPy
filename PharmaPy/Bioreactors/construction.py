@@ -16,12 +16,13 @@ from pathlib import Path
 from typing import Optional, Union
 
 import numpy as np
+from numpy.typing import ArrayLike
 
 from PharmaPy.DataClasses import IntraPhaseProcess, PhaseRef
 from PharmaPy.IntegratorBackends import AssimuloBackend, FixedStepBackend, ScipyBackend
 from PharmaPy.Metabolic import MetabolicNetworkDefinition
 from PharmaPy.Phases_Refactored import LiquidPhase
-from PharmaPy.ProcessControl_Refactored import DefaultContinuousVesselVolume
+from PharmaPy.ProcessControl_Refactored import ContinuousVesselController, DefaultContinuousVesselVolume
 from PharmaPy.Reactors_Refactored import BatchReactor, SemiBatchReactor, ContinuousReactor
 from PharmaPy.Streams_Refactored import LiquidStream
 
@@ -32,6 +33,8 @@ from .culture import _validate_references
 from .rate_providers import RuleGraphRateProvider
 from .construction_checks import consistent_quantity, density_contract, reaction_contract
 from .BioreactorUnitConverter import BioreactorUnitConverter
+from .thermal import (attach_utility, check_heat_capacity, mixed_temperature,
+                      positive_temperature, thermal_options)
 
 
 _TIME_FACTORS = BioreactorUnitConverter.TIME  # [s per declared time unit]
@@ -174,6 +177,10 @@ class _FixedStepVolumeControl(DefaultContinuousVesselVolume):
         """
         return [event for event in super().get_events(unit)
                 if event.terminal or event.name != 'outlet_flow_sign']
+
+
+class _FixedStepProfileControl(ContinuousVesselController, _FixedStepVolumeControl):
+    """Keep native temperature and level control with the same fixed-step event filter."""
 
 
 # Validate declarations and convert only explicitly declared physical units.
@@ -662,10 +669,10 @@ def _normalize_event(event, phase):
     """
     fields = {
         'sample': ({'volume'}, set()),
-        'feed': ({'volume', 'concentrations'}, {'composition', 'volume_basis', 'density'}),
-        'flow': ({'volume_flow'}, {'inlet', 'concentrations', 'density', 'composition'}),
+        'feed': ({'volume', 'concentrations'}, {'composition', 'volume_basis', 'density', 'temperature_k'}),
+        'flow': ({'volume_flow'}, {'inlet', 'concentrations', 'density', 'composition', 'temperature_k'}),
         'stock_to_target': ({'concentrations', 'target_species', 'target_concentration'},
-                            {'composition', 'density'}),
+                            {'composition', 'density', 'temperature_k'}),
         'target_concentration': ({'target_species', 'target_concentration'}, set()),
     }
     if not isinstance(event, Mapping) or event.get('event_type') not in fields:
@@ -759,7 +766,9 @@ def _feed_composition(event):
 
 
 
-def _apply_material_event(phase, event, carrier_density_kg_l, carrier_species):
+def _apply_material_event(phase: LiquidPhase, event: Mapping,
+                          carrier_density_kg_l: float, carrier_species: str,
+                          nonisothermal: bool = False) -> None:
     """Apply one scheduled feed, sample or target addition to the phase.
 
     Parameters
@@ -773,12 +782,16 @@ def _apply_material_event(phase, event, carrier_density_kg_l, carrier_species):
         Carrier density [kg/L], unless the event declares ``density_kg_l``.
     carrier_species : str
         Solvent species name.
+    nonisothermal : bool, optional
+        Conserve sensible enthalpy for additions when True. Default False
+        preserves historical isothermal event handling.
 
     Raises
     ------
     ValueError
         The event is unsupported or malformed, a quantity is invalid, or an
-        addition is inconsistent with the declared density.
+        addition is inconsistent with the declared density, or the incoming
+        liquid has invalid heat capacity during energy accounting.
 
     Notes
     -----
@@ -794,7 +807,10 @@ def _apply_material_event(phase, event, carrier_density_kg_l, carrier_species):
     carrier_density_kg_l = float(event.get("density_kg_l", carrier_density_kg_l))  # [kg/L]
     if not np.isfinite(carrier_density_kg_l) or carrier_density_kg_l <= 0.:
         raise ValueError("feed density_kg_l must be finite and positive")
-    mass = np.asarray(phase.mass_j, dtype=float).copy()
+    initial_mass = np.asarray(phase.mass_j, dtype=float).copy()  # [kg]
+    initial_temperature = float(phase.temp)  # [K]
+    feed_temperature = positive_temperature(event.get("temperature_k", initial_temperature))  # [K]
+    mass = initial_mass.copy()  # [kg]
     volume_increment_l = 0.  # [L]
     names = tuple(phase.name_species)
     event_type = event["event_type"]
@@ -813,7 +829,7 @@ def _apply_material_event(phase, event, carrier_density_kg_l, carrier_species):
         _require_keys(
             event, {"time", "event_type", "volume_l", "concentrations_mmol_l"},
             "feed event",
-            optional={"composition", "volume_basis", "density_kg_l"},
+            optional={"composition", "volume_basis", "density_kg_l", "temperature_k"},
         )
         volume_l = float(event["volume_l"])  # [L]
         if not np.isfinite(volume_l) or volume_l < 0.0:
@@ -850,7 +866,7 @@ def _apply_material_event(phase, event, carrier_density_kg_l, carrier_species):
             event, {"time", "event_type", "concentrations_mmol_l",
                     "target_species", "target_concentration_mmol_l"},
             "stock-to-target event",
-            optional={"composition", "density_kg_l"},
+            optional={"composition", "density_kg_l", "temperature_k"},
         )
         concentrations = event["concentrations_mmol_l"]  # [mmol/L]
         if set(concentrations) - (set(names) - {carrier_species}):
@@ -920,9 +936,16 @@ def _apply_material_event(phase, event, carrier_density_kg_l, carrier_species):
         if not consistent_quantity(float(trial.vol), float(expected_volume),
                                    operations=phase.num_species + 8):
             raise ValueError("addition density disagrees with native additive volume; supply consistent properties or select working-volume")
+    # Validate the incoming liquid and solve the mixing balance before adding it.
+    temperature = None
+    if nonisothermal and event_type != "sample":
+        temperature = mixed_temperature(phase, initial_temperature, mass - initial_mass,
+                                        feed_temperature, initial_mass=initial_mass)  # [K]
     if volume is not None:
         volume.set_volume(volume.get_volume() + volume_increment_m3)
     phase.updatePhase(mass_j=mass)
+    if temperature is not None:
+        phase.updatePhase(temp=temperature)
 
 
 
@@ -1033,25 +1056,27 @@ class NativeBioreactorAssembly:
         self._reset_required = False
         self._applied_endpoint_time = None  # [s]
 
-    def _set_inlet(self, event):
+    def _set_inlet(self, event: Mapping) -> None:
         """Start, change or stop one continuous inlet flow.
 
         Parameters
         ----------
         event : Mapping
             ``flow`` event with ``volume_l_h`` [L/h] and optional ``inlet`` name,
-            ``concentrations_mmol_l`` [mmol/L], ``density_kg_l`` [kg/L] and
-            ``composition``.
+            ``concentrations_mmol_l`` [mmol/L], ``density_kg_l`` [kg/L],
+            ``composition`` and ``temperature_k`` [K]. An omitted temperature
+            uses the liquid temperature when the flow event is applied.
 
         Raises
         ------
         ValueError
             The reactor does not support continuous inlets, the flow is negative, the inlet name is
             invalid, solutes are unknown, or the composition exceeds the declared
-            density or disagrees with the native volume.
+            density, disagrees with the native volume, or has invalid heat
+            capacity during energy accounting.
         """
         _require_keys(event, {'time', 'event_type', 'volume_l_h'}, 'flow event',
-                      {'inlet', 'concentrations_mmol_l', 'density_kg_l', 'composition'})
+                      {'inlet', 'concentrations_mmol_l', 'density_kg_l', 'composition', 'temperature_k'})
         if not isinstance(self.unit, (SemiBatchReactor, ContinuousReactor)):
             raise ValueError('continuous feed requires fed-batch or continuous operation')
         flow = BioreactorUnitConverter.convert(event['volume_l_h'], 'L/h', 'm3/s')  # [m3/s]
@@ -1078,7 +1103,8 @@ class NativeBioreactorAssembly:
                 raise ValueError('invalid inlet concentrations or solution density')
             conc[names.index(self.carrier_species)] = density - conc.sum()  # [kg/m3]
             stream = LiquidStream(self.thermo_path, mass_flow=density*flow,
-                                  mass_frac=conc/density, temp=self.phase.temp)
+                                  mass_frac=conc/density,
+                                  temp=positive_temperature(event.get("temperature_k", self.phase.temp)))
             if (self.phase.get_mechanism(DeclaredStreamDensity) is not None
                     or self.phase.get_mechanism(WorkingVolume) is not None):
                 stream.mechanisms = [DeclaredStreamDensity(density)]
@@ -1086,6 +1112,8 @@ class NativeBioreactorAssembly:
                     and not consistent_quantity(float(stream.vol_flow), float(flow),
                                                 operations=self.phase.num_species + 8)):
                 raise ValueError('inlet density disagrees with native volume; supply consistent properties or select working-volume')
+            if self.unit.has_energy_balance:
+                check_heat_capacity(stream, "feed")
             self._inlets[name] = (stream, flow)
         self.unit.inlet_connections = []
         if self._inlets:
@@ -1196,7 +1224,8 @@ class NativeBioreactorAssembly:
             self._set_inlet(event)
         else:
             _apply_material_event(self.phase, event, self.carrier_density_kg_l,
-                                  self.carrier_species)
+                                  self.carrier_species, nonisothermal=self.unit.has_energy_balance)
+            self.mechanism.thermal_temperature(self.phase)
 
     def diagnostics(self, histories: tuple, *, depletion_tolerance_mmol: float = 1e-9) -> dict:
         """Inspect saved inventories; no additional reactor solves or rate changes.
@@ -1308,7 +1337,8 @@ class NativeBioreactorAssembly:
         result.event_side = side
         return result
 
-    def solve(self, *, verbose: bool = False, report_times=None) -> tuple:
+    def solve(self, *, verbose: bool = False,
+              report_times: Optional[ArrayLike] = None) -> tuple:
         """Execute scheduled operations between native reactor solves.
 
         Parameters
@@ -1333,7 +1363,7 @@ class NativeBioreactorAssembly:
             Complete inputs are required and an addition has unknown
             composition, an operation is infeasible, or report times are invalid.
         RuntimeError
-            A previous scheduled solve failed. Call ``reset()`` before retrying.
+            A previous solve failed. Call ``reset()`` before retrying.
 
         Notes
         -----
@@ -1349,7 +1379,7 @@ class NativeBioreactorAssembly:
         if self.unit.result is not None and self.time_grid[0] != self.unit.elapsed_time:
             raise RuntimeError("Continue from the last endpoint or call reset() before replaying.")
         if self._reset_required:
-            raise RuntimeError("Incomplete scheduled solve. Call reset() before retrying.")
+            raise RuntimeError("Incomplete solve. Call reset() before retrying.")
         audit = self.input_audit()
         if self.require_complete_inputs and audit["incomplete_additions"]:
             raise ValueError("complete feed compositions are required; unknown or unspecified additions remain")
@@ -1369,13 +1399,6 @@ class NativeBioreactorAssembly:
             # The previous window already applied its terminal events.
             scheduled = [(time, event) for time, event in scheduled if time > initial_time]
         final_time = float(time_grid[-1])  # [s]
-        if not scheduled:
-            self.unit.solve_unit(time_grid=time_grid, verbose=verbose)
-            self._applied_endpoint_time = (  # [s]
-                None if self.unit.stopped_by_event or self.unit.elapsed_time < final_time
-                else final_time
-            )
-            return (self.unit.result,)
         boundaries = sorted({initial_time, final_time,  # [s]
                              *(time for time, _ in scheduled)})
         # A snapshot or partial event sequence can update native state before
@@ -1392,6 +1415,8 @@ class NativeBioreactorAssembly:
             grid = np.r_[start, time_grid[  # [s]
                 (time_grid > start) & (time_grid < end)], end]
             self.unit.solve_unit(time_grid=grid, verbose=verbose)
+            # A final integration step has no subsequent RHS evaluation.
+            self.mechanism.thermal_temperature(self.phase)
             histories.append(self.unit.result)
             if self.unit.stopped_by_event or self.unit.elapsed_time < end:
                 self._reset_required = False
@@ -1438,7 +1463,10 @@ def build_bioreactor(case: Mapping, definition: Optional[Mapping] = None,
     Notes
     -----
     The default temperature 298.15 K is used only when ``temperature_k`` is
-    absent; reactors are built isothermal.
+    absent. Omitted ``operation.thermal`` preserves isothermal operation;
+    explicit adiabatic or heat-transfer modes use the native energy balance.
+    Prescribed-temperature mode uses the native temperature controller instead
+    of integrating that balance, including the native continuous level control.
     Combined inputs use ``build_bioreactor(document, thermo_path=path)``.
     Separate case/mechanism documents must be migrated to the combined schema;
     no runtime legacy translation is performed.
@@ -1452,7 +1480,7 @@ def build_bioreactor(case: Mapping, definition: Optional[Mapping] = None,
         case["operation"],
         {"carrier_density_kg_l", "carrier_species", "initial_mass_kg",
          "initial_volume", "mode", "runtime"},
-        "operation", optional={"temperature_k", "volume_policy", "density", "conservation", "material_limiter"},
+        "operation", optional={"temperature_k", "volume_policy", "density", "conservation", "material_limiter", "thermal"},
     )
     _require_keys(case["recipe"], {"name"}, "recipe", {"require_complete_inputs", "time_unit"})
     complete = case["recipe"].get("require_complete_inputs", False)
@@ -1532,7 +1560,7 @@ def build_bioreactor(case: Mapping, definition: Optional[Mapping] = None,
         provider = mechanism.uptake_provider if pathway else mechanism.rate_provider
         if isinstance(provider, RuleGraphRateProvider):
             graph = provider.definition
-            states = {"volume_l"}
+            states = {"volume_l", "temperature_k"}
             if pathway:
                 states.add("biomass_kg")
             for rule in graph.rule_graph:
@@ -1554,12 +1582,16 @@ def build_bioreactor(case: Mapping, definition: Optional[Mapping] = None,
     phase.mechanisms = mechanisms
     integrator = _integrator(case["numerics"], reconciled=isinstance(mechanism, RateReconciledCulture),
                              pathway=isinstance(mechanism, PathwayMetabolism))
-    controller = None
-    if mode == 'continuous' and isinstance(integrator, FixedStepBackend):
-        controller = _FixedStepVolumeControl()
-    unit = _REACTORS[mode](integrator=integrator, controller=controller,
-                           isothermal=True, limiter_policy=operation.get("material_limiter", "smooth"))
+    fixed_level = mode == 'continuous' and isinstance(integrator, FixedStepBackend)
+    thermal_kwargs, utility = thermal_options(
+        operation, definition, phase, mechanism,
+        continuous_controller=_FixedStepProfileControl if fixed_level else ContinuousVesselController)
+    if fixed_level and 'controller' not in thermal_kwargs:
+        thermal_kwargs['controller'] = _FixedStepVolumeControl()
+    unit = _REACTORS[mode](integrator=integrator,
+                           limiter_policy=operation.get("material_limiter", "smooth"), **thermal_kwargs)
     unit.Phases = phase
+    attach_utility(unit, utility)
     if mode == 'continuous':
         # Only requesting metabolic mechanisms receive signed outlet rates.
         mechanism.requires_outlet_rates = bool(getattr(mechanism, 'requires_inlet_rates', False))
@@ -1599,6 +1631,10 @@ def build_bioreactor(case: Mapping, definition: Optional[Mapping] = None,
             if (event['volume_l_h'] > 0. and policy == 'native' and density_mechanism is not None
                     and not consistent_quantity(event_density, density_mechanism.density)):
                 raise ValueError('inlet density disagrees with native volume')
+        if "temperature_k" in event:
+            if event["event_type"] not in {"flow", "feed", "stock_to_target"}:
+                raise ValueError("event temperature_k applies only to physical feeds")
+            positive_temperature(event["temperature_k"])
     time_unit = case['recipe'].get('time_unit')
     if time_unit is not None and time_unit not in _TIME_FACTORS:
         raise ValueError('unsupported recipe time_unit')
@@ -1633,8 +1669,8 @@ def build_bioreactor(case: Mapping, definition: Optional[Mapping] = None,
             'native_initial_volume_l': native_volume_l,  # [L]
             'temperature_k': temperature_k,
             'material_limiter': unit.limiter_policy,
-            'thermal_mode': 'isothermal',
-            'defaulted': [name for name in ('temperature_k', 'volume_policy', 'density')
+            'thermal_mode': (operation.get('thermal') or {}).get('mode', 'isothermal'),
+            'defaulted': [name for name in ('temperature_k', 'thermal', 'volume_policy', 'density')
                           if operation.get(name) is None],
             'conservation': conservation_report,
             'mechanism_conservation': mechanism.audit_conservation(),
