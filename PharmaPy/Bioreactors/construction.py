@@ -19,12 +19,13 @@ import numpy as np
 
 from PharmaPy.DataClasses import IntraPhaseProcess, PhaseRef
 from PharmaPy.IntegratorBackends import AssimuloBackend, FixedStepBackend, ScipyBackend
+from PharmaPy.Metabolic import MetabolicNetworkDefinition
 from PharmaPy.Phases_Refactored import LiquidPhase
 from PharmaPy.ProcessControl_Refactored import DefaultContinuousVesselVolume
 from PharmaPy.Reactors_Refactored import BatchReactor, SemiBatchReactor, ContinuousReactor
 from PharmaPy.Streams_Refactored import LiquidStream
 
-from .mechanisms import ConfiguredRates, PathwayMetabolism, WorkingVolume, DeclaredStreamDensity
+from .mechanisms import ConfiguredRates, PathwayMetabolism, RateReconciledCulture, WorkingVolume, DeclaredStreamDensity
 from .input_format import _finite_number, _numeric_vector, normalize_forward_inputs
 from .numerical import inventory_limits
 from .construction_checks import consistent_quantity, density_contract, reaction_contract
@@ -40,6 +41,7 @@ _REACTORS = {
 }
 
 
+# Continue the incoming balance to the native terminal event.
 class _ConstrainedScipyBackend(ScipyBackend):
     """Differentiate on the feasible face of a stationary exhausted pool."""
 
@@ -87,6 +89,68 @@ class _ConstrainedScipyBackend(ScipyBackend):
                 if rates[j] == 0.:
                     matrix[:, j] = 0.
         return matrix
+
+
+class _ReconciledScipyBackend(_ConstrainedScipyBackend):
+    """Keep the incoming inventory branch until SciPy locates a depletion root."""
+
+    _depleting = ()
+
+    def _solve_segment(self, unit, start, end, initial, grid, options,
+                       rearm_at_tol: Optional[set] = None):
+        """Track the positive material columns with native depletion events.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel
+            Compiled vessel.
+        start, end : float
+            Segment endpoints [s].
+        initial : ndarray
+            Packed initial values [native state units].
+        grid : ndarray or None
+            Requested output times [s].
+        options : dict
+            Native solver tolerances and step controls.
+        rearm_at_tol : set of int, optional
+            Material columns that rearm at full tolerance after depletion.
+
+        Returns
+        -------
+        tuple
+            Native solution and event functions.
+        """
+        self._depleting = [i for i in self._material_columns if initial[i] > 0.]
+        try:
+            return super()._solve_segment(
+                unit, start, end, initial, grid, options, rearm_at_tol=rearm_at_tol)
+        finally:
+            self._depleting = ()
+
+    def _scipy_rates(self, unit, time: float, states: np.ndarray) -> np.ndarray:
+        """Evaluate the positive-side limit for trial crossings only.
+
+        Parameters
+        ----------
+        unit : MultiPhaseVessel
+            Compiled vessel.
+        time : float
+            Trial time [s].
+        states : ndarray
+            Signed trial vector [native state units].
+
+        Returns
+        -------
+        ndarray
+            Coupled rates [native state units/s].
+        """
+        crossing = [i for i in self._depleting if states[i] <= 0.]
+        if crossing:
+            # A normal positive float survives the mass-to-amount conversion.
+            # Root finding and accepted inventories retain the signed vector.
+            states = states.copy()
+            states[crossing] = np.finfo(float).tiny  # [kg]
+        return super()._scipy_rates(unit, time, states)
 
 
 # Fixed steps evaluate outlet flow on the grid without adaptive root finding.
@@ -359,6 +423,51 @@ def _pathway_mechanism(definition, phase, operation, conditions):
     return mechanism
 
 
+def _reconciled_mechanism(definition, conditions):
+    """Build a ``RateReconciledCulture`` mechanism from normalized inputs.
+
+    Parameters
+    ----------
+    definition : Mapping
+        Normalized rate-reconciled declaration.
+    conditions : Mapping[str, float]
+        Declared operating conditions; each must lie within its declared
+        ``condition_bounds``.
+
+    Returns
+    -------
+    RateReconciledCulture
+        Configured mechanism.
+
+    Raises
+    ------
+    ValueError
+        A bounded condition is missing, nonfinite or outside its bounds.
+    """
+    model = dict(definition["model"])
+    model["parameters"] = definition["parameters"]
+    state = definition["state"]
+    network = MetabolicNetworkDefinition.from_mapping(definition["network"])
+    for name, limits in model.get("condition_bounds", {}).items():
+        if name not in conditions:
+            raise ValueError(f"required operating condition {name!r} is absent")
+        value = float(conditions[name])  # [declared operating-condition unit]
+        lower, upper = map(float, limits)  # [declared operating-condition unit]
+        if not np.isfinite(value) or not lower <= value <= upper:
+            raise ValueError(
+                f"operating condition {name!r} lies outside its declared bounds"
+            )
+    required_state = ({'biomass_kg': state['biomass_kg'], 'product_g': state['product_g']}
+                      if state.get('biomass_kg') is not None else {
+        "viable_cells_million": state["viable_cells_million"],
+        "dead_cells_million": state["dead_cells_million"],
+        "product_g": state["product_g"],
+        "ivcd_million_cell_day_per_ml": state["integral"],
+    })
+    return RateReconciledCulture(
+        model, network, required_state, conditions=conditions,
+        rate_provider=definition["rate_provider"],
+    )
 
 
 # Keep numerical grids and backend choices separate from physical operations.
@@ -389,7 +498,7 @@ def _time_grid(operation, numerics):
     return grid
 
 
-def _integrator(numerics, *, pathway: bool = False):
+def _integrator(numerics, *, reconciled: bool = False, pathway: bool = False):
     """Build the native integrator selected in the case numerics.
 
     Parameters
@@ -404,6 +513,8 @@ def _integrator(numerics, *, pathway: bool = False):
         [state units].
         Optional ``inventory_acceptance`` declares named absolute error budgets
         with units, validated against compiled state metadata before solving.
+    reconciled : bool
+        Use the positive-side rate limit during SciPy depletion root searches.
     pathway : bool, optional
         Use the constrained Jacobian for a pathway flux model.
 
@@ -460,7 +571,9 @@ def _integrator(numerics, *, pathway: bool = False):
         method = numerics.get("method", "BDF")
         if method not in ("BDF", "Radau", "LSODA", "RK45", "RK23", "DOP853"):
             raise ValueError("scipy method must be BDF, Radau, LSODA, RK45, RK23 or DOP853")
-        backend_type = _ConstrainedScipyBackend if pathway else ScipyBackend
+        backend_type = _ReconciledScipyBackend if reconciled else ScipyBackend
+        if pathway:
+            backend_type = _ConstrainedScipyBackend
         return backend_type(options, method=method, inventory_boundaries=True)
     raise ValueError(f"unsupported native bioreactor backend {backend!r}")
 
@@ -1100,8 +1213,9 @@ class NativeBioreactorAssembly:
         Returns
         -------
         dict
-            Input audit, conservation audit, volume basis and first depletion
-            of each species, plus optimization diagnostics when available.
+            Input audit, conservation audit, last optimization diagnostics, volume
+            basis, first depletion of each species, and, for rate-reconciled
+            cultures, population rates and structural dependency hints.
 
         Raises
         ------
@@ -1138,6 +1252,33 @@ class NativeBioreactorAssembly:
         report['volume_basis'] = ('Working volume: declared inlet flows and scheduled material operations.'
                                   if self.phase.get_mechanism(WorkingVolume) is not None else
                                   'Native phase mass and density; biological state inventories are separate.')
+        if isinstance(self.mechanism, RateReconciledCulture):
+            network = self.mechanism.network
+            outputs = self.mechanism.definition.kinetic_outputs
+            report['population_rates'] = self.mechanism.last_population_rates
+            report['population_rates_scope'] = 'Last rate evaluation only, not a trajectory-wide audit.'
+            provider = self.mechanism.last_provider_result
+            report['kinetics_validity'] = (None if provider is None else dict(
+                provider=provider.provider_id, inside_validity_domain=provider.inside_validity_domain))
+            mapped = {item['reaction'] for item in self.mechanism.definition.exchange_mappings}
+            mapped.update((self.mechanism.definition.product_mapping['reaction'],
+                           outputs.get('growth_reaction')))
+            report['tie_break_reactor_reactions'] = ([] if solution is None or solution.tie_break is None else
+                [name for name in solution.tie_break['changed_reactions'] if name in mapped])
+            for name, item in depleted.items():
+                exchanges = [mapping["reaction"] for mapping in self.mechanism.definition.exchange_mappings
+                             if mapping["species"] == name]
+                metabolites = {metabolite for reaction in network.reactions
+                               if reaction.reaction_id in exchanges
+                               for metabolite in reaction.stoichiometry}
+                item["mapped_exchanges"] = exchanges
+                item["potential_consuming_reactions"] = [
+                    reaction.reaction_id for reaction in network.reactions
+                    if reaction.reaction_id not in network.exchange_reaction_ids
+                    and any((coefficient < 0. and reaction.upper_bound > 0.)
+                            or (coefficient > 0. and reaction.lower_bound < 0.)
+                            for metabolite, coefficient in reaction.stoichiometry.items()
+                            if metabolite in metabolites)]
         report["depletions"] = list(depleted.values())
         report["depletion_scope"] = (
             "First recorded depletion after a positive inventory; times have output-grid resolution. "
@@ -1348,6 +1489,19 @@ def build_bioreactor(case: Mapping, definition: Optional[Mapping] = None,
             thermo_path, mass_kg, state["species_mol"], None,
             carrier_species, temperature_k, amount_unit="mol",
         )
+    elif mechanism_name == "rate-reconciled-culture":
+        _require_keys(
+            definition,
+            {"mechanism", "model", "network", "parameters", "rate_provider",
+             "recipes", "state"},
+            "rate-reconciled mechanism input",
+        )
+        if not consistent_quantity(float(state["volume_l"]), initial_volume_l):
+            raise ValueError("culture state volume disagrees with case initial_volume")
+        phase = _phase(
+            thermo_path, mass_kg, state["species_mmol"], None,
+            carrier_species, temperature_k, amount_unit="mmol",
+        )
     elif mechanism_name == 'configured-kinetics':
         _require_keys(definition, {'mechanism', 'model', 'parameters', 'recipes', 'state'},
                       'configured kinetic input', {'rate_provider'})
@@ -1366,10 +1520,13 @@ def build_bioreactor(case: Mapping, definition: Optional[Mapping] = None,
     elif mechanism_name == 'configured-kinetics':
         mechanism = ConfiguredRates(phase, definition['model'], definition['parameters'], conditions,
                                     rate_provider=definition.get('rate_provider'))
+    else:
+        mechanism = _reconciled_mechanism(definition, conditions)
+        mechanism.owning_phase = phase
     policy = operation.get("volume_policy", "native")
     if policy not in {"native", "working-volume"}:
         raise ValueError("volume_policy must be native or working-volume")
-    if isinstance(mechanism, PathwayMetabolism) and policy != "working-volume":
+    if isinstance(mechanism, (PathwayMetabolism, RateReconciledCulture)) and policy != "working-volume":
         raise ValueError("auxiliary population/product inventories require volume_policy=working-volume")
     mechanisms = [mechanism]
     if density_mechanism is not None:
@@ -1379,7 +1536,8 @@ def build_bioreactor(case: Mapping, definition: Optional[Mapping] = None,
         mechanisms.append(WorkingVolume(phase, initial_volume_m3, allow_outlets=mode == "continuous"))
     native_volume_l = BioreactorUnitConverter.convert(phase.vol, 'm3', 'L')  # [L], before overrides
     phase.mechanisms = mechanisms
-    integrator = _integrator(case["numerics"], pathway=isinstance(mechanism, PathwayMetabolism))
+    integrator = _integrator(case["numerics"], reconciled=isinstance(mechanism, RateReconciledCulture),
+                             pathway=isinstance(mechanism, PathwayMetabolism))
     controller = None
     if mode == 'continuous' and isinstance(integrator, FixedStepBackend):
         controller = _FixedStepVolumeControl()

@@ -6,6 +6,7 @@ from types import MappingProxyType
 
 import numpy as np
 
+from PharmaPy.Metabolic.pathways import _identifier_tuple
 from .input_format import _finite_number
 
 
@@ -16,7 +17,218 @@ _REDUCTIONS = {'add', 'multiply', 'minimum', 'maximum'}
 _LEAVES = {'ref', 'parameter', 'constant', 'concentration', 'state', 'condition', 'accepted_flux'}
 
 
+# Flatten configured parameter groups without changing their values.
+def _flatten(values, prefix=""):
+    """Flatten nested parameter or constant groups into dotted scalar names.
+
+    Parameters
+    ----------
+    values : Mapping
+        Nested mapping of numbers, lists of numbers, or further mappings.
+    prefix : str, optional
+        Name prefix for this level. Default ``''``.
+
+    Returns
+    -------
+    dict[str, float]
+        Scalars keyed by dotted path, such as ``'rates.mu_max'`` or
+        ``'yields.0'``. Units are those declared by the input.
+    """
+    result = {}
+    for key, value in dict(values).items():
+        name = f"{prefix}.{key}" if prefix else str(key)
+        if isinstance(value, dict):
+            result.update(_flatten(value, name))
+        elif isinstance(value, (list, tuple)):
+            if not all(_finite_number(item) for item in value):
+                raise ValueError(f"{name} requires finite real numbers")
+            result.update(
+                {f"{name}.{i}": float(item) for i, item in enumerate(value)}
+            )
+        else:
+            if not _finite_number(value):
+                raise ValueError(f"{name} requires a finite real number")
+            result[name] = float(value)  # [per-entry declared units]
+    return result
+
+
 # Declare ordered biological inputs and the live-state snapshot contract.
+@dataclass(frozen=True)
+class CultureModelDefinition:
+    """Declare species-independent kinetics, reconciliation, and rate mappings.
+
+    All biological identities, coefficients and units come from the input; the
+    class only validates structure and freezes the declaration.
+
+    Attributes
+    ----------
+    extracellular_species : tuple of str
+        Reactor species visible to the kinetics.
+    internal_reactions : tuple of str
+        Network reactions regularized by the reconciliation objective.
+    rule_graph : tuple of Mapping
+        Ordered kinetic rules (``identifier``, ``expression``).
+    kinetic_outputs : Mapping
+        Rule names for ``growth`` and ``death`` [1/day] and ``exchange_fluxes``
+        (reaction -> rule).
+    exchange_mappings, degradation_mappings : tuple of Mapping
+        Species-to-reaction coefficients [-] and first-order degradation rules
+        [1/day].
+    product_mapping : Mapping
+        Product reaction and its molecular or carbon mass [g/mol] or [g/C-mol].
+    constants, parameters : Mapping[str, float]
+        Flattened named values in their declared units.
+    reconciliation_relative_bound, reconciliation_bound_increment : float
+        Maximum relative target interval and search increment [-]; required for
+        the ``relative-regularized`` policy.
+    reconciliation_policy : str
+        ``'relative-regularized'``, ``'unweighted'`` or ``'unit-scaled'``.
+
+    Raises
+    ------
+    ValueError
+        Identifiers are empty or repeated, corrections or the policy are
+        malformed, or the graph references undeclared rules.
+    """
+
+    extracellular_species: tuple
+    internal_reactions: tuple
+    rule_graph: tuple
+    kinetic_outputs: dict
+    exchange_mappings: tuple
+    degradation_mappings: tuple
+    product_mapping: dict
+    constants: dict
+    parameters: dict
+    normalization_exclusions: tuple = ()
+    condition_bounds: dict = None
+    reconciliation_relative_bound: float = None  # [-]
+    reconciliation_bound_increment: float = None  # [-]
+    problem_name: str = "configured rate-reconciled culture"
+    parameter_corrections: dict = None
+    untargeted_exchanges: tuple = ()
+    flux_basis: dict = None
+    reconciliation_policy: str = "relative-regularized"
+    reconciliation_scaling: dict = None
+
+    def __post_init__(self):
+        """Validate and freeze the declaration.
+
+        Raises
+        ------
+        ValueError
+            Species, reactions or rule identifiers are empty or repeated; a parameter
+            correction is unknown or malformed; untargeted exchanges are invalid;
+            the reconciliation policy or its bounds are invalid; or the rule graph
+            contains forward references or misses a kinetic output.
+        """
+        object.__setattr__(self, "flux_basis", MappingProxyType({
+            key: MappingProxyType(dict(value)) for key, value in (self.flux_basis or {}).items()
+        }))
+        species = _identifier_tuple(self.extracellular_species, 'extracellular species')
+        internal = _identifier_tuple(self.internal_reactions, 'internal reactions')
+        if not species or len(species) != len(set(species)):
+            raise ValueError("extracellular species must be nonempty and unique")
+        if not internal or len(internal) != len(set(internal)):
+            raise ValueError("internal reactions must be nonempty and unique")
+        rules = tuple(MappingProxyType(dict(item)) for item in self.rule_graph)
+        identifiers = [item.get("identifier") for item in rules]
+        _identifier_tuple(identifiers, 'rule identifiers')
+        if len(identifiers) != len(set(identifiers)):
+            raise ValueError("rule identifiers must be nonempty and unique")
+        object.__setattr__(self, "extracellular_species", species)
+        object.__setattr__(self, "internal_reactions", internal)
+        object.__setattr__(self, "rule_graph", rules)
+        object.__setattr__(self, "kinetic_outputs", MappingProxyType(dict(self.kinetic_outputs)))
+        object.__setattr__(
+            self,
+            "exchange_mappings",
+            tuple(MappingProxyType(dict(item)) for item in self.exchange_mappings),
+        )
+        object.__setattr__(
+            self,
+            "degradation_mappings",
+            tuple(MappingProxyType(dict(item)) for item in self.degradation_mappings),
+        )
+        object.__setattr__(self, "product_mapping", MappingProxyType(dict(self.product_mapping)))
+        object.__setattr__(self, "constants", MappingProxyType(_flatten(self.constants)))
+        parameters = _flatten(self.parameters)
+        corrections = dict(self.parameter_corrections or {})
+        for name, declaration in corrections.items():
+            if name not in parameters:
+                raise ValueError(f"correction references unknown parameter {name!r}")
+            if set(declaration) - {"kind", "choice", "source"}:
+                raise ValueError(f"unknown correction fields for {name!r}")
+            kind, choice = declaration.get("kind"), declaration.get("choice")
+            if kind not in {"multiplicative", "additive"}:
+                raise ValueError("correction kind must be multiplicative or additive")
+            if choice not in {"neutral", "supplied"}:
+                raise ValueError("correction choice must be neutral or supplied")
+            value = parameters[name]
+            if not np.isfinite(value):
+                raise ValueError(f"correction {name!r} must be finite")
+            if choice == "neutral" and value != (1.0 if kind == "multiplicative" else 0.0):
+                raise ValueError(f"neutral correction {name!r} requires its neutral value")
+            source = declaration.get("source")
+            if choice == "supplied" and (not isinstance(source, str) or not source.strip()):
+                raise ValueError(f"supplied correction {name!r} requires a source")
+        object.__setattr__(self, "parameters", MappingProxyType(parameters))
+        object.__setattr__(self, "parameter_corrections", MappingProxyType({
+            name: MappingProxyType(dict(item)) for name, item in corrections.items()
+        }))
+        untargeted = tuple(self.untargeted_exchanges)
+        exchanges = set(self.kinetic_outputs["exchange_fluxes"])
+        if len(untargeted) != len(set(untargeted)) or not set(untargeted) <= exchanges:
+            raise ValueError("untargeted exchanges must be unique declared exchange reactions")
+        if not exchanges - set(untargeted):
+            raise ValueError("rate reconciliation requires at least one kinetic target")
+        object.__setattr__(self, "untargeted_exchanges", untargeted)
+        object.__setattr__(
+            self,
+            "condition_bounds",
+            MappingProxyType(dict(self.condition_bounds or {})),
+        )
+        if self.reconciliation_policy not in {"relative-regularized", "unweighted", "unit-scaled"}:
+            raise ValueError("unknown reconciliation_policy")
+        if self.reconciliation_policy == 'unit-scaled' and not self.flux_basis:
+            raise ValueError('unit-scaled reconciliation requires declared flux_basis')
+        if self.reconciliation_policy != "relative-regularized":
+            if (self.reconciliation_relative_bound is not None
+                    or self.reconciliation_bound_increment is not None):
+                raise ValueError(f"{self.reconciliation_policy} reconciliation requires null relative target bounds")
+            _validate_graph(self)
+            return
+        bound = self.reconciliation_relative_bound  # [-]
+        if not _finite_number(bound) or bound < 0.5:
+            raise ValueError(
+                "reconciliation_relative_bound must be explicitly supplied "
+                "as a finite value of at least 0.5"
+            )
+        object.__setattr__(self, "reconciliation_relative_bound", float(bound))
+        increment = self.reconciliation_bound_increment
+        if not _finite_number(increment) or increment <= 0.0:
+            raise ValueError(
+                "reconciliation_bound_increment must be explicitly supplied "
+                "as a finite positive value"
+            )
+        object.__setattr__(self, "reconciliation_bound_increment", float(increment))
+        _validate_graph(self)
+
+    @classmethod
+    def from_mapping(cls, payload):
+        """Construct a definition from a JSON-compatible mapping.
+
+        Parameters
+        ----------
+        payload : Mapping
+            Field values keyed by dataclass field name.
+
+        Returns
+        -------
+        CultureModelDefinition
+            Validated immutable definition.
+        """
+        return cls(**payload)
 
 
 @dataclass(frozen=True)
