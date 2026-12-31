@@ -954,6 +954,12 @@ class NativeBioreactorAssembly:
         dict
             Existing passed/failed/unresolved/not-assessable accounting report.
             Missing sources or composition are never inferred from endpoints.
+
+        Raises
+        ------
+        ValueError
+            Ledger shapes, signs, units-by-contract, invariant definitions, or
+            budgets are invalid, as validated by ``diagnostics.inventory_report``.
         """
         from .diagnostics import inventory_report
         return inventory_report(self, histories, **evidence)

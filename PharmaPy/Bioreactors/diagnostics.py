@@ -17,6 +17,32 @@ from .observations import predict_measurements, _validate_declaration
 
 
 # Normalize real native result segments for the reporting calculations.
+def _field_index(history, field):
+    """Return the ordered column index recorded for a native history field.
+
+    Parameters
+    ----------
+    history : DynamicResult
+        Accepted native result segment.
+    field : str
+        State or derived-field attribute name.
+
+    Returns
+    -------
+    tuple or None
+        Ordered column labels from ``di_states`` or ``di_fstates``, or None
+        when the native metadata does not declare an index for that field.
+    """
+    for mapping_name in ('di_states', 'di_fstates'):
+        mapping = getattr(history, mapping_name, None)
+        if isinstance(mapping, Mapping) and field in mapping:
+            entry = mapping[field]
+            index = entry.get('index') if isinstance(entry, Mapping) else None
+            if index is not None:
+                return tuple(index)
+    return None
+
+
 def _segments(histories, field, species=None):
     """Validate native time/state arrays without merging event sides.
 
@@ -27,7 +53,7 @@ def _segments(histories, field, species=None):
     field : str
         Native state attribute, with its declared physical units.
     species : sequence of str, optional
-        Expected mass columns in native order.
+        Expected ordered column index for ``field``.
 
     Returns
     -------
@@ -40,6 +66,9 @@ def _segments(histories, field, species=None):
         Data are empty, nonfinite, unordered, misaligned or discontinuous in time.
     """
     result = []
+    expected_index = tuple(species) if species is not None else None
+    reference_index = expected_index
+    has_reference = expected_index is not None
     for history in histories:
         times = _numbers(history.time)  # [s]
         values = _numbers(getattr(history, field))  # [field unit]
@@ -47,12 +76,21 @@ def _segments(histories, field, species=None):
             values = values[:, None]
         if field == 'mass_j_liquid0':
             index = tuple(history.di_states[field]['index'])
-            if species is None:
-                species = index
-            if values.ndim != 2 or index != tuple(species) or len(index) != values.shape[1]:
+            if expected_index is None:
+                expected_index = index
+            if values.ndim != 2 or index != expected_index or len(index) != values.shape[1]:
                 raise ValueError('species column order and count must match the native history')
         elif field == 'vessel_vol' and (values.ndim != 2 or values.shape[1] != 1 or np.any(values <= 0.)):
             raise ValueError('accepted volumes must be positive scalars')
+        else:
+            index = _field_index(history, field)
+            if not has_reference:
+                reference_index = index
+                has_reference = True
+            elif index != reference_index:
+                raise ValueError(f'{field} column order and count must match the native history')
+            if index is not None and (values.ndim != 2 or len(index) != values.shape[1]):
+                raise ValueError(f'{field} column order and count must match the native history')
         if (times.ndim != 1 or not times.size or values.ndim != 2 or len(values) != len(times)
                 or not np.isfinite(times).all() or not np.isfinite(values).all()
                 or np.any(np.diff(times) <= 0.)):
@@ -270,10 +308,16 @@ def refinement_report(coarse, medium, fine, *, scales: Mapping, tolerance: float
         raise ValueError('positive refinement budget and field scales required')
     report = {}
     for field, declared_scale in scales.items():
-        species = None
         if field == 'mass_j_liquid0' and len(coarse):
             species = coarse[0].di_states[field]['index']
+        else:
+            species = _field_index(coarse[0], field) if len(coarse) else None
         levels = [_segments(run, field, species) for run in (coarse, medium, fine)]
+        if field != 'mass_j_liquid0':
+            # Catch an unindexed coarse run paired with an indexed refined run.
+            first_indices = [_field_index(run[0], field) for run in (coarse, medium, fine) if len(run)]
+            if len(set(first_indices)) != 1:
+                raise ValueError(f'{field} column order and count must match the native history')
         if len({len(level) for level in levels}) != 1:
             raise ValueError('refinement must retain event segmentation')
         scale = np.atleast_1d(_numbers(declared_scale))  # [field unit]
