@@ -102,7 +102,8 @@ class _ReconciledScipyBackend(_ConstrainedScipyBackend):
 
     _depleting = ()
 
-    def _solve_segment(self, unit, start, end, initial, grid, options):
+    def _solve_segment(self, unit, start, end, initial, grid, options,
+                       rearm_at_tol: Optional[set] = None):
         """Track the positive material columns with native depletion events.
 
         Parameters
@@ -117,6 +118,8 @@ class _ReconciledScipyBackend(_ConstrainedScipyBackend):
             Requested output times [s].
         options : dict
             Native solver tolerances and step controls.
+        rearm_at_tol : set of int, optional
+            Material columns that rearm at full tolerance after depletion.
 
         Returns
         -------
@@ -125,7 +128,8 @@ class _ReconciledScipyBackend(_ConstrainedScipyBackend):
         """
         self._depleting = [i for i in self._material_columns if initial[i] > 0.]
         try:
-            return super()._solve_segment(unit, start, end, initial, grid, options)
+            return super()._solve_segment(
+                unit, start, end, initial, grid, options, rearm_at_tol=rearm_at_tol)
         finally:
             self._depleting = ()
 
@@ -1039,6 +1043,7 @@ class NativeBioreactorAssembly:
     inventory_acceptance: Optional[dict] = None
     construction: dict = field(default_factory=dict)
     _reset_required: bool = field(default=False, init=False, repr=False)
+    _applied_endpoint_time: Optional[float] = field(default=None, init=False, repr=False)  # [s]
 
     def reset(self) -> None:
         """Restore initial inventories and clear the assembly's scheduled inlets."""
@@ -1050,6 +1055,7 @@ class NativeBioreactorAssembly:
             volume.volume_rate = 0.  # [m3/s]
         self.unit.reset()
         self._reset_required = False
+        self._applied_endpoint_time = None  # [s]
 
     def _set_inlet(self, event: Mapping) -> None:
         """Start, change or stop one continuous inlet flow.
@@ -1192,6 +1198,12 @@ class NativeBioreactorAssembly:
         dict
             Existing passed/failed/unresolved/not-assessable accounting report.
             Missing sources or composition are never inferred from endpoints.
+
+        Raises
+        ------
+        ValueError
+            Ledger shapes, signs, units-by-contract, invariant definitions, or
+            budgets are invalid, as validated by ``diagnostics.inventory_report``.
         """
         from .diagnostics import inventory_report
         return inventory_report(self, histories, **evidence)
@@ -1361,7 +1373,9 @@ class NativeBioreactorAssembly:
         is preserved within that instant.
         One-point results retain the initial state before material operations
         and the final state after terminal operations. Adjacent solve windows
-        share the already applied endpoint. Call reset before replaying.
+        share an endpoint only when the prior window completed and applied its
+        terminal events; an event-stopped window leaves coincident events
+        pending for continuation. Call reset before replaying.
         """
         if self.unit.result is not None and self.time_grid[0] != self.unit.elapsed_time:
             raise RuntimeError("Continue from the last endpoint or call reset() before replaying.")
@@ -1380,7 +1394,9 @@ class NativeBioreactorAssembly:
             self.unit.integrator.inventory_limits = inventory_limits(self.unit, self.inventory_acceptance)
         scheduled = self._schedule()
         initial_time = float(time_grid[0])  # [s]
-        if self.unit.result is not None and self.unit.elapsed_time == initial_time:
+        if (self.unit.result is not None
+                and self.unit.elapsed_time == initial_time
+                and self._applied_endpoint_time == initial_time):
             # The previous window already applied its terminal events.
             scheduled = [(time, event) for time, event in scheduled if time > initial_time]
         final_time = float(time_grid[-1])  # [s]
@@ -1389,6 +1405,7 @@ class NativeBioreactorAssembly:
         # A snapshot or partial event sequence can update native state before
         # failure. Only a completed window is safe to continue without reset.
         self._reset_required = True
+        self._applied_endpoint_time = None  # [s]
         histories = []
         if any(time == initial_time and event['event_type'] != 'flow' for time, event in scheduled):
             histories.append(self._snapshot(initial_time, 'pre'))
@@ -1404,6 +1421,7 @@ class NativeBioreactorAssembly:
             histories.append(self.unit.result)
             if self.unit.stopped_by_event or self.unit.elapsed_time < end:
                 self._reset_required = False
+                self._applied_endpoint_time = None  # [s]
                 return tuple(histories)
         terminal = [event for time, event in scheduled if time == final_time]
         if terminal:
@@ -1413,6 +1431,7 @@ class NativeBioreactorAssembly:
                 self.unit._compile_stream_workspaces()
             histories.append(self._snapshot(final_time, 'post'))
         self._reset_required = False
+        self._applied_endpoint_time = final_time  # [s]
         return tuple(histories)
 
 
@@ -1603,9 +1622,16 @@ def build_bioreactor(case: Mapping, definition: Optional[Mapping] = None,
         if event['event_type'] == 'flow':
             if mode == 'batch':
                 raise ValueError('continuous feed requires fed-batch or continuous operation')
+            event_density = BioreactorUnitConverter.convert(  # [kg/m3]
+                event.get('density_kg_l', density), 'kg/L', 'kg/m3')
+            concentrations = event.get('concentrations_mmol_l', {})  # [mmol/L]
+            solute_conc = BioreactorUnitConverter.convert(  # [kg/m3]
+                [concentrations.get(name, 0.) for name in phase.name_species],
+                'mmol/L', 'kg/m3', molecular_weight_g_mol=phase.mw)
+            if np.any(solute_conc < 0.) or solute_conc.sum() > event_density:
+                raise ValueError('invalid inlet concentrations or solution density')
             if (event['volume_l_h'] > 0. and policy == 'native' and density_mechanism is not None
-                    and not consistent_quantity(event.get('density_kg_l', density) * 1000.,
-                                                density_mechanism.density)):
+                    and not consistent_quantity(event_density, density_mechanism.density)):
                 raise ValueError('inlet density disagrees with native volume')
         if "temperature_k" in event:
             if event["event_type"] not in {"flow", "feed", "stock_to_target"}:

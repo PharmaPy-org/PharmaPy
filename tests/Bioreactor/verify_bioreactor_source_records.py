@@ -14,7 +14,10 @@ import numpy as np
 import pytest
 
 
-from PharmaPy.Bioreactors import build_bioreactor, predict_measurements, read_observations, sampling_times
+from PharmaPy.Bioreactors import (
+    BioreactorUnitConverter, build_bioreactor, predict_measurements, read_observations, sampling_times,
+)
+from PharmaPy.Bioreactors.diagnostics import observation_report
 from .input_helpers import canonical_input, read_input_json
 
 
@@ -22,6 +25,21 @@ pytestmark = pytest.mark.integration
 
 
 EXAMPLE = Path(__file__).parents[2] / 'examples/bioreactors/ecoli_ye_fed_batch'
+
+# Direct RMSE at 4b97f77e, rounded upward to the next 0.001 g/L for reporting.
+# Each pair is (post-initial sample count [-], regression ceiling [g/L]).
+REPLAY_LIMITS = {
+    'F10': {
+        'biomass': {'batch': (7, 1.600), 'fed': (6, 2.123)},
+        'glucose': {'batch': (11, 1.823), 'fed': (6, 2.101)},
+        'acetate': {'batch': (11, 0.060), 'fed': (5, 0.178)},
+    },
+    'F11': {
+        'biomass': {'batch': (7, 1.527), 'fed': (6, 1.910)},
+        'glucose': {'batch': (11, 0.753), 'fed': (6, 2.650)},
+        'acetate': {'batch': (11, 0.087), 'fed': (6, 0.132)},
+    },
+}
 
 
 def test_reference_records_match_pinned_extraction():
@@ -99,7 +117,7 @@ def test_original_measurements_have_traceable_sources_and_oxygen_is_not_assumed_
 @pytest.mark.slow
 @pytest.mark.parametrize('run', ['F10', 'F11'])
 def test_source_measurements_reach_native_predictions(run):
-    """Exercise the prepared source inputs through the public measurement path.
+    """Check direct predictions and report signed errors by run and phase.
 
     Parameters
     ----------
@@ -114,9 +132,17 @@ def test_source_measurements_reach_native_predictions(run):
     model = json.loads((inputs / 'mechanism.json').read_bytes())
     assembly = build_bioreactor(model, thermo_path=inputs / 'thermo.json')
     assert assembly.input_audit()['feed_composition'] == 'COMPLETE'
-    histories = assembly.solve(report_times=sampling_times(observations))
+    samples = sampling_times(observations)  # [s]
+    histories = assembly.solve(report_times=samples)
     predicted = predict_measurements(assembly, histories, declaration, observations)
-    assert predicted.measurements.keys() == data.keys()
+    assert predicted.measurements.keys() == data.keys() == REPLAY_LIMITS[run].keys()
+
+    # Exclude initial conditions. The pre-event sample at feed start belongs to batch.
+    start_h = min(e['time'] for e in model['recipes'][run] if e['event_type'] == 'flow')  # [h]
+    start = BioreactorUnitConverter.convert(start_h, 'h', 's')  # [s]
+    windows = {'batch': (samples[samples > 0].min(), start),
+               'fed': (samples[samples > start].min(), samples[-1])}  # [s], inclusive
+    report = observation_report(assembly, histories, declaration, observations, windows=windows)
     for name, source in data.items():
         times = np.asarray(source['time_h'])  # [h]
         order = np.argsort(times, kind='stable')
@@ -126,6 +152,18 @@ def test_source_measurements_reach_native_predictions(run):
         np.testing.assert_array_equal(result.x, times[order] * 3600)  # [s], seconds per hour
         assert result.units == 'g/L' and result.event_side == 'pre'
         assert result.values.shape == times.shape and np.isfinite(result.values).all()
+        errors = result.values - measured.values  # [g/L]
+        for phase, (lower, upper) in windows.items():
+            mask = (result.x >= lower) & (result.x <= upper)
+            metrics = report['fields'][name]['metrics'][phase]
+            count, ceiling = REPLAY_LIMITS[run][name][phase]  # [-], [g/L]
+            assert metrics['count'] == count
+            print(f'{run} {name} {phase} [g/L] n={count} RMSE={metrics["rmse"]:.6f} '
+                  f'bias={metrics["bias"]:.6f} MAE={np.mean(abs(errors[mask])):.6f} '
+                  f'max|error|={metrics["maximum_absolute"]:.6f}')
+            for time, error in zip(times[order][mask], errors[mask]):
+                print(f'  {time:g} h: {error:+.6f} g/L')
+            assert metrics['rmse'] <= ceiling, (run, name, phase, metrics)
 
 
 @pytest.mark.parametrize('run', ['F10', 'F11'])
