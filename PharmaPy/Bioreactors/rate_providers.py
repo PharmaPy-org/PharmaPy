@@ -58,6 +58,8 @@ class RateProviderResult:
             Rate and unit names differ or are empty, a rate is nonfinite, a unit is
             empty, or the identity or version is missing.
         """
+        if any(not isinstance(name, str) or not name.strip() for name in self.rates):
+            raise ValueError("provider rate names must be nonempty strings")
         if not all(_finite_number(value) for value in self.rates.values()):
             raise ValueError("provider rates must be finite real numbers")
         rates = {name: float(value) for name, value in self.rates.items()}  # [per-output units declared in self.units]
@@ -66,7 +68,8 @@ class RateProviderResult:
             raise ValueError("provider rates and units must have identical nonempty names")
         if any(not isinstance(unit, str) or not unit.strip() for unit in units.values()):
             raise ValueError("provider rates must be finite and units nonempty")
-        if not self.provider_id or not self.version:
+        if (not isinstance(self.provider_id, str) or not self.provider_id.strip()
+                or not isinstance(self.version, str) or not self.version.strip()):
             raise ValueError("provider identity and version are required")
         object.__setattr__(self, "rates", MappingProxyType(rates))
         object.__setattr__(self, "units", MappingProxyType(units))
@@ -144,8 +147,13 @@ class RuleGraphRateProvider:
                 or any(not isinstance(unit, str) or not unit.strip() for unit in units.values())):
             raise ValueError("rule-graph output_units must cover all assigned outputs")
         self.units = {name: units[name] for name in self.expected_outputs}
-        self.provider_id = str(declaration.get("identifier", "rule-graph"))
-        self.version = str(declaration.get("version", "1"))
+        identifier = declaration.get("identifier", "rule-graph")
+        version = declaration.get("version", "1")
+        if (not isinstance(identifier, str) or not identifier.strip()
+                or not isinstance(version, str) or not version.strip()):
+            raise ValueError("rule-graph identifier and version must be nonempty strings")
+        self.provider_id = identifier
+        self.version = version
         domain = declaration.get('validity_domain', {})
         if not isinstance(domain, Mapping):
             raise ValueError('rule-graph validity_domain must map rule names to bounds')
