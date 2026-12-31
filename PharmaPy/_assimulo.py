@@ -16,6 +16,7 @@ private compatibility exports while new templates use :mod:`PharmaPy.solvers`.
 from importlib import import_module
 from functools import lru_cache
 from typing import Any, NoReturn
+from PharmaPy.Errors import InventoryTrialError
 
 # Source: the supported backend pin documented in DEPENDENCIES.md and
 # environment.yml. Keep all user-facing solver diagnostics synchronized here.
@@ -171,8 +172,10 @@ class _CallbackFailure:
         ------
         BaseException
             First model error, with its saved traceback on every retry.
-            Only explicit ``AssimuloRecoverableError`` requests pass through
-            without latching. A one-shot ordinary numerical error is terminal.
+            Explicit ``AssimuloRecoverableError`` requests pass through without
+            latching. During a solve, ``InventoryTrialError`` is translated to
+            that backend recovery request. Ordinary numerical errors and genuine
+            empty-pool consumption remain terminal.
         """
         if self.active and self.error is not None:
             raise self.error.with_traceback(self.traceback)
@@ -180,6 +183,12 @@ class _CallbackFailure:
             return self.callback(*args, **kwargs)
         except self.solver_exceptions:
             raise
+        except InventoryTrialError as error:
+            if not self.active:
+                raise
+            recoverable = _load_assimulo_symbol(
+                "assimulo.exception", "AssimuloRecoverableError")
+            raise recoverable(str(error)) from error
         except BaseException as error:
             if self.active:
                 self.error = error
