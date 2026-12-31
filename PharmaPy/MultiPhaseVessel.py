@@ -153,6 +153,7 @@ class MultiPhaseVessel():
         if state_events is None:
             state_events = []
         self.state_event_list = state_events
+        self.stopped_by_event = False
 
         # Whether mechanisms and the controller hand their switching
         # surfaces to the integrator. Root-finding pays off when a surface
@@ -913,6 +914,7 @@ class MultiPhaseVessel():
 
         self.elapsed_time = 0
         self.result = None
+        self.stopped_by_event = False
 
         if self._initial_solver_state is not None:
             self.update_phases_from_state(self._initial_solver_state)
@@ -2153,7 +2155,15 @@ class MultiPhaseVessel():
 
         return events
 
-    def compile_events(self):
+    def compile_events(self) -> tuple:
+        """Start a fresh event record for the next integration.
+
+        Returns
+        -------
+        tuple
+            Ordered state events used by the integrator.
+        """
+        self.stopped_by_event = False
         self._compiled_events = tuple(self.get_events())
         self._event_cache_key = None
         self._event_cache_values = None
@@ -2213,22 +2223,29 @@ class MultiPhaseVessel():
 
         return values
 
-    def handle_event(self, time, event_indices):
-        """
-        Respond to located events.
+    def handle_event(self, time: float, event_indices) -> bool:
+        """Record the solver's stop decision even at an exact segment endpoint.
 
-        Non-terminal events need no action: the integrator has already
-        stopped at the root and will restart there, which is the whole point.
-        Returns True when the run should stop.
-        """
+        Parameters
+        ----------
+        time : float
+            Located event time [s].
+        event_indices : iterable of int
+            Indices of triggered events in the compiled event list.
 
+        Returns
+        -------
+        bool
+            True if a terminal event stopped integration.
+        """
         events = self.compiled_events
 
-        return any(
+        self.stopped_by_event = any(
             events[index].terminal
             for index in event_indices
             if 0 <= index < len(events)
         )
+        return self.stopped_by_event
 
     
     def algebraic_balances(self, time, completed_state):

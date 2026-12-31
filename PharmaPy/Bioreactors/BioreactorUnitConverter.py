@@ -8,6 +8,7 @@ and densities remain supplied by native phases; no chemical data are inferred.
 import json
 import re
 from collections.abc import Mapping
+from decimal import Context, Decimal, localcontext
 from pathlib import Path
 from numbers import Real
 
@@ -381,7 +382,14 @@ class BioreactorUnitConverter:
             carbon = {unit + '-C': scale for unit, scale in cls.MOLAR.items()}
             families = (cls.TIME, cls.VOLUME, cls.MASS, cls.MOLAR, carbon, cls.CELLS)
             common = next((units for units in families if source in units and target in units), None)
-            if common is not None:
+            if common is cls.TIME and target == 's' and source != 's':
+                # Scale the declared decimal before rounding to binary seconds.
+                # A tolerance here could merge distinct samples on either side of a jump.
+                seconds = int(cls.TIME[source])  # [s/source unit], exact integer factors
+                with localcontext(Context()):
+                    result = np.fromiter((Decimal(str(t)) * seconds for t in value.flat),
+                                         dtype=float, count=value.size).reshape(value.shape)  # [s]
+            elif common is not None:
                 result = value * (common[source] / common[target])  # [target unit]
             elif ((source in cls.MOLAR and target in carbon)
                   or (source in carbon and target in cls.MOLAR)):

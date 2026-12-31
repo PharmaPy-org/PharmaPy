@@ -131,7 +131,7 @@ def reaction_contract(declaration: Optional[Mapping], phase: LiquidPhase) -> dic
         if not isinstance(coefficients, Mapping) or not coefficients or set(coefficients) - set(names):
             raise ValueError(f'reaction {reaction} must name known phase species')
         if not all(_finite_number(value) for value in coefficients.values()):
-            raise ValueError('reaction coefficients must be finite real numbers')
+            raise ValueError('reaction coefficients must be finite scalars')
         values = np.asarray([coefficients.get(name, 0.) for name in names], dtype=float)  # [declared amount/extent]
         if values.shape != (len(names),) or not np.isfinite(values).all() or not np.any(values):
             raise ValueError('reaction coefficients must be finite scalars and the reaction nonzero')
