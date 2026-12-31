@@ -368,19 +368,178 @@ def test_empirical_noise_preserves_nans_and_rejects_invalid_inputs() -> None:
 
 
 @pytest.mark.unit
-def test_simulate_bioreactor_measurements_rejects_log10_names() -> None:
-    """Verify ``#551`` bridge accepts dotted linear schema-3 paths only."""
+def test_simulate_bioreactor_measurements_551_validation_parity() -> None:
+    """Verify ``#551`` bridge validation parity for ``definition``, ``parameter_names``,
+    ``parameters``, scalar targets, duplicate/equivalent paths, and ``source_data``."""
     case_data = cal.load_case_data()
     case_doc = cal.build_run_case_document(case_data, "EXP012_R01")
+    linear_seeds, schema3_paths = cal.log10_params_to_schema3(
+        cal.ALL_PARAMETER_SEEDS, cal.ALL_PARAMETER_NAMES
+    )
+    query_t_s = np.array([24.0 * cal.SECONDS_PER_HOUR], dtype=float)  # [s]
+
+    # Positive path: definition=None with valid source_data succeeds.
+    valid_source = {
+        field_name: {
+            field_cfg["time_key"]: np.array([0.0, 24.0], dtype=float),  # [h]
+            field_cfg["value_key"]: np.array([1.0, 1.5], dtype=float),  # [field unit]
+        }
+        for field_name, field_cfg in case_data.declaration["fields"].items()
+    }
+    pred_ok = cal.simulate_bioreactor_measurements(
+        linear_seeds,
+        query_t_s,
+        case=case_doc,
+        parameter_names=schema3_paths,
+        declaration=case_data.declaration,
+        thermo_path=case_data.thermo_path,
+        definition=None,
+        source_data=valid_source,
+    )
+    assert pred_ok.shape == (1, len(cal.FIELD_NAMES))
+    assert np.isfinite(pred_ok).all()
+
+    # Non-dotted / log10 names rejected.
     with pytest.raises(ValueError, match="dotted schema-3 parameter path"):
         cal.simulate_bioreactor_measurements(
             cal.ALL_PARAMETER_SEEDS,
-            np.array([24.0 * cal.SECONDS_PER_HOUR], dtype=float),
+            query_t_s,
             case=case_doc,
             parameter_names=cal.ALL_PARAMETER_NAMES,
             declaration=case_data.declaration,
             thermo_path=case_data.thermo_path,
         )
+
+    # Separate definition mapping rejected verbatim per #551.
+    with pytest.raises(
+        ValueError,
+        match="separate bioreactor inputs are unsupported; supply one canonical combined case",
+    ):
+        cal.simulate_bioreactor_measurements(
+            linear_seeds,
+            query_t_s,
+            case=case_doc,
+            parameter_names=schema3_paths,
+            declaration=case_data.declaration,
+            thermo_path=case_data.thermo_path,
+            definition={},
+        )
+
+    # Invalid source_data rejected via read_observations (mismatched time/value lengths).
+    bad_source = deepcopy(valid_source)
+    glc_value_key = case_data.declaration["fields"]["glucose"]["value_key"]
+    bad_source["glucose"][glc_value_key] = np.array([1.0], dtype=float)
+    with pytest.raises(ValueError):
+        cal.simulate_bioreactor_measurements(
+            linear_seeds,
+            query_t_s,
+            case=case_doc,
+            parameter_names=schema3_paths,
+            declaration=case_data.declaration,
+            thermo_path=case_data.thermo_path,
+            source_data=bad_source,
+        )
+
+    # String passed as parameter_names rejected.
+    with pytest.raises(ValueError, match="not a string"):
+        cal.simulate_bioreactor_measurements(
+            np.array([0.045], dtype=float),
+            query_t_s,
+            case=case_doc,
+            parameter_names="rates.mu_max",  # type: ignore[arg-type]
+            declaration=case_data.declaration,
+            thermo_path=case_data.thermo_path,
+        )
+
+    # Empty parameter vector / names rejected.
+    with pytest.raises(ValueError, match="nonempty"):
+        cal.simulate_bioreactor_measurements(
+            np.array([], dtype=float),
+            query_t_s,
+            case=case_doc,
+            parameter_names=(),
+            declaration=case_data.declaration,
+            thermo_path=case_data.thermo_path,
+        )
+
+    # Duplicate parameter paths rejected.
+    with pytest.raises(ValueError, match="duplicate"):
+        cal.simulate_bioreactor_measurements(
+            np.array([0.045, 0.045], dtype=float),
+            query_t_s,
+            case=case_doc,
+            parameter_names=("rates.mu_max", "rates.mu_max"),
+            declaration=case_data.declaration,
+            thermo_path=case_data.thermo_path,
+        )
+
+    # Equivalent list indices ("0" vs "00") targeting the same scalar rejected.
+    list_doc = deepcopy(case_doc)
+    list_doc["parameters"]["extra_vec"] = [1.0, 2.0]
+    with pytest.raises(ValueError, match="same scalar twice"):
+        cal._apply_parameters_to_document(
+            list_doc,
+            np.array([1.5, 1.6], dtype=float),
+            ("extra_vec.0", "extra_vec.00"),
+        )
+
+    # Non-scalar / str / bool targets rejected.
+    bad_target_doc = deepcopy(case_doc)
+    bad_target_doc["parameters"]["meta"] = {"label": "cho", "flag": True, "nested": [1.0]}
+    for bad_path in ("meta.label", "meta.flag", "meta.nested"):
+        with pytest.raises(ValueError, match="numeric scalar"):
+            cal._apply_parameters_to_document(
+                bad_target_doc, np.array([1.0], dtype=float), (bad_path,)
+            )
+
+
+@pytest.mark.integration
+def test_predict_cho_run_honors_in_memory_case_data_edits() -> None:
+    """Verify forward-solve cache keys on effective in-memory ``case_data`` inputs."""
+    case_data = cal.load_case_data()
+    run_id = "EXP012_R01"
+    times_s = np.array([0.0, 24.0 * cal.SECONDS_PER_HOUR], dtype=float)  # [s]
+    glc_idx = cal.FIELD_NAMES.index("glucose")
+
+    # Warm the cache with unmodified on-disk case_data.
+    pred_base = cal.predict_cho_run(
+        cal.ALL_PARAMETER_SEEDS,
+        times_s,
+        run_id,
+        declaration=case_data.declaration,
+        case_data=case_data,
+    )
+    orig_glc_g_l = float(
+        case_data.runs[run_id].recipe["initial_concentrations"]["glucose_g_l"]
+    )  # [g/L]
+    assert pred_base[0, glc_idx] == pytest.approx(orig_glc_g_l, rel=1.0e-12, abs=1.0e-12)
+
+    # Copy case_data in memory and alter initial glucose to 4.0 g/L without touching disk.
+    edited_glc_g_l = 4.0  # [g/L]
+    edited_case = deepcopy(case_data)
+    edited_case.runs[run_id].recipe["initial_concentrations"]["glucose_g_l"] = edited_glc_g_l
+    pred_edited = cal.predict_cho_run(
+        cal.ALL_PARAMETER_SEEDS,
+        times_s,
+        run_id,
+        declaration=edited_case.declaration,
+        case_data=edited_case,
+    )
+    assert pred_edited[0, glc_idx] == pytest.approx(edited_glc_g_l, rel=1.0e-12, abs=1.0e-12)
+
+    # Must match direct bridge call on the edited in-memory case document.
+    linear_seeds, schema3_paths = cal.log10_params_to_schema3(
+        cal.ALL_PARAMETER_SEEDS, cal.ALL_PARAMETER_NAMES
+    )
+    direct_edited = cal.simulate_bioreactor_measurements(
+        linear_seeds,
+        times_s,
+        case=cal.build_run_case_document(edited_case, run_id),
+        parameter_names=schema3_paths,
+        declaration=edited_case.declaration,
+        thermo_path=edited_case.thermo_path,
+    )
+    np.testing.assert_allclose(pred_edited, direct_edited, rtol=1.0e-12, atol=1.0e-12)
 
 
 @pytest.mark.integration
@@ -662,6 +821,59 @@ def test_committed_calibration_record_integrity_and_tamper_detection(
     rev_path.write_text(json.dumps(doc_rev, indent=2) + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="model.revision"):
         cal.verify_record_integrity(CalibrationRecord.load(rev_path), case_data)
+
+    # 5. Setting covariance to null (including with shifted fitted value) raises ValueError.
+    doc_null_cov = deepcopy(base_doc)
+    doc_null_cov["covariance"] = None
+    for param in doc_null_cov["parameters"]:
+        if param["name"] == "log10_mu_max":
+            param["fitted"] = float(param["fitted"]) + 0.08  # [log10(1/h)]
+    null_cov_path = tmp_path / "tampered_null_cov.json"
+    null_cov_path.write_text(json.dumps(doc_null_cov, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="covariance must be present"):
+        cal.verify_record_integrity(CalibrationRecord.load(null_cov_path), case_data)
+
+    # 6. Reversing embedded declaration field order raises ValueError.
+    doc_decl_order = deepcopy(base_doc)
+    for exp_entry in doc_decl_order["experiments"]:
+        orig_fields = exp_entry["kwargs"]["declaration"]["fields"]
+        exp_entry["kwargs"]["declaration"]["fields"] = dict(
+            reversed(list(orig_fields.items()))
+        )
+    decl_order_path = tmp_path / "tampered_decl_order.json"
+    decl_order_path.write_text(
+        json.dumps(doc_decl_order, indent=2) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="declaration field order"):
+        cal.verify_record_integrity(CalibrationRecord.load(decl_order_path), case_data)
+
+    # 7. Reversing output_names independently raises ValueError.
+    doc_out_order = deepcopy(base_doc)
+    doc_out_order["output_names"] = list(reversed(doc_out_order["output_names"]))
+    out_order_path = tmp_path / "tampered_output_names.json"
+    out_order_path.write_text(
+        json.dumps(doc_out_order, indent=2) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="output_names"):
+        cal.verify_record_integrity(CalibrationRecord.load(out_order_path), case_data)
+
+    # 8. Altering a parameter unit string raises ValueError.
+    doc_unit = deepcopy(base_doc)
+    doc_unit["parameters"][0]["units"] = "1/h"
+    unit_path = tmp_path / "tampered_unit.json"
+    unit_path.write_text(json.dumps(doc_unit, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="unit"):
+        cal.verify_record_integrity(CalibrationRecord.load(unit_path), case_data)
+
+    # 9. Setting a fitted parameter outside its recorded bounds raises ValueError.
+    doc_oob = deepcopy(base_doc)
+    for param in doc_oob["parameters"]:
+        if param["name"] == "log10_mu_max":
+            param["fitted"] = float(param["upper"]) + 0.25  # [log10(1/h)]
+    oob_path = tmp_path / "tampered_oob.json"
+    oob_path.write_text(json.dumps(doc_oob, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="outside recorded bounds"):
+        cal.verify_record_integrity(CalibrationRecord.load(oob_path), case_data)
 
 
 @pytest.mark.integration

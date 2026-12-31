@@ -172,6 +172,10 @@ def test_notebook_nbformat_and_headless_execution() -> None:
         "-f",
         "{connection_file}",
     ]
+    manager.kernel_spec.env = {
+        **dict(manager.kernel_spec.env or {}),
+        "MPLBACKEND": "Agg",
+    }
     client = nbclient.NotebookClient(
         notebook,
         km=manager,
@@ -190,6 +194,7 @@ def test_notebook_nbformat_and_headless_execution() -> None:
         if output.get("output_type") == "stream"
     )
     assert "Verified 8 curated data artifacts" in stdout_text
+    assert "Cold-start replay max |diff|:" in stdout_text
     assert "Identifiable (MSE-scaled): True" in stdout_text
     assert "Availability-Aware (BLOD-Masked" in stdout_text
     assert "temp_shift_33c_fedbatch" in stdout_text

@@ -695,6 +695,61 @@ def candidate_noise_covariance(
     return cov
 
 
+def _design_candidate_digest(
+    case_doc: Mapping[str, Any],
+    sampled_fields: Sequence[str],
+    sample_times_h: Mapping[str, Sequence[float]],
+    declaration_fields: Mapping[str, Any],
+    thermo_path: Path,
+    *,
+    fixed_theta_full: np.ndarray | None = None,
+) -> str:
+    """Compute a canonical SHA-256 digest of a candidate's effective forward-solve inputs.
+
+    Encodes the complete schema-3 ``case_doc`` (including initial conditions,
+    events, ``delta_T_K``, mechanism parameters, and ``numerical``/solver
+    settings), exact ordered sampling schedule, observation declaration fields,
+    ``thermo.json`` contents, and optionally ``fixed_theta_full``.
+
+    Parameters
+    ----------
+    case_doc : mapping
+        Effective schema-3 bioreactor document for the candidate plan.
+    sampled_fields : sequence of str
+        Ordered channel names sampled by the candidate.
+    sample_times_h : mapping of str to sequence of float
+        Per-channel sampling timestamps [h].
+    declaration_fields : mapping
+        Observation declaration ``fields`` mapping.
+    thermo_path : pathlib.Path
+        Path to ``thermo.json``.
+    fixed_theta_full : numpy.ndarray, optional
+        Optional full 11-element baseline ``log10`` parameter vector supplying
+        fixed parameters during sensitivity evaluation.
+
+    Returns
+    -------
+    str
+        Lowercase 64-character SHA-256 hex digest.
+    """
+    payload: dict[str, Any] = {
+        "case_doc": case_doc,
+        "sample_schedule": [
+            [field, [float(t) for t in sample_times_h[field]]]
+            for field in sampled_fields
+        ],
+        "declaration_fields": [
+            [field, declaration_fields[field]] for field in sampled_fields
+        ],
+        "thermo_sha256": cal.lf_sha256_bytes(Path(thermo_path).read_bytes()),
+    }
+    if fixed_theta_full is not None:
+        payload["fixed_theta_full"] = [
+            float(v) for v in np.asarray(fixed_theta_full, dtype=float)
+        ]
+    return cal._canonical_json_sha256(payload)
+
+
 def compute_candidate_observation_mask(
     case_data: cal.ChoCaseData,
     plan_name: str,
@@ -703,7 +758,7 @@ def compute_candidate_observation_mask(
     *,
     glucose_censor_floor_g_l: float = GLUCOSE_CENSOR_FLOOR_G_L,
     max_volume_l: float = MAX_VESSEL_VOLUME_L,
-    nominal_cache: dict[tuple[str, tuple[float, ...]], np.ndarray] | None = None,
+    nominal_cache: dict[tuple[Any, ...], np.ndarray] | None = None,
 ) -> tuple[np.ndarray | None, dict[str, Any]]:
     """Compute a BLOD-availability mask for a candidate's stacked observations.
 
@@ -731,9 +786,9 @@ def compute_candidate_observation_mask(
     max_volume_l : float, optional
         Maximum permitted working volume [L] (defaults to ``MAX_VESSEL_VOLUME_L``).
     nominal_cache : dict, optional
-        Optional cache mapping ``(plan_name, core_point_tuple)`` to the stacked
-        nominal prediction vector already computed during forward-FD sensitivity
-        evaluation.
+        Optional cache keyed by ``(plan_name, candidate_digest, full_theta_tuple)``
+        mapping to the stacked nominal prediction vector already computed during
+        forward-FD sensitivity evaluation.
 
     Returns
     -------
@@ -759,17 +814,23 @@ def compute_candidate_observation_mask(
             "masked_glucose_times_h": [],
         }
 
-    core_indices = [i for i, flag in enumerate(cal.CORE_OPTIMIZE_FLAGS) if flag]
-    core_tuple = tuple(float(full_theta[i]) for i in core_indices)
-    nom_key = (plan_name, core_tuple)
+    case_doc = build_candidate_case_document(
+        case_data, plan_name, plan, max_volume_l=max_volume_l
+    )
+    doc_digest = _design_candidate_digest(
+        case_doc,
+        sampled_fields,
+        plan["sample_times_h"],
+        case_data.declaration["fields"],
+        case_data.thermo_path,
+    )
+    full_theta_tuple = tuple(float(v) for v in np.asarray(full_theta, dtype=float))
+    nom_key = (plan_name, doc_digest, full_theta_tuple)
     stacked_nom: np.ndarray | None = (
         nominal_cache.get(nom_key) if nominal_cache is not None else None
     )
 
     if stacked_nom is None:
-        case_doc = build_candidate_case_document(
-            case_data, plan_name, plan, max_volume_l=max_volume_l
-        )
         union_times_h = np.array(
             sorted({float(t) for f in sampled_fields for t in plan["sample_times_h"][f]}),
             dtype=float,
@@ -845,8 +906,8 @@ def _make_candidate_experiment(
     fixed_theta_full: np.ndarray,
     rho_by_channel: Mapping[str, float] | None = None,
     observation_mask: np.ndarray | None = None,
-    sensitivity_cache: dict[tuple[str, tuple[str, ...], tuple[float, ...]], dict[str, np.ndarray]] | None = None,
-    nominal_cache: dict[tuple[str, tuple[float, ...]], np.ndarray] | None = None,
+    sensitivity_cache: dict[tuple[Any, ...], dict[str, np.ndarray]] | None = None,
+    nominal_cache: dict[tuple[Any, ...], np.ndarray] | None = None,
 ) -> CandidateExperiment:
     """Construct one ``CandidateExperiment`` supplying raw prediction derivatives.
 
@@ -891,13 +952,16 @@ def _make_candidate_experiment(
         (``True`` = retained). Applied identically to sensitivity rows and
         covariance rows/columns.
     sensitivity_cache : dict, optional
-        Optional memoization mapping ``(plan_name, parameter_names, estimates_tuple)``
-        to unmasked raw sensitivity dictionaries so independent, AR(1),
-        BLOD-masked, and isothermal augmented comparisons reuse identical raw
-        model derivatives without redundant ODE solves.
+        Optional memoization keyed by ``(plan_name, context_digest,
+        parameter_names, fd_steps, estimates_tuple)`` mapping to unmasked raw
+        sensitivity dictionaries so independent, AR(1), BLOD-masked, and
+        isothermal augmented comparisons reuse identical raw model derivatives
+        without redundant ODE solves while invalidating automatically on any
+        plan, schedule, solver, fixed-parameter, or FD-step change.
     nominal_cache : dict, optional
-        Optional memoization mapping ``(plan_name, estimates_tuple)`` to the
-        unperturbed stacked nominal prediction vector for reuse by BLOD masking.
+        Optional memoization keyed by ``(plan_name, candidate_digest,
+        full_theta_tuple)`` mapping to the unperturbed stacked nominal
+        prediction vector for reuse by BLOD masking.
 
     Returns
     -------
@@ -979,7 +1043,29 @@ def _make_candidate_experiment(
         point = np.array(
             [float(estimates[name]) for name in param_names_tuple], dtype=float
         )
-        cache_key = (plan_name, param_names_tuple, tuple(float(v) for v in point))
+        doc_digest = _design_candidate_digest(
+            case_doc,
+            sampled_fields,
+            plan["sample_times_h"],
+            case_data.declaration["fields"],
+            case_data.thermo_path,
+        )
+        ctx_digest = _design_candidate_digest(
+            case_doc,
+            sampled_fields,
+            plan["sample_times_h"],
+            case_data.declaration["fields"],
+            case_data.thermo_path,
+            fixed_theta_full=fixed_theta_full,
+        )
+        fd_steps_tuple = tuple(float(s) for s in steps_arr)
+        cache_key = (
+            plan_name,
+            ctx_digest,
+            param_names_tuple,
+            fd_steps_tuple,
+            tuple(float(v) for v in point),
+        )
         if sensitivity_cache is not None and cache_key in sensitivity_cache:
             raw_result = {
                 k: v.copy() for k, v in sensitivity_cache[cache_key].items()
@@ -1003,9 +1089,12 @@ def _make_candidate_experiment(
             fd_names_tuple = tuple(param_names_tuple[i] for i in fd_indices)
             fd_point = point[fd_indices]
             fd_steps_sub = steps_arr[fd_indices]
+            sub_fd_steps_tuple = tuple(float(s) for s in fd_steps_sub)
             sub_cache_key = (
                 plan_name,
+                ctx_digest,
                 fd_names_tuple,
+                sub_fd_steps_tuple,
                 tuple(float(v) for v in fd_point),
             )
 
@@ -1071,9 +1160,13 @@ def _make_candidate_experiment(
                 # reusing nominal evaluation for BLOD masking when cached.
                 y_nom = eval_stacked(fd_point)  # [obs unit]
                 if nominal_cache is not None and not use_analytical_alpha_t:
-                    nominal_cache[(plan_name, tuple(float(v) for v in fd_point))] = (
-                        y_nom.copy()
-                    )
+                    nom_full_11 = fixed_theta_full.copy()
+                    for name, val in zip(fd_names_tuple, fd_point):
+                        if name in all_name_to_idx:
+                            nom_full_11[all_name_to_idx[name]] = float(val)
+                    nominal_cache[
+                        (plan_name, doc_digest, tuple(float(v) for v in nom_full_11))
+                    ] = y_nom.copy()
                 raw_result = {}
                 for sub_col, orig_idx in enumerate(fd_indices):
                     step_val = float(fd_steps_sub[sub_col])  # [param unit]
@@ -1222,8 +1315,8 @@ def rank_primary_experiments(
     *,
     rho_by_channel: Mapping[str, float] | None = None,
     plans: Mapping[str, Mapping[str, Any]] = CANDIDATE_PLANS,
-    sensitivity_cache: dict[tuple[str, tuple[str, ...], tuple[float, ...]], dict[str, np.ndarray]] | None = None,
-    nominal_cache: dict[tuple[str, tuple[float, ...]], np.ndarray] | None = None,
+    sensitivity_cache: dict[tuple[Any, ...], dict[str, np.ndarray]] | None = None,
+    nominal_cache: dict[tuple[Any, ...], np.ndarray] | None = None,
 ) -> tuple[ExperimentDesignReport, list[dict[str, Any]]]:
     """Rank the primary candidate set around the accepted 6-parameter fit.
 
@@ -1284,8 +1377,8 @@ def rank_blod_masked_experiments(
     rho_by_channel: Mapping[str, float] | None = None,
     glucose_censor_floor_g_l: float = GLUCOSE_CENSOR_FLOOR_G_L,
     plans: Mapping[str, Mapping[str, Any]] = CANDIDATE_PLANS,
-    sensitivity_cache: dict[tuple[str, tuple[str, ...], tuple[float, ...]], dict[str, np.ndarray]] | None = None,
-    nominal_cache: dict[tuple[str, tuple[float, ...]], np.ndarray] | None = None,
+    sensitivity_cache: dict[tuple[Any, ...], dict[str, np.ndarray]] | None = None,
+    nominal_cache: dict[tuple[Any, ...], np.ndarray] | None = None,
 ) -> tuple[ExperimentDesignReport, list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """Rank candidates after masking nominal post-depletion BLOD glucose samples.
 
@@ -1541,7 +1634,7 @@ def rank_augmented_rank_repair(
     augmented_fit: IdentifiabilityReport,
     core_full_theta: np.ndarray,
     *,
-    sensitivity_cache: dict[tuple[str, tuple[str, ...], tuple[float, ...]], dict[str, np.ndarray]] | None = None,
+    sensitivity_cache: dict[tuple[Any, ...], dict[str, np.ndarray]] | None = None,
 ) -> tuple[ExperimentDesignReport, list[dict[str, Any]]]:
     """Run the augmented ``(p - 1)``-rank MBDoE diagnostic exercising rank repair.
 
@@ -1620,9 +1713,12 @@ def rebuild_fit_from_record(
     """Verify a saved record and rebuild its accepted MSE-scaled fit report and estimator.
 
     Calls ``cho_calibration.verify_record_integrity`` before evaluating
-    ``ParameterEstimation`` directly at the verified recorded optimum so
-    Jacobian, covariance, and identifiability statistics match
-    ``record.covariance`` without redundant trust-region iterations.
+    ``ParameterEstimation`` directly at the verified recorded optimum (0
+    optimizer steps) for identifiability, unconditional covariance parity
+    against ``record.covariance``, and ``check_derivatives``. This helper does
+    **not** perform cold-start optimization replay; call
+    ``cho_calibration.verify_record_replay`` for genuine cold-start
+    optimization ``check_rerun`` verification.
 
     Parameters
     ----------
@@ -1642,7 +1738,9 @@ def rebuild_fit_from_record(
     diagnostics : dict
         Saved diagnostics dictionary from ``record.solver.model_solver``.
     estimator : ParameterEstimation
-        Evaluated optimum-point estimator reusable for replay and derivative checks.
+        Optimum-point estimator evaluated at ``record.fitted`` for
+        identifiability, covariance parity, and derivative checks (not a
+        cold-start optimization replay).
 
     Raises
     ------
@@ -1700,7 +1798,7 @@ def rebuild_fit_from_record(
         jacobian_rtol=bounded_jac_rtol,
         param_scale=cal.PARAM_SCALE_DECADE,
     )
-    if record.covariance is not None and not np.allclose(
+    if not np.allclose(
         fit_report.covariance, record.covariance, rtol=REBUILD_COV_RTOL, atol=0.0
     ):
         raise ValueError(
@@ -1759,8 +1857,8 @@ def run_design_workflow(
         loaded, full_theta, cal.HOLDOUT_RUNS
     )
 
-    sens_cache: dict[tuple[str, tuple[str, ...], tuple[float, ...]], dict[str, np.ndarray]] = {}
-    nom_cache: dict[tuple[str, tuple[float, ...]], np.ndarray] = {}
+    sens_cache: dict[tuple[Any, ...], dict[str, np.ndarray]] = {}
+    nom_cache: dict[tuple[Any, ...], np.ndarray] = {}
     primary_report, primary_summary = rank_primary_experiments(
         loaded,
         fit_report,

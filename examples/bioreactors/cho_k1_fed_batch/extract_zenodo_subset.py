@@ -946,11 +946,14 @@ def _extract_single_run(
         prev_t_h = ev_time_h
 
     # Full-resolution inline volume closure across every logged Liquid volume (L)
-    # timestamp within [0, runtime_h].
+    # timestamp within [0, runtime_h]. Track absolute and relative maxima
+    # independently because the peak absolute volume error can occur at a
+    # different (higher-volume) timestamp than the peak relative error.
     fullres_points = 0  # [-]
     fullres_max_abs_err_l = 0.0  # [L]
+    fullres_max_abs_err_time_h = 0.0  # [h]
     fullres_max_rel_err_pct = 0.0  # [%]
-    fullres_max_err_time_h = 0.0  # [h]
+    fullres_max_rel_err_time_h = 0.0  # [h]
     peak_logged_inline_l = vol_pp[0]  # [L]
     seg_idx = 0
     for tp_h, vp_l in zip(t_pp, vol_pp):
@@ -972,10 +975,12 @@ def _extract_single_run(
             v_eval_l = v_start_seg + rate_seg * (tp_h - t_start_seg)  # [L]
         abs_err_l = abs(v_eval_l - vp_l)  # [L]
         rel_err_pct = PERCENT_FACTOR * abs_err_l / vp_l  # [%]
+        if abs_err_l > fullres_max_abs_err_l:
+            fullres_max_abs_err_l = abs_err_l
+            fullres_max_abs_err_time_h = tp_h
         if rel_err_pct > fullres_max_rel_err_pct:
             fullres_max_rel_err_pct = rel_err_pct
-            fullres_max_abs_err_l = abs_err_l
-            fullres_max_err_time_h = tp_h
+            fullres_max_rel_err_time_h = tp_h
 
     if max_rel_err_pct >= MAX_CHECKPOINT_VOLUME_CLOSURE_PCT:
         raise ValueError(
@@ -1057,8 +1062,10 @@ def _extract_single_run(
             "full_resolution_max_abs_err_ml": round(
                 fullres_max_abs_err_l * MILLILITERS_PER_LITER, 3
             ),
+            "full_resolution_max_abs_err_time_h": round(fullres_max_abs_err_time_h, 4),
             "full_resolution_max_rel_err_pct": round(fullres_max_rel_err_pct, 4),
-            "full_resolution_max_err_time_h": round(fullres_max_err_time_h, 4),
+            "full_resolution_max_rel_err_time_h": round(fullres_max_rel_err_time_h, 4),
+            "full_resolution_max_err_time_h": round(fullres_max_rel_err_time_h, 4),
             "peak_logged_inline_volume_l": round(peak_logged_inline_l, 6),
             "final_simulated_l": round(v_sim_l, 6),
             "final_logged_l": round(

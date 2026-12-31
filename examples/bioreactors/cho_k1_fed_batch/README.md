@@ -89,17 +89,21 @@ time-axis aligned `.csv` files:
       reaches `1.121 L`, violating both the `0.80 L` design envelope and the `1.00 L`
       equipment maximum working volume).
   - Feed glucose is `20.0 g/L` per Sartorius/Xell 4Cell Basic Feed specifications; feed
-    and NaOH gravimetric logs are converted at `1.000 kg/L` (matching the bioreactor's
-    inline volume integration). Integrated piecewise feed matches simulation-window
-    `[0, runtime_h]` raw balance totals within `< 0.01 g` on every run:
+    and NaOH gravimetric logs are preprocessed through a non-negative monotonic
+    running-maximum envelope to suppress minor scale jitter (e.g., `EXP011_R01` raw
+    interpolated window feed `228.46 g` vs monotonic-envelope `228.50 g`) and converted
+    at `1.000 kg/L` (matching the bioreactor's inline volume integration). Integrated
+    piecewise inlet masses match simulation-window `[0, runtime_h]` monotonic-envelope
+    balance totals within `< 0.01 g` for feed and `<= 0.025 g` for NaOH (max `0.02023 g`
+    on `EXP010_R01`):
 
-| Run | `runtime` [h] | `V_peak` inline [L] | Archive / Window / Integrated Feed [g] | Checkpoint max err [%] | Full-res inline max err [%] (`N_pts`) |
+| Run | `runtime` [h] | `V_peak` inline [L] | Archive / Window / Integrated Feed [g] | Checkpoint max err [%] | Full-res inline max err [%] / [mL] (`N_pts`) |
 | --- | ---: | ---: | :---: | ---: | ---: |
-| `EXP010_R01` | `328.5` | `0.86676` | `857.30` / `857.27` / `857.27` | `0.2248%` | `2.3079%` (`19,711`) |
-| `EXP010_R02` | `328.5` | `0.84453` | `817.44` / `817.44` / `817.44` | `0.2225%` | `2.8836%` (`19,711`) |
-| `EXP011_R01` | `195.0` | `0.76419` | `228.53` / `228.50` / `228.50` | `0.9100%` | `1.0919%` (`11,701`) |
-| `EXP012_R01` | `219.0` | `0.79868` | `274.40` / `274.34` / `274.34` | `0.2866%` | `1.6103%` (`13,141`) |
-| `EXP012_R02` | `219.0` | `0.80761` | `281.94` / `281.88` / `281.88` | `0.0503%` | `1.2970%` (`13,141`) |
+| `EXP010_R01` | `328.5` | `0.86676` | `857.30` / `857.27` / `857.27` | `0.2248%` | `2.3079%` / `17.213 mL` (`19,711`) |
+| `EXP010_R02` | `328.5` | `0.84453` | `817.44` / `817.44` / `817.44` | `0.2225%` | `2.8836%` / `20.712 mL` (`19,711`) |
+| `EXP011_R01` | `195.0` | `0.76419` | `228.53` / `228.50` / `228.50` | `0.9100%` | `1.0919%` / `8.178 mL` (`11,701`) |
+| `EXP012_R01` | `219.0` | `0.79868` | `274.40` / `274.34` / `274.34` | `0.2866%` | `1.6103%` / `8.929 mL` (`13,141`) |
+| `EXP012_R02` | `219.0` | `0.80761` | `281.94` / `281.88` / `281.88` | `0.0503%` | `1.2970%` / `7.690 mL` (`13,141`) |
 
 ## 3. Model Equations, Literature Provenance, and Modeling Assumptions
 
@@ -143,10 +147,10 @@ claimed as direct measurements from Xing et al. 2010, Jang & Barford 2000, Yoon 
 | Constant / Bound | Value | Unit | Classification & Rationale |
 | --- | --- | --- | --- |
 | `K_S` | `0.18` | `g/L` | **Modeling assumption** (`~1.0 mM` D-glucose; fixed due to rapid depletion under `~14.6 h` sampling; cf. Xing 2010 `0.56 mM`) |
-| `K_iA` | `15.0` | `mmol/L` | **Modeling assumption** (fixed due to collinearity `304.1` with `K_iL` under co-accumulating lactate/ammonium; cf. Xing 2010 `4.7 mM`) |
+| `K_iA` | `15.0` | `mmol/L` | **Modeling assumption** (fixed due to collinearity `303.2` with `K_iL` under co-accumulating lactate/ammonium; cf. Xing 2010 `4.7 mM`) |
 | `k_d0` | `0.0008` | `1/h` | **Modeling assumption** (`~0.019 1/day`; fixed because ~96% exponential viability drives unfixed `log10_k_d0` onto its lower bound) |
 | `K_dS` | `0.20` | `g/L` | **Modeling assumption** (smooth starvation-death transition half-saturation placed near empirical glucose depletion; not from Xing 2010) |
-| `m_S` | `0.015` | `g/(10^9 cells h)` | **Modeling assumption** (fixed due to collinearity `32.9` with `Y_XS` and `K_S`) |
+| `m_S` | `0.015` | `g/(10^9 cells h)` | **Modeling assumption** (fixed due to collinearity `32.8` with `Y_XS` and `K_S`) |
 | `m_A` | `0.010` | `mmol/(10^9 cells h)` | **Modeling assumption** (basal non-growth ammonium release from unmeasured L-glutamine; fixed due to collinearity with `Y_AX`) |
 | `alpha_T` (augmented) | `0.059` (`[0, 0.15]`) | `1/K` | **Modeling/design assumption** (`Q10 = 1.8 => ln(1.8)/10 = 0.0588 1/K`, bounds `Q10 ∈ [1.0, 4.48]`, for MBDoE rank-repair diagnostic) |
 | `Y_LS` upper bound | `1.20` (fitted `0.6935`) | `g/g` | **Design envelope** above the `2*90.078/180.156 = 1.000 g/g` pure-glucose glycolytic stoichiometry to allow minor lumped lactate overflow from unmeasured amino acids |
@@ -191,7 +195,7 @@ $$\hat{\sigma}_{\text{bio},c} = \sqrt{\frac{1}{2 N_c} \sum_{k=1}^{N_c} \left(y_{
      the SDs by at most `~3%` (`viable_cells`: `0.2056`, `dead_cells`: `0.3766`,
      `glucose`: `0.2226`).
   3. **Small glucose pair count:** Only `N_pairs = 7` finite matched glucose pairs exist
-     prior to post-depletion censoring (`0–90 h`), giving wider chi-square sampling
+     prior to post-depletion censoring (`0–91 h`), giving wider chi-square sampling
      uncertainty on `sigma_bio['glucose']` than on the 15–16 pair channels.
 
 ## 5. Calibration, Identifiability, Profile Likelihood, and Held-Out Results (`#362`)
@@ -205,10 +209,10 @@ yields `identifiable = False`, infinite condition number and collinearity index,
 lower bound on `log10_k_d0` (`-4.0`), and **5 unresolved directions**:
 
 - `log10_k_d0` hits its lower bound (basal death unidentifiable at ~96% exponential viability);
-- `log10_K_iL (+0.70)` vs `log10_K_iA (-0.71)` (collinearity `304.1`, lactate and ammonium co-accumulate);
-- `log10_m_S (+0.75)` vs `log10_Y_XS (+0.51)` + `log10_K_S (+0.37)` (collinearity `32.9`);
+- `log10_K_iL (+0.70)` vs `log10_K_iA (-0.71)` (collinearity `303.2`, lactate and ammonium co-accumulate);
+- `log10_m_S (+0.75)` vs `log10_Y_XS (+0.51)` + `log10_K_S (+0.37)` (collinearity `32.8`);
 - `log10_K_S (-0.65)` vs `log10_Y_XS (+0.53)` (collinearity `10.1`);
-- `log10_mu_max (+0.67)` vs `log10_Y_AX (-0.34)` / `log10_m_A (+0.32)` (collinearity `6.58`).
+- `log10_mu_max (+0.67)` vs `log10_Y_AX (-0.34)` / `log10_m_A (+0.32)` (collinearity `6.57`).
 
 Fixing those 5 parameters (`K_S`, `K_iA`, `k_d0`, `m_S`, `m_A`) at the explicitly
 documented modeling assumptions above via `optimize_flags` keeps all 11 physical
@@ -277,14 +281,14 @@ bias) are reported below:
 The companion descriptor (`10.20944/preprints202611.0377.v1`) explains that blank offline
 metabolite entries reflect concentrations below the analyzer's detection/quantification
 limit without publishing an exact numeric LOD. Across all five curated fed-batch runs, the
-lowest positive finite glucose reading is **`0.1065 g/L`** (`EXP011_R01` at `148.0 h`).
+lowest positive finite glucose reading is **`0.1065 g/L`** (`EXP011_R01` at `148.5 h`).
 Using **`0.10 g/L`** explicitly as an **empirical censoring floor (design assumption)**:
 
 - **`EXP012_R01`** (`8` blank glucose timestamps, `120.0–219.0 h`): fitted glucose
   predictions lie in `0.0260–0.0820 g/L` (`0` exceeding `0.10 g/L`).
 - **`EXP012_R02`** (`9` blank glucose timestamps, `111.5–219.0 h`): fitted predictions
   **exceed the `0.10 g/L` empirical censoring floor at two transition timestamps** —
-  **`0.6962 g/L` at `111.5 h`** and **`0.1827 g/L` at `120.0 h`** — before dropping to
+  **`0.6963 g/L` at `111.5 h`** and **`0.1827 g/L` at `120.0 h`** — before dropping to
   `0.0328–0.0460 g/L` across `136.0–219.0 h`. This is an explicit model discrepancy during
   rapid glucose depletion (where `EXP012_R02` depleted slightly earlier than `EXP012_R01`).
 - **`EXP011_R01`** (`4` blank glucose timestamps, `162.5–195.0 h`): fitted predictions

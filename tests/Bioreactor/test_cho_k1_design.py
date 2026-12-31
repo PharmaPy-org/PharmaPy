@@ -24,6 +24,7 @@ Covers ``examples/bioreactors/cho_k1_fed_batch/cho_design.py`` without mocks:
 
 from __future__ import annotations
 
+from copy import deepcopy
 import numpy as np
 import pytest
 
@@ -53,25 +54,21 @@ def test_ar1_time_covariance_matches_hand_values_and_rejects_invalid_inputs() ->
     np.testing.assert_array_equal(diag, 4.0 * np.eye(3))
 
     # Unequal spacing must match exact continuous-time OU formula (not index-based rho**|i-j|).
-    uneven = np.array([12.0, 18.5, 42.0, 48.0, 95.0], dtype=float)  # [h]
-    sigma_u = 0.35  # [observation unit]
-    rho_u = 0.80  # [-]
-    dt_ref_u = 14.6  # [h]
+    # Independently hand-computed for sigma=2.0, rho=0.5, dt_ref=10.0 h, t=[0, 10, 30] h:
+    # lags are 10 h (0.5^1), 20 h (0.5^2), 30 h (0.5^3) => cov = [[4, 2, 0.5], [2, 4, 1], [0.5, 1, 4]].
+    uneven = np.array([0.0, 10.0, 30.0], dtype=float)  # [h]
+    sigma_u = 2.0  # [observation unit]
+    rho_u = 0.5  # [-]
+    dt_ref_u = 10.0  # [h]
     cov_uneven = design.ar1_time_covariance(sigma_u, uneven, rho_u, dt_ref_h=dt_ref_u)
     expected_uneven = np.array(
-        [
-            [
-                (sigma_u ** 2) * (rho_u ** (abs(ti - tj) / dt_ref_u))
-                for tj in uneven
-            ]
-            for ti in uneven
-        ],
+        [[4.0, 2.0, 0.5], [2.0, 4.0, 1.0], [0.5, 1.0, 4.0]],
         dtype=float,
     )  # [observation unit**2]
     np.testing.assert_array_equal(cov_uneven, cov_uneven.T)
     np.testing.assert_allclose(cov_uneven, expected_uneven, rtol=1.0e-12, atol=0.0)
-    # Explicitly verify lag-based value differs from naive discrete index-based AR(1).
-    assert not np.isclose(cov_uneven[0, 1], (sigma_u ** 2) * rho_u, rtol=1.0e-3)
+    # Explicitly verify lag-based (0, 2) entry (0.5) differs from naive discrete index-based AR(1) (1.0).
+    assert not np.isclose(cov_uneven[0, 2], (sigma_u ** 2) * (rho_u ** 2), rtol=1.0e-3)
     chol = np.linalg.cholesky(cov_uneven)
     assert np.isfinite(chol).all()
 
@@ -379,3 +376,54 @@ def test_primary_blod_ar1_and_augmented_rank_repair_mbdoe_workflow() -> None:
     assert aug_rows["temp_shift_33c_fedbatch"]["candidate_rank"] == n_core
     assert aug_rows["temp_shift_33c_fedbatch"]["combined_rank"] == n_core + 1
     assert aug_rows["overfill_feed_infeasible"]["status"] == "failed"
+
+    # Same-name, changed-plan cache reuse regression (R2-B2):
+    # altering baseline_repeat_fedbatch initial VCD 0.40 -> 0.15 million cells/mL
+    # under the identical candidate name must bypass stale sensitivity/nominal caches
+    # and match a fresh calculation on both D-optimal gain and masked glucose count.
+    altered_plan = deepcopy(design.CANDIDATE_PLANS["baseline_repeat_fedbatch"])
+    altered_plan["initial_concentrations"]["viable_cells"] = 0.15  # [10^6 cells/mL]
+    altered_plans = {"baseline_repeat_fedbatch": altered_plan}
+
+    # Populate a nominal_cache with the unmodified 0.40 baseline plan first.
+    shared_nom_cache: dict = {}
+    _, orig_summary, orig_audits = design.rank_blod_masked_experiments(
+        bundle["case_data"],
+        bundle["fit_report"],
+        bundle["full_theta"],
+        plans={"baseline_repeat_fedbatch": design.CANDIDATE_PLANS["baseline_repeat_fedbatch"]},
+        sensitivity_cache=bundle["sensitivity_cache"],
+        nominal_cache=shared_nom_cache,
+    )
+    _, reused_summary, reused_audits = design.rank_blod_masked_experiments(
+        bundle["case_data"],
+        bundle["fit_report"],
+        bundle["full_theta"],
+        plans=altered_plans,
+        sensitivity_cache=bundle["sensitivity_cache"],
+        nominal_cache=shared_nom_cache,
+    )
+    _, fresh_summary, fresh_audits = design.rank_blod_masked_experiments(
+        bundle["case_data"],
+        bundle["fit_report"],
+        bundle["full_theta"],
+        plans=altered_plans,
+        sensitivity_cache=None,
+        nominal_cache=None,
+    )
+    assert reused_summary[0]["log_information_gain"] == pytest.approx(
+        fresh_summary[0]["log_information_gain"], rel=1.0e-12, abs=1.0e-12
+    )
+    assert (
+        reused_audits["baseline_repeat_fedbatch"]["n_masked_glucose_obs"]
+        == fresh_audits["baseline_repeat_fedbatch"]["n_masked_glucose_obs"]
+    )
+    assert not np.isclose(
+        reused_summary[0]["log_information_gain"],
+        orig_summary[0]["log_information_gain"],
+        rtol=1.0e-2,
+    )
+    assert (
+        reused_audits["baseline_repeat_fedbatch"]["n_masked_glucose_obs"]
+        != orig_audits["baseline_repeat_fedbatch"]["n_masked_glucose_obs"]
+    )

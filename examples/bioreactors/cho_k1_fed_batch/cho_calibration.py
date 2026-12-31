@@ -19,11 +19,13 @@ for CLI commands.
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 import csv
 from dataclasses import dataclass
-from functools import lru_cache, partial
+from functools import partial
+import hashlib
 from importlib.metadata import version as pkg_version
 import json
 from pathlib import Path
@@ -607,7 +609,7 @@ def compute_empirical_noise(
        ~3% (``viable_cells`` 0.1991 vs 0.2056, ``dead_cells`` 0.3647 vs 0.3766,
        ``glucose`` 0.2272 vs 0.2226).
     3. **Small glucose sample count:** Only ``N_pairs = 7`` finite matched
-       glucose pairs exist before post-depletion censoring (``0-90 h``), giving
+       glucose pairs exist before post-depletion censoring (``0-91 h``), giving
        wider chi-square sampling uncertainty on ``sigma_bio['glucose']`` than on
        the 15-16 pair channels.
     4. **Objective convention:** ``ParameterEstimation`` / SciPy ``least_squares``
@@ -946,29 +948,107 @@ def _apply_parameters_to_document(
     Raises
     ------
     ValueError
-        If lengths disagree, values are nonfinite, or any name is not a valid
-        dotted schema-3 parameter path present in ``document['parameters']``.
+        If ``parameter_names`` is a string, empty, contains non-string, blank,
+        or duplicate entries, if ``parameters`` is not a finite real 1-D vector
+        matching ``len(parameter_names)``, if any name is not a valid dotted
+        schema-3 parameter path present in ``document['parameters']``, if two
+        paths resolve to the same scalar location, or if a target is not a
+        numeric scalar (e.g. ``str``, ``bool``, or container).
     """
-    theta = np.asarray(parameters, dtype=float)
-    if theta.ndim != 1 or theta.size != len(parameter_names):
+    if isinstance(parameter_names, (str, bytes)):
         raise ValueError(
-            f"parameters length ({theta.size}) != parameter_names length ({len(parameter_names)})."
+            "parameter_names must be a nonempty sequence of dotted schema-3 "
+            "parameter paths, not a string."
+        )
+    names = list(parameter_names)
+    if not names:
+        raise ValueError("parameter_names must be nonempty.")
+    for name in names:
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(
+                f"Each entry in parameter_names must be a nonempty str; got {name!r}."
+            )
+    if len(set(names)) != len(names):
+        raise ValueError("parameter_names must not contain duplicate entries.")
+
+    raw_theta = np.asarray(parameters)
+    if raw_theta.dtype == bool or np.iscomplexobj(raw_theta):
+        raise ValueError("parameters must be a finite real 1-D vector.")
+    theta = np.asarray(raw_theta, dtype=float)
+    if theta.shape != (len(names),):
+        raise ValueError(
+            f"parameters shape {theta.shape} != expected ({len(names)},)."
         )
     if not np.isfinite(theta).all():
         raise ValueError("All kinetic parameters must be finite.")
 
     updated = deepcopy(document)
-    for name, val in zip(parameter_names, theta):
+    root = updated.get("parameters")
+    if not isinstance(root, dict):
+        raise ValueError("case['parameters'] must be a mapping.")
+
+    bound_scalars: set[tuple[int, Any]] = set()
+    for name, val in zip(names, theta):
         if "." not in name:
             raise ValueError(
                 f"Expected dotted schema-3 parameter path (e.g. 'rates.mu_max'), "
                 f"got {name!r}. Convert log10 parameters before calling "
                 "simulate_bioreactor_measurements."
             )
-        group, leaf = name.split(".", 1)
-        if group not in updated["parameters"] or leaf not in updated["parameters"][group]:
+        segments = name.split(".")
+        if any(not seg for seg in segments):
+            raise ValueError(f"Invalid dotted schema-3 parameter path {name!r}.")
+
+        parent: Any = root
+        for seg in segments[:-1]:
+            if isinstance(parent, dict):
+                if seg not in parent:
+                    raise ValueError(f"Unknown schema-3 parameter path {name!r}.")
+                parent = parent[seg]
+            elif isinstance(parent, list):
+                try:
+                    idx = int(seg)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Invalid list index {seg!r} in schema-3 parameter path {name!r}."
+                    ) from exc
+                if idx < 0 or idx >= len(parent):
+                    raise ValueError(f"List index out of range in parameter path {name!r}.")
+                parent = parent[idx]
+            else:
+                raise ValueError(f"Unknown schema-3 parameter path {name!r}.")
+
+        leaf = segments[-1]
+        if isinstance(parent, dict):
+            if leaf not in parent:
+                raise ValueError(f"Unknown schema-3 parameter path {name!r}.")
+            key: Any = leaf
+        elif isinstance(parent, list):
+            try:
+                idx = int(leaf)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid list index {leaf!r} in schema-3 parameter path {name!r}."
+                ) from exc
+            if idx < 0 or idx >= len(parent):
+                raise ValueError(f"List index out of range in parameter path {name!r}.")
+            key = idx
+        else:
             raise ValueError(f"Unknown schema-3 parameter path {name!r}.")
-        updated["parameters"][group][leaf] = float(val)
+
+        location = (id(parent), key)
+        if location in bound_scalars:
+            raise ValueError(
+                f"Schema-3 parameter path {name!r} targets the same scalar twice."
+            )
+        target = parent[key]
+        if isinstance(target, (bool, str)) or not isinstance(target, (int, float, np.number)):
+            raise ValueError(
+                f"Schema-3 parameter path {name!r} must target a numeric scalar; "
+                f"got {type(target).__name__}."
+            )
+        bound_scalars.add(location)
+        parent[key] = float(val)
     return updated
 
 
@@ -980,14 +1060,17 @@ def simulate_bioreactor_measurements(
     parameter_names: Sequence[str],
     declaration: Mapping[str, Any],
     thermo_path: str | Path,
+    definition: Mapping[str, Any] | None = None,
     source_data: Mapping[str, Any] | None = None,
 ) -> np.ndarray:
     """Forward-compatible ``#551`` measurement bridge over native PharmaPy solvers.
 
     Matches the ``#551`` ``PharmaPy.Bioreactors.observations.simulate_measurements``
-    contract identically: accepts **linear dotted schema-3 parameter paths**
-    (such as ``'rates.mu_max'``, ``'yields.Y_XS'``, ``'responses.alpha_T'``)
-    and optional ``source_data=None``, delegating through ``build_bioreactor``,
+    contract identically: rejects separate ``definition`` inputs, validates
+    ``parameter_names``/``parameters`` and optional ``source_data`` via
+    ``read_observations``, accepts **linear dotted schema-3 parameter paths**
+    (such as ``'rates.mu_max'``, ``'yields.Y_XS'``, ``'responses.alpha_T'``),
+    and delegates through ``build_bioreactor``,
     ``assembly.solve(report_times=sampling_times(...))``, and
     ``predict_measurements`` while preserving repeated timestamps and declared
     field order via stable sorting and inverse permutation.
@@ -1008,9 +1091,13 @@ def simulate_bioreactor_measurements(
         and event sides.
     thermo_path : path-like
         Path to ``thermo.json`` matching the species in ``case``.
+    definition : mapping, optional
+        Unsupported separate bioreactor definition input retained solely for
+        ``#551`` signature parity; passing a non-``None`` value raises
+        ``ValueError``.
     source_data : mapping, optional
-        Optional retained source data mapping accepted for ``#551`` drop-in
-        signature parity; unused during forward prediction at ``time_s``.
+        Optional observation source mapping validated via
+        ``read_observations(declaration, source_data)`` when provided.
 
     Returns
     -------
@@ -1022,10 +1109,17 @@ def simulate_bioreactor_measurements(
     Raises
     ------
     ValueError
-        If ``time_s`` is empty, nonfinite, or not 1-D, or if any entry in
-        ``parameter_names`` is not a valid dotted schema-3 path.
+        If ``definition`` is not ``None``, ``time_s`` is empty/nonfinite/not 1-D,
+        ``parameter_names`` or ``parameters`` fail ``#551`` validation, or
+        supplied ``source_data`` fails ``read_observations`` validation.
     """
-    del source_data  # Retained for #551 drop-in signature parity.
+    if definition is not None:
+        raise ValueError(
+            "separate bioreactor inputs are unsupported; supply one canonical combined case"
+        )
+    if source_data is not None:
+        read_observations(declaration, source_data)
+
     requested_s = np.asarray(time_s, dtype=float)  # [s]
     if requested_s.ndim != 1 or requested_s.size == 0 or not np.isfinite(requested_s).all():
         raise ValueError("time_s must be a nonempty 1-D array of finite timestamps [s].")
@@ -1066,107 +1160,95 @@ def simulate_bioreactor_measurements(
     return np.column_stack(columns)
 
 
-# Maximum entries in the pure-function forward-solve cache for immutable
-# curated runs (design choice: bounds memory while deduplicating exact repeat
-# evaluations across optimization, derivative checks, refinement, and design).
+# Maximum entries in the pure-function forward-solve cache (design choice:
+# bounds memory while deduplicating exact repeat evaluations across
+# optimization, derivative checks, refinement, and design).
 PREDICTION_CACHE_MAXSIZE = 512  # [-]
-CASE_DATA_CACHE_MAXSIZE = 8  # [-]
+_PREDICTION_CACHE: OrderedDict[tuple[Any, ...], np.ndarray] = OrderedDict()
 
 
-@lru_cache(maxsize=CASE_DATA_CACHE_MAXSIZE)
-def _load_verified_case_data_cached(
-    example_dir_str: str,
-    cache_key: tuple[Any, ...],
-) -> ChoCaseData:
-    """Cache verified ``ChoCaseData`` loads keyed by cryptographic file digests.
+def _canonical_json_sha256(payload: Any) -> str:
+    """Compute a deterministic SHA-256 hex digest of a JSON-serializable payload.
 
     Parameters
     ----------
-    example_dir_str : str
-        Resolved root directory of the CHO-K1 example.
-    cache_key : tuple
-        Cryptographic SHA-256 identity of the curated CSV, recipes JSON,
-        ``thermo.json``, and ``mechanism_template.json`` ensuring any file edit
-        invalidates the cached bundle automatically.
+    payload : Any
+        JSON-serializable mapping, sequence, or scalar (no ``NaN``/``Inf``).
 
     Returns
     -------
-    ChoCaseData
-        Verified on-disk dataset, recipes, noise estimates, and templates.
+    str
+        Lowercase 64-character hexadecimal SHA-256 digest of the canonical
+        sorted-key UTF-8 JSON encoding.
     """
-    del cache_key  # Part of the immutable cryptographic hash key.
-    return load_case_data(Path(example_dir_str))
+    encoded = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
-@lru_cache(maxsize=PREDICTION_CACHE_MAXSIZE)
 def _cached_run_prediction(
     cache_key: tuple[Any, ...],
-    example_dir_str: str,
-    run_id: str,
-    linear_params: tuple[float, ...],
+    *,
+    case_doc: Mapping[str, Any],
+    linear_params: np.ndarray,
     schema3_paths: tuple[str, ...],
-    time_s: tuple[float, ...],
-    field_order: tuple[str, ...],
-    declaration_json: str,
-    numerical_json: str | None,
+    time_arr: np.ndarray,
+    declaration: Mapping[str, Any],
+    thermo_path: Path,
 ) -> np.ndarray:
-    """Memoize pure deterministic forward ODE solves for verified curated runs.
+    """Memoize pure deterministic forward ODE solves keyed by effective input digests.
 
     Parameters
     ----------
     cache_key : tuple
-        Cryptographic SHA-256 identity of the curated CSV, recipes JSON,
-        ``thermo.json``, and ``mechanism_template.json`` ensuring any on-disk
-        file edit invalidates cached entries automatically.
-    example_dir_str : str
-        Resolved root directory of the CHO-K1 example.
-    run_id : str
-        Physical reactor identifier.
-    linear_params : tuple of float
+        Cryptographic key encoding the canonical SHA-256 digests of the
+        effective ``case_doc`` (including in-memory recipe, initial-condition,
+        mechanism, and numerical settings), ``thermo.json``, ordered
+        ``declaration`` fields, parameter values/paths, and query timestamps.
+    case_doc : mapping
+        Effective schema-3 bioreactor document built from the caller's ``case_data``.
+    linear_params : numpy.ndarray
         Linear kinetic parameter values aligned with ``schema3_paths``.
     schema3_paths : tuple of str
         Dotted schema-3 parameter paths.
-    time_s : tuple of float
+    time_arr : numpy.ndarray
         Requested sampling timestamps [s].
-    field_order : tuple of str
-        Exact declared column order from ``declaration['fields']``.
-    declaration_json : str
-        Canonical sorted-key JSON encoding of the Schema-1 declaration.
-    numerical_json : str or None
-        Canonical JSON encoding of optional numerical overrides, or ``None``.
+    declaration : mapping
+        Schema-1 measurement declaration.
+    thermo_path : pathlib.Path
+        Path to ``thermo.json``.
 
     Returns
     -------
     numpy.ndarray
-        Read-only cached prediction array of shape ``(n_times, n_fields)`` in
-        declared observation units.
+        Writable copy of the prediction array of shape ``(n_times, n_fields)``
+        in declared observation units.
     """
-    loaded = _load_verified_case_data_cached(example_dir_str, cache_key)
-    declaration_raw = json.loads(declaration_json)
-    declaration = dict(declaration_raw)
-    declaration["fields"] = {
-        name: declaration_raw["fields"][name] for name in field_order
-    }
-    numerical_overrides = None if numerical_json is None else json.loads(numerical_json)
-    case_doc = build_run_case_document(
-        loaded, run_id, numerical_overrides=numerical_overrides
-    )
+    cached = _PREDICTION_CACHE.get(cache_key)
+    if cached is not None:
+        _PREDICTION_CACHE.move_to_end(cache_key)
+        return cached.copy()
+
     arr = simulate_bioreactor_measurements(
         linear_params,
-        np.asarray(time_s, dtype=float),
+        time_arr,
         case=case_doc,
         parameter_names=schema3_paths,
         declaration=declaration,
-        thermo_path=loaded.thermo_path,
+        thermo_path=thermo_path,
     )
-    arr.setflags(write=False)
+    arr_ro = arr.copy()
+    arr_ro.setflags(write=False)
+    _PREDICTION_CACHE[cache_key] = arr_ro
+    if len(_PREDICTION_CACHE) > PREDICTION_CACHE_MAXSIZE:
+        _PREDICTION_CACHE.popitem(last=False)
     return arr
 
 
 def clear_prediction_cache() -> None:
-    """Clear the in-memory pure-function forward-solve and case-data caches."""
-    _cached_run_prediction.cache_clear()
-    _load_verified_case_data_cached.cache_clear()
+    """Clear the in-memory pure-function forward-solve cache."""
+    _PREDICTION_CACHE.clear()
 
 
 def predict_cho_run(
@@ -1184,7 +1266,8 @@ def predict_cho_run(
     Converts ``parameters`` from ``log10`` space (``ALL_PARAMETER_NAMES``) into
     linear dotted schema-3 parameter paths via ``log10_params_to_schema3``
     before calling ``simulate_bioreactor_measurements``, memoizing exact repeat
-    evaluations keyed by full curated-data and model-input SHA-256 digests.
+    evaluations keyed by canonical SHA-256 digests of the effective in-memory
+    case document, ``thermo.json``, and ordered declaration.
 
     Parameters
     ----------
@@ -1200,7 +1283,9 @@ def predict_cho_run(
         Retained source data passed through ``Experiment.kwargs`` for record
         provenance; unused by the deterministic forward solve.
     case_data : ChoCaseData, optional
-        Pre-loaded dataset; loaded from disk when omitted.
+        Pre-loaded dataset; loaded from disk when omitted. In-memory edits to
+        ``case_data`` (recipes, initial conditions, mechanism template, or
+        ``thermo_path``) are reflected in the effective ``case_doc`` digest.
     numerical_overrides : mapping, optional
         Optional solver tolerance or backend overrides for refinement/Assimulo audits.
 
@@ -1219,31 +1304,28 @@ def predict_cho_run(
     if time_arr.ndim != 1 or time_arr.size == 0 or not np.isfinite(time_arr).all():
         raise ValueError("time_s must be a nonempty 1-D array of finite timestamps [s].")
 
-    cache_key = (
-        loaded.curated_sha256.get(f"{run_id}_offline.csv", ""),
-        loaded.curated_sha256.get("recipes_extracted.json", ""),
-        loaded.input_sha256.get("inputs/thermo.json", ""),
-        loaded.input_sha256.get("inputs/mechanism_template.json", ""),
+    case_doc = build_run_case_document(
+        loaded, run_id, numerical_overrides=numerical_overrides
     )
     field_order = tuple(str(name) for name in declaration["fields"])
-    decl_json = json.dumps(declaration, sort_keys=True, separators=(",", ":"))
-    num_json = (
-        None
-        if numerical_overrides is None
-        else json.dumps(dict(numerical_overrides), sort_keys=True, separators=(",", ":"))
-    )
-    cached = _cached_run_prediction(
-        cache_key,
-        str(loaded.example_dir.resolve()),
-        run_id,
+    cache_key = (
+        _canonical_json_sha256(case_doc),
+        lf_sha256_bytes(Path(loaded.thermo_path).read_bytes()),
+        field_order,
+        _canonical_json_sha256(declaration),
         tuple(float(v) for v in linear_params),
         schema3_paths,
         tuple(float(t) for t in time_arr),
-        field_order,
-        decl_json,
-        num_json,
     )
-    return cached.copy()
+    return _cached_run_prediction(
+        cache_key,
+        case_doc=case_doc,
+        linear_params=linear_params,
+        schema3_paths=schema3_paths,
+        time_arr=time_arr,
+        declaration=declaration,
+        thermo_path=Path(loaded.thermo_path),
+    )
 
 
 def build_run_experiment(
@@ -2308,9 +2390,11 @@ def verify_record_integrity(
     ValueError
         If case/model identity, 40-character hexadecimal ``model.revision``,
         curated ``data/`` SHA-256 digests, model ``inputs/`` SHA-256 digests
-        (``thermo.json``, ``mechanism_template.json``), parameter names/order,
-        ``optimize_flags``, bounds, or embedded experiments disagree with
-        ``case_data``.
+        (``thermo.json``, ``mechanism_template.json``), ``output_names`` order,
+        parameter names/order/units/``optimize_flags``/bounds/fitted-in-bounds,
+        required finite MSE-scaled ``covariance``, or embedded experiments
+        (including ordered declaration fields and ordered measurement keys)
+        disagree with ``case_data``.
     """
     if record.case != CASE_ID or record.model.name != MODEL_NAME:
         raise ValueError(
@@ -2346,6 +2430,12 @@ def verify_record_integrity(
             "Record transformations lack input_sha256_lf digests for model inputs."
         )
 
+    if record.output_names is None or list(record.output_names) != list(FIELD_NAMES):
+        raise ValueError(
+            f"Record output_names {record.output_names!r} differ from "
+            f"expected {FIELD_NAMES!r}."
+        )
+
     rec_names = tuple(p.name for p in record.parameters)
     if rec_names != ALL_PARAMETER_NAMES:
         raise ValueError(
@@ -2360,6 +2450,12 @@ def verify_record_integrity(
 
     core_pos = 0
     for idx, param in enumerate(record.parameters):
+        expected_unit = ALL_PARAMETER_SPECS[idx]["unit"]
+        if param.units != expected_unit:
+            raise ValueError(
+                f"Record parameter {param.name!r} unit {param.units!r} differs "
+                f"from expected {expected_unit!r}."
+            )
         if not np.isclose(float(param.seed), float(ALL_PARAMETER_SEEDS[idx]), rtol=0.0, atol=RECORD_BOUNDS_ATOL):
             raise ValueError(
                 f"Record parameter {param.name!r} seed {param.seed!r} differs from expected."
@@ -2379,12 +2475,34 @@ def verify_record_integrity(
                 raise ValueError(
                     f"Record optimized parameter {param.name!r} lacks a finite fitted value."
                 )
+            if not (float(param.lower) <= float(param.fitted) <= float(param.upper)):
+                raise ValueError(
+                    f"Record optimized parameter {param.name!r} fitted value "
+                    f"{param.fitted!r} lies outside recorded bounds "
+                    f"[{param.lower!r}, {param.upper!r}]."
+                )
             core_pos += 1
         else:
             if param.lower is not None or param.upper is not None:
                 raise ValueError(
                     f"Record fixed parameter {param.name!r} unexpectedly carries optimization bounds."
                 )
+
+    if record.covariance is None:
+        raise ValueError(
+            "Record covariance must be present (non-null) for integrity verification."
+        )
+    if record.covariance_include_mse is not True:
+        raise ValueError(
+            f"Record covariance_include_mse must be True; got {record.covariance_include_mse!r}."
+        )
+    cov = np.asarray(record.covariance, dtype=float)
+    n_opt = sum(1 for flag in CORE_OPTIMIZE_FLAGS if flag)
+    if cov.shape != (n_opt, n_opt) or not np.isfinite(cov).all():
+        raise ValueError(
+            f"Record covariance must be finite with shape ({n_opt}, {n_opt}); "
+            f"got shape {cov.shape}."
+        )
 
     expected_exps, _ = build_calibration_experiments(case_data, CALIBRATION_RUNS)
     if tuple(record.experiments.keys()) != tuple(expected_exps.keys()):
@@ -2393,6 +2511,20 @@ def verify_record_integrity(
         exp_actual = record.experiments[run_id]
         if exp_actual.args != exp_expected.args or exp_actual.kwargs != exp_expected.kwargs:
             raise ValueError(f"Record experiment {run_id!r} args/kwargs tampered.")
+        actual_decl = exp_actual.kwargs.get("declaration")
+        expected_decl = exp_expected.kwargs.get("declaration")
+        if (
+            not isinstance(actual_decl, Mapping)
+            or not isinstance(actual_decl.get("fields"), Mapping)
+            or list(actual_decl["fields"].keys()) != list(expected_decl["fields"].keys())
+        ):
+            raise ValueError(
+                f"Record experiment {run_id!r} declaration field order differs from expected."
+            )
+        if list(exp_actual.measurements.keys()) != list(exp_expected.measurements.keys()):
+            raise ValueError(
+                f"Record experiment {run_id!r} measurement key order differs from expected."
+            )
         for field_name, meas_expected in exp_expected.measurements.items():
             meas_actual = exp_actual.measurements[field_name]
             if meas_actual.basis != meas_expected.basis:
