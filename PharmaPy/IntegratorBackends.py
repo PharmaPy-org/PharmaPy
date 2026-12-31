@@ -3445,7 +3445,7 @@ class ScipyBackend(IntegratorBackend):
                     # dimensionally consistent and independent of unrelated carrier states.
                     col_roundoff[col] = 4. * max(0., float(roundoff[r_material.start + offset])) * span
         rearm_set = set() if rearm_at_tol is None else rearm_at_tol
-        armed = {column for column in self._material_columns if initial[column] > 0.}
+        armed = set()
         events = list(self._events)
         for column in self._material_columns:
             tol_col = float(eff_tol[column])  # [native state units]
@@ -3453,6 +3453,8 @@ class ScipyBackend(IntegratorBackend):
                 float(atol_vec[column]) if column in rearm_set
                 else max(col_roundoff.get(column, 0.), _EMPTY_POOL_ARM_FRACTION * tol_col)
             )  # [native state units]
+            if initial[column] > (arm_level if column in rearm_set else 0.):
+                armed.add(column)
             root = partial(_depleted, column, armed, arm_level)
             root.index = column
             root.terminal = True
