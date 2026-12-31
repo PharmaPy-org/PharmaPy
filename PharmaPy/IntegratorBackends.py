@@ -12,6 +12,11 @@ from PharmaPy.DataClasses import *
 
 
 # CVode and IDA report signed root crossings through the same callback.
+_SUNDIALS_ROOT_TIME_EPS_FACTOR = 100.  # [-], SUNDIALS root-finder tolerance ~100*uround*(|t|+|h|)
+_COINCIDENT_OVERSHOOT_FACTOR = 4.  # [-], margin over the defining column's root overshoot time
+_DEFAULT_SCIPY_ATOL = 1e-6  # [native state units], scipy.integrate.solve_ivp default atol
+
+
 def _event_values(unit, time, states, *solver_args) -> np.ndarray:
     """Evaluate the vessel surfaces for either Assimulo callback signature.
 
@@ -34,6 +39,77 @@ def _event_values(unit, time, states, *solver_args) -> np.ndarray:
     return unit.evaluate_events(time, states)
 
 
+def _defines_zero_surface(eval_event, time: float, states: np.ndarray, column: int,
+                          spacing: float) -> bool:
+    """Return True when a state column defines a zero-level switching surface.
+
+    Parameters
+    ----------
+    eval_event : callable
+        Evaluates one scalar event surface as ``eval_event(time, states)``.
+    time : float
+        Root time [s].
+    states : ndarray
+        Signed solver vector [native units per component].
+    column : int
+        Packed inventory column to probe.
+    spacing : float
+        Representable increment at the column's initial inventory [native units].
+
+    Returns
+    -------
+    bool
+        True if zeroing ``column`` sets the event surface to zero and a
+        positive perturbation moves it away from zero, excluding negative
+        targets and time-only stops.
+    """
+    signed = eval_event(time, states)
+    probe_zero = states.copy()  # [native state units], probe only
+    probe_zero[column] = 0.
+    if eval_event(time, probe_zero) != 0.:
+        return False
+    if signed != 0.:
+        return True
+    probe_pos = states.copy()  # [native state units], probe only
+    probe_pos[column] = max(spacing, np.nextafter(0., 1.))
+    return eval_event(time, probe_pos) != 0.
+
+
+def _boundary_rates(unit, time: float, states: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate balance rates at clamped physical states without mutating trial flags.
+
+    Parameters
+    ----------
+    unit : MultiPhaseVessel
+        Compiled vessel.
+    time : float
+        Evaluation time [s].
+    states : ndarray
+        Signed solver vector [native units per component].
+
+    Returns
+    -------
+    tuple of ndarray
+        Physical rates [native state units/s] and active roundoff vector
+        [native inventory units/s] evaluated at non-negative inventories.
+    """
+    backend = unit.integrator
+    saved_trial = getattr(backend, '_trial_deficits', None)
+    saved_roundoff = getattr(unit, '_material_rate_roundoff', None)
+    physical = _boundary_values(unit, states)  # [native state units]
+    backend._trial_deficits = {}
+    try:
+        rates = np.array(unit.unit_model(time=time, states=physical), dtype=float, copy=True)
+        raw_roundoff = getattr(unit, '_material_rate_roundoff', None)
+        roundoff = None if raw_roundoff is None else np.array(raw_roundoff, dtype=float, copy=True)
+    finally:
+        backend._trial_deficits = saved_trial
+        unit._material_rate_roundoff = saved_roundoff
+        unpacked = unit.solver_state_collection.unpack(states)
+        unit.update_phases_from_state(unit.complete_state(unpacked, time))
+    return rates, roundoff
+
+
 def _handle_crossings(unit, solver, event_info) -> None:
     """Dispatch only roots crossing in the requested direction.
 
@@ -51,7 +127,7 @@ def _handle_crossings(unit, solver, event_info) -> None:
     TerminateSimulation
         A matching event stops the integration.
     RuntimeError
-        A negative CVode residual does not belong to a terminal zero.
+        A negative CVode or IDA residual does not belong to a terminal zero.
     """
     events = unit.compiled_events
     triggered = [i for i, sign in enumerate(event_info[0])
@@ -59,15 +135,49 @@ def _handle_crossings(unit, solver, event_info) -> None:
     if triggered and unit.handle_event(solver.t, triggered):
         pending = getattr(unit.integrator, '_stop_columns', None)
         if pending:
-            signed = unit.evaluate_events(solver.t, solver.y)
+            backend = unit.integrator
+            initial = getattr(backend, '_initial_states', solver.y)  # [native state units]
+            stop_atol = getattr(backend, '_stop_atol', None)
+            terminal_indices = [i for i in triggered if events[i].terminal]
+            # Consider negative deficit columns and near-zero columns that may
+            # define a triggered terminal surface at exact zero or tiny positive residual.
+            candidates = set(pending)
+            if stop_atol is not None:
+                for key in unit.solver_state_collection.material_slices:
+                    part = unit.solver_state_collection.slices[key]
+                    if not unit.solver_state_collection.states[key].limit_negative_inventory:
+                        continue
+                    for col in range(part.start, part.stop):
+                        if -stop_atol[col] <= solver.y[col] <= max(float(stop_atol[col]), np.spacing(1.)):
+                            candidates.add(col)
+
+            def _single_event(event_index):
+                def _eval(t, y):
+                    return unit.evaluate_events(t, y)[event_index]
+                return _eval
+
             try:
-                for column in pending:
-                    probe = solver.y.copy()  # [native units per component]
-                    probe[column] = 0.
-                    boundary = unit.evaluate_events(solver.t, probe)
-                    if not any(events[i].terminal and signed[i] != 0. and boundary[i] == 0.
-                               for i in triggered):
-                        raise RuntimeError("Inventory depletion outside the terminal surface")
+                defining = set()
+                for col in candidates:
+                    spacing = np.spacing(abs(initial[col]))  # [native inventory units]
+                    if any(_defines_zero_surface(_single_event(i), solver.t, solver.y, col, spacing)
+                           for i in terminal_indices):
+                        defining.add(col)
+                if not defining:
+                    raise RuntimeError("Inventory depletion outside the terminal surface")
+                unmatched = pending - defining
+                if unmatched:
+                    rates, _ = _boundary_rates(unit, solver.t, solver.y)
+                    overshoot_s = max(
+                        (abs(solver.y[c] / rates[c]) for c in defining if rates[c] < 0.),
+                        default=0.,
+                    )  # [s]
+                    root_time_s = _SUNDIALS_ROOT_TIME_EPS_FACTOR * np.finfo(float).eps * (1. + abs(solver.t))  # [s]
+                    window_s = max(root_time_s, _COINCIDENT_OVERSHOOT_FACTOR * overshoot_s)  # [s]
+                    for col in unmatched:
+                        spacing = np.spacing(abs(initial[col]))  # [native inventory units]
+                        if abs(solver.y[col]) > max(spacing, abs(rates[col]) * window_s):
+                            raise RuntimeError("Inventory depletion outside the terminal surface")
             finally:
                 # Restore phases and the event cache after probing the surface.
                 unit.evaluate_events(solver.t, solver.y)
@@ -321,13 +431,13 @@ def _check_cvode_step(unit, solver) -> bool:
     ----------
     unit : MultiPhaseVessel
         Owner of the constrained material columns and terminal events.
-    solver : CVode
+    solver : CVode or IDA
         Accepted time [s] and signed states [native units per component].
 
     Returns
     -------
     bool
-        False leaves event detection and restarting to CVode.
+        False leaves event detection and restarting to CVode or IDA.
 
     Raises
     ------
@@ -337,8 +447,11 @@ def _check_cvode_step(unit, solver) -> bool:
     backend = unit.integrator
     if backend._stop_columns:
         raise RuntimeError("Inventory depletion before the terminal event")
+    checked_rates = None
+    group_slices = dict(unit._positivity_groups)
     for key, mask in backend._trial_deficits.items():
         part = unit.solver_state_collection.slices[key]
+        group_slice = group_slices.get(key)
         for column in part.start + np.flatnonzero(mask):
             if solver.y[column] >= 0.:
                 continue
@@ -346,12 +459,23 @@ def _check_cvode_step(unit, solver) -> bool:
             # terminal root may own a negative residual within the user budget.
             if solver.y[column] < -backend._stop_atol[column]:
                 raise RuntimeError(f"Inventory depletion during integration for {key}")
-            backend._stop_columns.add(column)
+            # Distinguish genuine empty-pool consumption from signed-state
+            # coupling noise (for example A -> B -> C with an inert event).
+            if checked_rates is None:
+                checked_rates = _boundary_rates(unit, solver.t, solver.y)
+            phys_rates, roundoff = checked_rates
+            if roundoff is None or group_slice is None:
+                tol_rate = 0.  # [native inventory units/s]
+            else:
+                mat_col = group_slice.start + (column - part.start)
+                tol_rate = float(roundoff[mat_col])  # [native inventory units/s]
+            if phys_rates[column] < -tol_rate:
+                backend._stop_columns.add(column)
     return False
 
 
-def _simulate_cvode(unit, end, grid):
-    """Allow CVode to bracket terminal roots with signed trial states.
+def _simulate_cvode(unit, end, grid, implicit: bool = False):
+    """Allow CVode or IDA to bracket terminal roots with signed trial states.
 
     Parameters
     ----------
@@ -361,6 +485,8 @@ def _simulate_cvode(unit, end, grid):
         Final time [s].
     grid : array_like or None
         Requested report times [s].
+    implicit : bool, optional
+        When True, discard IDA's returned derivative array and return ``(t, y)``.
 
     Returns
     -------
@@ -374,24 +500,120 @@ def _simulate_cvode(unit, end, grid):
     """
     backend = unit.integrator
     solver = backend._solver
+    def _run():
+        out = solver.simulate(end, ncp_list=grid)
+        return (out[0], out[1]) if implicit else out
+
     if not any(event.terminal for event in unit.compiled_events):
-        return solver.simulate(end, ncp_list=grid)
+        return _run()
 
     backend._trial_deficits = {}
     backend._stop_columns = set()
     try:
-        times, states = solver.simulate(end, ncp_list=grid)
+        times, states = _run()
         if backend._stop_columns:
             raise RuntimeError("Inventory depletion without a terminal zero")
         # Requested rows may be interpolated between accepted steps.
         for key, mask in backend._trial_deficits.items():
             part = unit.solver_state_collection.slices[key]
-            if np.any(states[:-1, part][:, mask] < 0.):
+            tol_slice = backend._stop_atol[part][mask]
+            if np.any(states[:-1, part][:, mask] < -tol_slice):
                 raise RuntimeError(f"Inventory depletion between steps for {key}")
         return times, states
     finally:
         backend._trial_deficits = None
         backend._stop_columns.clear()
+
+
+def _needs_boundary_clamp(unit, states: np.ndarray, rates: np.ndarray) -> bool:
+    """Return True when signed rates fail to restore a negative inventory.
+
+    Parameters
+    ----------
+    unit : MultiPhaseVessel
+        Compiled vessel defining constrained inventories and rate roundoff.
+    states : ndarray
+        Signed solver vector [native state units].
+    rates : ndarray
+        Rates evaluated at ``states`` [native state units/s].
+
+    Returns
+    -------
+    bool
+        True if any constrained state is strictly negative and still being
+        consumed beyond arithmetic roundoff (for example quadratic decay
+        ``-m**2`` evaluated at ``m = -1``), or if any rate is nonfinite.
+    """
+    if not np.all(np.isfinite(rates)):
+        return True
+    roundoff = getattr(unit, '_material_rate_roundoff', None)
+    if roundoff is None:
+        return False
+    collection = unit.solver_state_collection
+    for key, state_slice in unit._positivity_groups:
+        part = collection.slices[key]
+        if np.any((states[part] < 0.) & (rates[part] < -roundoff[state_slice])):
+            return True
+    return False
+
+
+def _eval_signed_or_boundary(unit, backend, time: float, states: np.ndarray,
+                             eval_rates=None) -> np.ndarray:
+    """Evaluate signed rates first, clamping only on domain or consuming failure.
+
+    Preserves restoring linear decay (e.g. ``-k * m``) when an adaptive solver
+    samples a small negative state alongside an unrelated terminal event, while
+    still clamping nonfinite or non-restoring negative trials (e.g. ``-m**2``
+    at ``m = -1`` or ``m**0.5`` at ``m < 0``).
+
+    Parameters
+    ----------
+    unit : MultiPhaseVessel
+        Native unit supplying its reusable derivative buffer.
+    backend : IntegratorBackend
+        Backend owning ``_trial_deficits``.
+    time : float
+        Simulation time [s].
+    states : ndarray
+        Signed solver vector [native state units].
+    eval_rates : callable, optional
+        Rate evaluator ``eval_rates(time, states)``; defaults to
+        ``unit.unit_model``.
+
+    Returns
+    -------
+    ndarray
+        Independent derivative array [state units/s].
+
+    Raises
+    ------
+    RuntimeError
+        The unit returns the wrong number of rates or fails without clampable
+        negative inventory states.
+    """
+    if eval_rates is None:
+        def eval_rates(t_eval, y_eval):
+            return unit.unit_model(time=t_eval, states=y_eval)
+
+    if getattr(backend, '_trial_deficits', None) is None:
+        rates = eval_rates(time, states)  # [native units/s]
+    else:
+        try:
+            rates = eval_rates(time, states)  # [native units/s]
+            clamp = _needs_boundary_clamp(unit, states, np.asarray(rates, dtype=float))
+        except InventoryTrialError:
+            clamped = _boundary_values(unit, states)  # [native units]
+            if clamped is states:
+                raise
+            rates = eval_rates(time, clamped)  # [native units/s]
+        else:
+            if clamp:
+                clamped = _boundary_values(unit, states)  # [native units]
+                if clamped is not states:
+                    rates = eval_rates(time, clamped)  # [native units/s]
+    if len(rates) != len(states):
+        raise RuntimeError(f"Model returned {len(rates)} values for {len(states)} states.")
+    return np.array(rates, dtype=float, copy=True)
 
 
 def _assimulo_rates(time, states, sw=None, *, backend, unit):
@@ -420,12 +642,7 @@ def _assimulo_rates(time, states, sw=None, *, backend, unit):
     RuntimeError
         The unit returns the wrong number of rates or consumes an empty pool.
     """
-    if getattr(backend, '_trial_deficits', None) is not None:
-        states = _boundary_values(unit, states)  # [native units], RHS only
-    rates = unit.unit_model(time=time, states=states)  # [native units/s]
-    if len(rates) != len(states):
-        raise RuntimeError(f"Model returned {len(rates)} values for {len(states)} states.")
-    return np.array(rates, dtype=float, copy=True)
+    return _eval_signed_or_boundary(unit, backend, time, states)
 
 
 class AssimuloBackend(_AssimuloOptions, IntegratorBackend):
@@ -625,7 +842,10 @@ class AssimuloBackend(_AssimuloOptions, IntegratorBackend):
 
         self._solver.initialize()
 
-        self._stop_atol = self._solver.atol  # [native units per state]
+        self._initial_states = states_init.copy()  # [native units per state]
+        self._stop_atol = np.broadcast_to(
+            np.asarray(self._solver.atol, dtype=float), states_init.shape
+        ).copy()  # [native units per state]
         return _simulate_cvode(unit, final_time, time_grid)
 
     def set_ode_problem(
@@ -759,6 +979,10 @@ class AssimuloDAEBackend(_AssimuloOptions, IntegratorBackend):
 
         self.eval_sens = False
         self.jac_v_prod = False
+        self._trial_deficits = None
+        self._stop_columns = set()
+        self._stop_atol = None
+        self._initial_states = None
 
     def set_linear_solver(self, kind):
 
@@ -782,10 +1006,7 @@ class AssimuloDAEBackend(_AssimuloOptions, IntegratorBackend):
         differential = ~algebraic
 
         def residual(time, states, derivatives, sw=None):
-            values = np.asarray(
-                unit.unit_model(time=time, states=states),
-                dtype=float,
-            )
+            values = _eval_signed_or_boundary(unit, self, time, states)  # [native units/s]
 
             return np.where(
                 differential,
@@ -856,6 +1077,8 @@ class AssimuloDAEBackend(_AssimuloOptions, IntegratorBackend):
 
         if events:
             attach_assimulo_events(problem, unit, implicit=True)
+            if any(event.terminal for event in events):
+                problem.step_events = partial(_check_cvode_step, unit)
 
         self._problem = problem
 
@@ -940,13 +1163,12 @@ class AssimuloDAEBackend(_AssimuloOptions, IntegratorBackend):
 
         self._solver.make_consistent('IDA_YA_YDP_INIT')
 
+        self._initial_states = states_init.copy()  # [native units per state]
+        self._stop_atol = np.broadcast_to(
+            np.asarray(self._solver.atol, dtype=float), states_init.shape
+        ).copy()  # [native units per state]
         # IDA returns derivatives as well; the vessel only consumes (t, y).
-        time, states, _ = self._solver.simulate(
-            final_time,
-            ncp_list=time_grid,
-        )
-
-        return time, states
+        return _simulate_cvode(unit, final_time, time_grid, implicit=True)
 
 class DiffeqpyBackend(IntegratorBackend):
     """
@@ -2349,7 +2571,10 @@ class ScipyBackend(IntegratorBackend):
             return self._rhs(time, states)
         self._trial_deficits = deficits
         try:
-            rates = self._rhs(time, _boundary_values(unit, states) if terminal else states)
+            if terminal:
+                rates = _eval_signed_or_boundary(unit, self, time, states, eval_rates=self._rhs)
+            else:
+                rates = self._rhs(time, states)
             if settings.get('first_step') is not None and not terminal:
                 if deficits or not np.all(np.isfinite(rates)):
                     raise InventoryTrialError("Retry without the imposed first step")
@@ -2357,7 +2582,9 @@ class ScipyBackend(IntegratorBackend):
         finally:
             self._trial_deficits = None
 
-    def _at_empty_root(self, result, column: int, spacing: float) -> bool:
+    def _at_empty_root(self, result, column: int, spacing: float,
+                       candidate_columns: tuple[int, ...] = (),
+                       initial: np.ndarray | None = None) -> bool:
         """Check a negative terminal residual against the actual event surface.
 
         Parameters
@@ -2368,12 +2595,19 @@ class ScipyBackend(IntegratorBackend):
             Packed inventory index.
         spacing : float
             One representable increment at the initial inventory [native units].
+        candidate_columns : tuple of int, optional
+            Other material columns that experienced trial deficits on this
+            segment and may define the triggering terminal surface.
+        initial : ndarray, optional
+            Segment-start packed state vector [native state units] for computing
+            per-column spacing.
 
         Returns
         -------
         bool
-            True if this component defines the stop at zero and was still
-            feasible within the root finder's time resolution.
+            True if this component defines the stop at zero (or crossed zero
+            coincidently with a defining deficit column within Brent's time
+            resolution) and was still feasible just before the root.
         """
         index, time, states = self.find_boundary(result)
         event = self._events[index]
@@ -2384,14 +2618,33 @@ class ScipyBackend(IntegratorBackend):
         # assuming a constant depletion rate or relaxing the whole trajectory.
         step = result.last_step
         earlier = max(step.t_old, time - _root_resolution(time))  # [s]
-        # A time-only stop cannot justify a negative mass. Require the
-        # surface to change to zero when this component alone is zeroed.
-        if step(earlier)[column] < -spacing or event(time, states) == 0.:
+        earlier_states = step(earlier)  # [native state units]
+        if earlier_states[column] < -spacing:
             return False
-        boundary = states.copy()  # [native state units], probe only
-        boundary[column] = 0.
         try:
-            return event(time, boundary) == 0.
+            # First check whether this column itself defines the triggered
+            # terminal surface (or any other active terminal surface).
+            if _defines_zero_surface(event, time, states, column, spacing):
+                return True
+            for other_index, other_event in enumerate(self._events):
+                if (other_index == index or other_event.disarmed
+                        or not other_event.unit.compiled_events[other_index].terminal):
+                    continue
+                if _defines_zero_surface(other_event, time, states, column, spacing):
+                    return True
+            # Otherwise accept a co-depleting column when another candidate
+            # column genuinely defines the triggered terminal surface and this
+            # column was still feasible just before the root window.
+            for other in candidate_columns:
+                if other == column:
+                    continue
+                other_spacing = (np.spacing(abs(initial[other]))
+                                 if initial is not None else spacing)  # [native inventory units]
+                if earlier_states[other] < -other_spacing:
+                    continue
+                if _defines_zero_surface(event, time, states, other, other_spacing):
+                    return True
+            return False
         finally:
             # Native event evaluation also updates the phase and event cache.
             event(time, states)
@@ -2464,18 +2717,30 @@ class ScipyBackend(IntegratorBackend):
             times, rows = map(np.asarray, zip(*solver.negative))
             inside = times < stop if result.status == 1 else times <= stop
             histories.append((times[inside], rows[inside]))
+        atol_vec = np.broadcast_to(
+            np.asarray(settings.get('atol', _DEFAULT_SCIPY_ATOL), dtype=float),
+            initial.shape,
+        )  # [native state units]
+        deficit_columns = tuple(
+            unit.solver_state_collection.slices[key].start + int(col)
+            for key, components in deficits.items()
+            for col in np.flatnonzero(components)
+        )
+        at_terminal_stop = terminal and result.status == 1
         for key, components in deficits.items():
             part = unit.solver_state_collection.slices[key]
             for column in part.start + np.flatnonzero(components):
                 spacing = np.spacing(abs(initial[column]))  # [native inventory units]
+                allowance = (spacing if at_terminal_stop
+                             else max(spacing, float(atol_vec[column])))  # [native inventory units]
                 for times, rows in histories:
                     if not len(times):
                         continue
-                    invalid = rows[:, column] < -spacing
+                    invalid = rows[:, column] < -allowance
                     if not invalid.any():
                         continue
-                    if (terminal and result.status == 1 and np.all(times[invalid] == stop)
-                            and self._at_empty_root(result, column, spacing)):
+                    if (at_terminal_stop and np.all(times[invalid] == stop)
+                            and self._at_empty_root(result, column, spacing, deficit_columns, initial)):
                         continue
                     raise RuntimeError(f"Inventory depletion during integration for {key}")
         return result
