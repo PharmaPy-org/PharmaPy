@@ -848,8 +848,21 @@ def test_large_unrelated_carrier_does_not_suppress_trace_intermediate_arming(lim
     assert solver.statistics['nrestarts'] == 1
 
 
-def test_stiff_reversible_equilibrium_rearms_without_restart_chatter():
-    """Default LSODA completes stiff reversible A<->B->C without hitting max_restarts."""
+@pytest.mark.parametrize('options, limit_kg', [
+    ({}, None),
+    ({}, 1e-9),  # [kg], tighter than default 1e-6 atol
+    ({'rtol': 1e-8, 'atol': 1e-10}, 0.),  # [kg], tight tolerance with zero reporting limit
+])
+def test_stiff_reversible_equilibrium_rearms_without_restart_chatter(options, limit_kg):
+    """LSODA completes stiff reversible A<->B->C without hitting max_restarts.
+
+    Parameters
+    ----------
+    options : dict
+        SciPy solver tolerance options.
+    limit_kg : float or None
+        Optional explicit negative-inventory reporting limit [kg].
+    """
     class _StiffReversible(SequentialReaction):
         """Reversible ``A <-> B -> C`` with rates 100, 1e4, and 50 [1/s]."""
 
@@ -861,11 +874,24 @@ def test_stiff_reversible_equilibrium_rearms_without_restart_chatter():
             drain = 50. * mass[1]  # [kg/s]
             return TransferResult({key: np.array([-forward, forward - drain, drain, 0.])}, {}, 0.)
 
-    solver = ScipyBackend(method='LSODA', inventory_boundaries=True)
+    key = StateKey('mass_j', PhaseRef('liquid', 0))
+    solver = ScipyBackend(
+        options=options,
+        method='LSODA',
+        inventory_boundaries=True,
+        inventory_limits=None if limit_kg is None else {key: limit_kg},
+    )
     unit = vessel(solver, mechanism=_StiffReversible(constant=1.))
     unit.Phases[0].updatePhase(mass=2., mass_frac=[0.5, 0., 0., 0.5])  # [kg], [-]
+    if limit_kg == 0.:
+        # Integration completes without chatter (2 restarts), then strict zero-limit reporting rejects -2e-15 kg.
+        with pytest.raises(RuntimeError, match='nonnegative inventory constraint'):
+            unit.solve_unit(time_grid=np.linspace(0., 60., 21), verbose=False)  # [s]
+        assert solver.statistics['nrestarts'] == 2
+        return
     times, states = unit.solve_unit(time_grid=np.linspace(0., 60., 21), verbose=False)  # [s]
     assert times[-1] == pytest.approx(60., abs=0., rel=0.)  # [s]
+    assert solver.statistics['nrestarts'] == 2
     assert np.all(states.sum(axis=1) == pytest.approx(2., abs=1e-10, rel=0.))  # [kg]
 
 

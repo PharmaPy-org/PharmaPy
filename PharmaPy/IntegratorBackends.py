@@ -93,8 +93,9 @@ _COINCIDENT_OVERSHOOT_FACTOR = 4.  # [-]
 # Heuristic arming fraction for never-depleted empty pools: 0.1% of the active
 # acceptance tolerance (atol or inventory_limits) catches trace intermediates
 # peaking below atol while staying above solver cancellation noise. After a
-# pool's first depletion restart, it re-arms at full tolerance to avoid chatter
-# on stiff reversible equilibria.
+# pool's first depletion restart, it re-arms at the solver's atol so tight
+# inventory_limits (such as 0 or 1e-9 kg) do not trigger restart chatter on
+# stiff reversible equilibria, while check_inventory still enforces them.
 _EMPTY_POOL_ARM_FRACTION = 1e-3  # [-]
 _DEFAULT_SCIPY_ATOL = 1e-6  # [native state units], scipy.integrate.solve_ivp default atol
 
@@ -3449,7 +3450,7 @@ class ScipyBackend(IntegratorBackend):
         for column in self._material_columns:
             tol_col = float(eff_tol[column])  # [native state units]
             arm_level = (
-                tol_col if column in rearm_set
+                float(atol_vec[column]) if column in rearm_set
                 else max(col_roundoff.get(column, 0.), _EMPTY_POOL_ARM_FRACTION * tol_col)
             )  # [native state units]
             root = partial(_depleted, column, armed, arm_level)
