@@ -5,7 +5,7 @@
   "description": null,
   "model": {
     "name": "examples.bioreactors.cho_k1_fed_batch.cho_calibration:predict_cho_run",
-    "revision": "e694e5e0ef3ad2f60430c7abc8f74414e68ef5eb",
+    "revision": "e6d28672f20d3bf3f77cdd201b121b510b0d57d5",
     "pharmapy_version": "0.0.1",
     "description": "Schema-3 configured-kinetics + working-volume unstructured CHO-K1 fed-batch model (structurally informed by Xing et al., Biotechnol. Prog. 2010, 26(1), 208-219, DOI 10.1002/btpr.284, and hybridoma kinetic-structure precedent Jang & Barford, Biochem. Eng. J. 2000, 4(2), 153-168) fitted in log10 parameter space to homogeneous TCX6D runs EXP012_R01 and EXP012_R02."
   },
