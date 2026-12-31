@@ -5,6 +5,7 @@ source revision c8d18b53, not generated evidence. These audits preserve
 the nominal profile scenario and distinguish it from logged glucose-feed totals.
 """
 
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -17,7 +18,7 @@ from PharmaPy.Bioreactors import (
     BioreactorUnitConverter, build_bioreactor, predict_measurements, read_observations, sampling_times,
 )
 from PharmaPy.Bioreactors.diagnostics import observation_report
-from .input_helpers import read_input_json
+from .input_helpers import canonical_input, read_input_json
 
 
 pytestmark = pytest.mark.integration
@@ -163,3 +164,67 @@ def test_source_measurements_reach_native_predictions(run):
             for time, error in zip(times[order][mask], errors[mask]):
                 print(f'  {time:g} h: {error:+.6f} g/L')
             assert metrics['rmse'] <= ceiling, (run, name, phase, metrics)
+
+
+@pytest.mark.parametrize('run', ['F10', 'F11'])
+def test_baseline_predictions_cover_every_source_observation(run):
+    folder = EXAMPLE / 'reference/inputs' / run
+    declaration = read_input_json(EXAMPLE / 'reference/observations.json')
+    source = read_input_json(EXAMPLE / f'reference/{run}.json')['measurements']
+    observations = read_observations(declaration, source)
+    for name, entry in source.items():
+        np.testing.assert_array_equal(observations.measurements[name].values, entry['g_l'])
+        np.testing.assert_allclose(observations.measurements[name].x,
+                                   np.asarray(entry['time_h']) * 3600., rtol=1e-15)
+    case = read_input_json(folder / 'case.json')
+    mechanism = read_input_json(folder / 'mechanism.json')
+    assembly = build_bioreactor(canonical_input(case, mechanism), thermo_path=str(folder / 'thermo.json'))
+    histories = assembly.solve(report_times=sampling_times(observations))
+    prediction = predict_measurements(assembly, histories, declaration, observations)
+    post_declaration = copy.deepcopy(declaration)
+    for field in post_declaration['fields'].values():
+        field['event_side'] = 'post'
+    post = predict_measurements(assembly, histories, post_declaration,
+                                read_observations(post_declaration, source))
+    names = list(assembly.phase.name_species)
+    rows = np.concatenate([h.time for h in histories])
+    masses = np.concatenate([h.mass_j_liquid0 for h in histories])
+    volumes = np.concatenate([np.asarray(h.vessel_vol).reshape(-1) for h in histories])
+    for name, measurement in prediction.measurements.items():
+        values = measurement.values  # [declared field units]
+        assert values.shape == observations.measurements[name].values.shape
+        assert np.isfinite(values).all() and values.min() >= 0.
+        # Independent read of the first recorded state at each sampling time [g/L].
+        first = [np.flatnonzero(rows == t)[0] for t in observations.measurements[name].x]
+        expected = masses[first, names.index(name)] / volumes[first]
+        np.testing.assert_allclose(values, expected, rtol=1e-14)
+        # Well-mixed withdrawal leaves concentrations unchanged, so the
+        # declared pre-sample side is not a modeling choice here.
+        np.testing.assert_allclose(post.measurements[name].values, values, rtol=1e-12)
+    # Amount basis for a species that is not first in the phase: the molecular
+    # weight must be the measured species' own, read here from thermo.json.
+    assert names.index('glucose') > 0
+    molar = copy.deepcopy(declaration)
+    molar['fields']['glucose']['unit'] = 'mmol/L'
+    glucose_mw = read_input_json(folder / 'thermo.json')['glucose']['mw']  # [g/mol]
+    molar_source = copy.deepcopy(source)
+    molar_source['glucose']['g_l'] = (np.asarray(source['glucose']['g_l']) * 1000. / glucose_mw).tolist()  # [mmol/L], declared column now converted
+    molar_prediction = predict_measurements(assembly, histories, molar,
+        read_observations(molar, molar_source))
+    np.testing.assert_allclose(molar_prediction.measurements['glucose'].values,
+                               prediction.measurements['glucose'].values * 1000. / glucose_mw, rtol=1e-14)
+
+
+def test_reconciled_source_campaign(tmp_path):
+    """Compare both mechanisms on the same prepared observations and operations."""
+    import matplotlib.pyplot as plt
+    from .test_bioreactor_ecoli_reconciliation import compare_campaigns, run_campaign
+
+    inputs = EXAMPLE / 'reference/inputs'
+    try:
+        direct = run_campaign(EXAMPLE / 'direct', inputs, tmp_path / 'direct')
+        reconciled = run_campaign(EXAMPLE / 'reconciliation', inputs / 'reconciliation',
+                                  tmp_path / 'reconciliation')
+        compare_campaigns(reconciled, direct)
+    finally:
+        plt.close('all')

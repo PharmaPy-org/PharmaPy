@@ -33,11 +33,11 @@ from PharmaPy.Metabolic.pathways import (
 )
 
 from .culture import (CultureModelDefinition, CultureSnapshot,
-                      _validate_graph, _evaluate, _references)
+                      _validate_graph, _evaluate, _references, _validate_references)
 from .BioreactorUnitConverter import BioreactorUnitConverter
 from .input_format import _finite_number
 from .inventory import InventoryAvailability, LinearInventoryAvailability
-from .rate_providers import RateProviderResult, build_rate_provider
+from .rate_providers import RateProviderResult, RuleGraphRateProvider, build_rate_provider
 
 
 # Keep auxiliary biological inventories separate from native liquid mass.
@@ -401,7 +401,7 @@ class WorkingVolume(Mechanism):
         Parameters
         ----------
         **kwargs
-            Native mechanism arguments; unused.
+            Native arguments; ``process`` identifies the owner in replay metadata.
 
         Returns
         -------
@@ -409,11 +409,67 @@ class WorkingVolume(Mechanism):
             ``d(working_volume)/dt`` [m3/s]; no species mass is transferred.
         """
         return TransferResult(state_rates={self.solver_state_keys[0]: self.volume_rate},
-                              aux={}, net_mass_rate=0.)
+                              aux={"process": kwargs.get("process")}, net_mass_rate=0.)
 
 
-# Evaluate explicit biological rates on native phase states.
-class ConfiguredRates(Mechanism):
+# Share native output registration without adding differential state variables.
+class ReportedRates:
+    """Register input-declared algebraic rates without modifying material balances."""
+
+    def _set_reported_rates(self, reports: Mapping, *, expressions: bool = False) -> None:
+        """Validate named diagnostic declarations.
+
+        Parameters
+        ----------
+        reports : Mapping
+            Output name to rule identifier, unit and physical basis.
+        expressions : bool, optional
+            Allow post-reconciliation expressions instead of kinetic rules.
+
+        Raises
+        ------
+        ValueError
+            A declaration lacks a valid name, rule, unit or basis.
+        """
+        self.reported_rates = dict(reports)
+        for name, entry in self.reported_rates.items():
+            if (not isinstance(name, str) or not name.isidentifier()
+                    or not isinstance(entry, dict)
+                    or any(not isinstance(entry.get(key), str) or not entry[key]
+                           for key in ('unit', 'basis'))):
+                raise ValueError('reported_rates require named rule, unit and physical basis')
+            if expressions and set(entry) == {'expression', 'unit', 'basis'}:
+                if not isinstance(entry['expression'], dict):
+                    raise ValueError('reported expression must be a mapping')
+            elif (set(entry) != {'rule', 'unit', 'basis'}
+                  or not isinstance(entry['rule'], str) or not entry['rule']):
+                raise ValueError('reported_rates require named rule, unit and physical basis')
+
+    def add_output_state_variables(self, state_collection, overwrite=False, *, process) -> None:
+        """Register optional rate diagnostics through native output-state hooks.
+
+        Parameters
+        ----------
+        state_collection : StateCollection
+            Native output collection; solver states are not modified.
+        overwrite : bool, optional
+            Native duplicate-key policy. Defaults to False.
+        process : IntraPhaseProcess
+            Owner supplying the phase reference.
+        """
+        phase = self.owning_phase
+        reserved = phase.amount_names | phase.composition_names | set(state_collection.names())
+        reserved.update(state.name for mechanism in phase.mechanisms
+                        for state in mechanism.solver_states)
+        suffix = f"_{process.phaseref.phase_type}{process.phaseref.index}"
+        for name, entry in self.reported_rates.items():
+            if name.removesuffix(suffix) in reserved:
+                raise ValueError(f"reported_rates name {name!r} conflicts with a native state")
+            state_collection.add(StateVariable(
+                name, 1, entry['unit'], state_type='post', phaseref=process.phaseref,
+                compute_value=self.compute_reported_rate), overwrite)
+
+class ConfiguredRates(ReportedRates, Mechanism):
     """Map user-defined volumetric kinetic rules to native species mass balances.
 
     Each phase species named in ``species_mass_rates`` receives the volumetric
@@ -469,12 +525,7 @@ class ConfiguredRates(Mechanism):
         self.conditions = dict(conditions)
         self.definition = SimpleNamespace(rule_graph=model['rule_graph'],
                                           parameters=parameters, constants=model.get('constants', {}))
-        self.reported_rates = dict(model.get('reported_rates', {}))
-        for name, entry in self.reported_rates.items():
-            if (not isinstance(name, str) or not name.isidentifier()
-                    or not isinstance(entry, dict) or set(entry) != {'rule', 'unit', 'basis'}
-                    or any(not isinstance(value, str) or not value for value in entry.values())):
-                raise ValueError('reported_rates require named rule, unit and physical basis')
+        self._set_reported_rates(model.get('reported_rates', {}))
         rules = (*model['species_mass_rates'].values(),
                  *(entry['rule'] for entry in self.reported_rates.values()))
         _validate_graph(self.definition, () if rate_provider is not None else rules)
@@ -532,31 +583,8 @@ class ConfiguredRates(Mechanism):
             raise ValueError('provider output units disagree with configured volumetric rates')
         return result
 
-    def add_output_state_variables(self, state_collection, overwrite=False, *, process):
-        """Register optional rate diagnostics through native output-state hooks.
-
-        Parameters
-        ----------
-        state_collection : StateCollection
-            Native output collection; solver states are not modified.
-        overwrite : bool, optional
-            Native duplicate-key policy. Defaults to False.
-        process : IntraPhaseProcess
-            Owner supplying the phase reference.
-        """
-        phase = self.owning_phase
-        reserved = phase.amount_names | phase.composition_names | set(state_collection.names())
-        reserved.update(state.name for mechanism in phase.mechanisms
-                        for state in mechanism.solver_states)
-        suffix = f"_{process.phaseref.phase_type}{process.phaseref.index}"
-        for name, entry in self.reported_rates.items():
-            if name.removesuffix(suffix) in reserved:
-                raise ValueError(f"reported_rates name {name!r} conflicts with a native state")
-            state_collection.add(StateVariable(
-                name, 1, entry['unit'], state_type='post', phaseref=process.phaseref,
-                compute_value=self.compute_reported_rate), overwrite)
-
-    def compute_reported_rate(self, state_var, time, completed_state, context, **kwargs):
+    def compute_reported_rate(self, state_var: StateVariable, time: float,
+                              completed_state: Mapping, context, **kwargs) -> float:
         """Evaluate a diagnostic on the replay vessel's accepted phase state.
 
         Parameters
@@ -624,12 +652,12 @@ class ConfiguredRates(Mechanism):
         process : IntraPhaseProcess
             Native process holding the phase reference.
         **kwargs
-            Native mechanism arguments; unused.
+            Native arguments; ``process`` identifies the owner in replay metadata.
 
         Returns
         -------
         TransferResult
-            Species mass rates [kg/s] and the provider result in ``aux``.
+            Species mass rates [kg/s], provider result and owning process in ``aux``.
 
         Raises
         ------
@@ -642,7 +670,7 @@ class ConfiguredRates(Mechanism):
         mass_rates = np.array([rates[self.outputs[n]] if n in self.outputs else 0.  # [kg/s]
                                for n in phase.name_species]) * self.rate_scale * phase.vol
         return TransferResult({StateKey('mass_j', process.phaseref): mass_rates},
-                              {'rate_provider': result}, float(mass_rates.sum()))
+                              {'rate_provider': result, 'process': process}, float(mass_rates.sum()))
 
 
 # Preserve exact stationarity when two resolved flows cancel at an empty pool.
@@ -909,8 +937,9 @@ class PathwayMetabolism(Mechanism):
         -------
         TransferResult
             Species mass rates [kg/s], biomass rate [kgDW/s], and the pathway
-            solution and rate-provider result in ``aux``. Zero biomass returns no
-            metabolic source or LP solution; physical gas transfer remains active.
+            solution, owning process and rate-provider result in ``aux``. The material
+            rate error budget [kg/s] bounds arithmetic only and preserves signed rates.
+            Zero biomass leaves only physical gas transfer active.
 
         Raises
         ------
@@ -957,7 +986,8 @@ class PathwayMetabolism(Mechanism):
             return TransferResult(
                 state_rates={StateKey('mass_j', phase_ref): species_rate,
                              StateKey('biomass_kg', phase_ref): 0.},
-                aux={'population_status': 'absent', 'pathway_solution': None},
+                aux={'population_status': 'absent', 'pathway_solution': None,
+                     'process': kwargs.get('process')},
                 net_mass_rate=float(species_rate.sum()))
         inlet_mass = kwargs.get('inlet_rates', {}).get(StateKey('mass_j', phase_ref),  # [kg/s]
                                                       np.zeros(phase.num_species))
@@ -1007,10 +1037,20 @@ class PathwayMetabolism(Mechanism):
         self.last_provider_result = provider_result
         per_second = self.unit_converter.per_second  # [1/s per 1/flux time]
 
+        # A dot product followed by one transfer addition has at most n+1
+        # rounding stages per term. Bound cancellation before converting the
+        # signed result to mass, using only the actual fluxes (not LP bounds).
+        operations = (len(solution.fluxes) + 1) * np.finfo(float).eps  # [-]
+        gamma = operations / (1. - operations)  # [-], standard gamma_(n+1)
+        scale = abs(source_matrix) @ abs(solution.fluxes) + abs(transfer_rates)  # [mol/s]
+        molecular_weights = np.asarray(phase.mw)[indices]  # [g/mol]
         species_mass_rate = np.zeros(phase.num_species)  # [kg/s]
-        species_mass_rate[indices] = self.unit_converter.mass_rates(  # [kg/s]
-            source_matrix @ solution.fluxes + transfer_rates, np.asarray(phase.mw)[indices],
+        species_mass_rate[indices] = self.unit_converter.mass_rates(
+            source_matrix @ solution.fluxes + transfer_rates, molecular_weights,
             amount_unit='mol', time_unit='s')
+        budget = np.zeros_like(species_mass_rate)  # [kg/s]
+        budget[indices] = self.unit_converter.mass_rates(
+            gamma * scale, molecular_weights, amount_unit='mol', time_unit='s')
         transfer_mass = np.zeros_like(species_mass_rate)  # [kg/s]
         transfer_mass[indices] = self.unit_converter.mass_rates(
             transfer_rates, np.asarray(phase.mw)[indices], amount_unit='mol', time_unit='s')
@@ -1024,13 +1064,15 @@ class PathwayMetabolism(Mechanism):
                 StateKey("biomass_kg", phase_ref): biomass_rate,
             },
             aux={"pathway_solution": solution, "rate_provider": provider_result,
-                 "material_cancellation": {StateKey("mass_j", phase_ref): cancellation}},
+                 "material_cancellation": {StateKey("mass_j", phase_ref): cancellation},
+                 "material_rate_error_budget": {StateKey("mass_j", phase_ref): budget},
+                 "process": kwargs.get("process")},
             net_mass_rate=float(species_mass_rate.sum() + biomass_rate),
         )
 
 
 # Reconcile biological targets before constructing accepted source terms.
-class RateReconciledCulture(Mechanism):
+class RateReconciledCulture(ReportedRates, Mechanism):
     """Reconcile an arbitrary kinetic rule graph with an input-declared network.
 
     Kinetic rules predict exchange fluxes; a steady-state network closure
@@ -1135,6 +1177,19 @@ class RateReconciledCulture(Mechanism):
             raise ValueError("conditions must be supplied explicitly")
         self.conditions = dict(conditions)
         outputs = definition.kinetic_outputs
+        states = set(CultureSnapshot.__annotations__) - {'concentrations_mmol_l'}
+        states.add('viable_cell_density_million_ml')
+        available = dict(state=states, condition=self.conditions, parameter=definition.parameters,
+                         constant=definition.constants, concentration=definition.extracellular_species)
+        self._set_reported_rates(outputs.get('reported_rates', {}), expressions=True)
+        for name, entry in self.reported_rates.items():
+            if 'expression' in entry:
+                _validate_references(entry['expression'], f'reported_rates.{name}',
+                                     ref=None, accepted_flux=reactions, **available)
+                continue
+            expected = self.unit_converter.expected_rate_units.get(entry['rule'], entry['unit'])
+            if expected != entry['unit']:
+                raise ValueError('a rule cannot have conflicting source and reported units')
         growth_reaction = outputs.get("growth_reaction")
         if growth_reaction is not None:
             if growth_reaction not in dict(outputs["exchange_fluxes"]):
@@ -1144,6 +1199,9 @@ class RateReconciledCulture(Mechanism):
                 raise ValueError("growth_flux_to_per_day must be finite and positive")
         required_outputs = tuple(dict.fromkeys((
             outputs["growth"], outputs["death"],
+            *(entry['rule'] for entry in self.reported_rates.values() if 'rule' in entry),
+            *(rule for entry in self.reported_rates.values() if 'expression' in entry
+              for rule in sorted(_references(entry['expression']))),
             *((outputs["dead_removal"],) if outputs.get("dead_removal") else ()),
             *dict(outputs["exchange_fluxes"]).values(),
             *(item["rate_output"] for item in definition.degradation_mappings),
@@ -1157,16 +1215,18 @@ class RateReconciledCulture(Mechanism):
             expression = declaration['expression']
             try:
                 flux_names = _references(expression, 'accepted_flux')
-                rate_names = _references(expression)
+                _validate_references(expression, 'expression', ref=required_outputs,
+                                     accepted_flux=None, **available)
             except ValueError as error:
                 raise ValueError(f'death_increment: {error}') from error
             if flux_names - set(outputs['exchange_fluxes']):
                 raise ValueError('death_increment references an undeclared exchange flux')
-            if rate_names - set(required_outputs):
-                raise ValueError('death_increment references an unavailable provider output')
         self.rate_provider = build_rate_provider(
             rate_provider, definition, required_outputs
         )
+        if isinstance(self.rate_provider, RuleGraphRateProvider):
+            for rule in definition.rule_graph:
+                _validate_references(rule['expression'], rule['identifier'], ref=None, **available)
         groups = {name: 'exchange' for name in outputs['exchange_fluxes']
                   if name not in definition.untargeted_exchanges}
         if definition.product_mapping['reaction'] in groups:
@@ -1213,6 +1273,99 @@ class RateReconciledCulture(Mechanism):
             setattr(self, name, value)
         self._update_exposed_attributes()
         self._timers = {}
+
+    def _snapshot(self, phase: LiquidPhase, completed_state: Mapping) -> CultureSnapshot:
+        """Build the same accepted-state view for kinetics and result replay.
+
+        Parameters
+        ----------
+        phase : LiquidPhase
+            Liquid masses [kg], volume [m3] and temperature [K].
+        completed_state : Mapping
+            Native state keys with declared population/product units.
+
+        Returns
+        -------
+        CultureSnapshot
+            Concentrations [mmol/L], volume [L], temperature [K] and populations.
+        """
+        values = {  # [declared population/product units], indexed by native state name.
+            key.name: float(completed_state[key])
+            for key in self.solver_state_keys
+        }
+        volume_l = biological_volume(phase) * 1000.0  # [L], auxiliary populations/product are separate
+        concentrations = {  # [mmol/L]
+            name: float(mass / mw * 1e6 / volume_l)
+            for name, mass, mw in zip(phase.name_species, phase.mass_j, phase.mw)
+            if name in self.definition.extracellular_species
+        }
+        snapshot_values = values
+        if self.population_state == 'biomass_kg':
+            snapshot_values = dict(viable_cells_million=0., dead_cells_million=0.,
+                                   ivcd_million_cell_day_per_ml=0., **values)
+        snapshot = CultureSnapshot(concentrations, volume_l, **snapshot_values)
+        return snapshot
+
+    def compute_reported_rate(self, state_var: StateVariable, time: float,
+                              completed_state: Mapping, context, **kwargs) -> float:
+        """Report kinetic targets or expressions of accepted instantaneous fluxes.
+
+        Parameters
+        ----------
+        state_var : StateVariable
+            Output field carrying its declared unit and phase identity.
+        time : float
+            Reporting time [s].
+        completed_state : Mapping
+            Accepted native state, including population quantities.
+        context : MultiPhaseVessel
+            Isolated native replay vessel with accepted phase values.
+        **kwargs
+            Additional native output context.
+
+        Returns
+        -------
+        float
+            Diagnostic in its declared unit. A rule reports kinetic demand;
+            an expression uses the accepted instantaneous fluxes at the replay
+            state, including inlet/outlet supply. It does not reconstruct a
+            past fixed-step average or assert transfer capacity.
+
+        Raises
+        ------
+        ValueError
+            Provider units disagree with the diagnostic declaration, or the
+            expression produces a nonfinite value.
+        MetabolicInfeasibleError, MetabolicNumericalError
+            Native replay cannot accept the constrained flux solution.
+
+        Notes
+        -----
+        ``accepted_flux`` leaves use original network coordinates without
+        conversion, including each reaction's amount, population and time
+        basis. Expressions must explicitly convert heterogeneous flux units.
+        Native replay isolates these evaluations from the integration state.
+        """
+        phase = context.phase_states.get_phase(state_var.phaseref)
+        snapshot = self._snapshot(phase, completed_state)
+        entry = self.reported_rates[state_var.name]
+        if 'expression' in entry:
+            # Reuse native source assembly so inventory constraints see actual
+            # inlet and withdrawal supply, rather than a separately solved model.
+            _, buffer = context.material_balances(time, completed_state, limiter_dt=0.)  # [s]; instantaneous replay.
+            auxiliary = next(item for item in buffer.aux[buffer.INTRAPHASE]
+                             if item['process'].mechanism is self)
+            solution = auxiliary['flux_solution']
+            fluxes = dict(zip(solution.reaction_ids, solution.fluxes))  # [network flux units]
+            value = float(_evaluate(entry['expression'], auxiliary['rate_provider'].rates,
+                          self.definition, snapshot, self.conditions, fluxes))  # [entry unit]
+            if not np.isfinite(value):
+                raise ValueError('reported expression must produce a finite value')
+            return value
+        result = self.rate_provider.evaluate(snapshot, self.conditions)
+        if result.units.get(entry['rule']) != entry['unit']:
+            raise ValueError('provider output units disagree with reported rates')
+        return result.rates[entry['rule']]
 
     # Report represented conservation and preserve native lifecycle behavior.
     def audit_conservation(self):
@@ -1500,7 +1653,9 @@ class RateReconciledCulture(Mechanism):
         Returns
         -------
         TransferResult
-            Material [kg/s] and auxiliary state rates [state unit/s] with diagnostics.
+            Species mass rates [kg/s]; population rates [10^6 cell/s] or
+            [kgDW/s]; product rate [g/s]; IVCD rate [10^6 cell day/(mL s)]; and the
+            flux solution, owning process and provider result in ``aux``.
 
         Raises
         ------
@@ -1508,21 +1663,10 @@ class RateReconciledCulture(Mechanism):
             Invalid rates, infeasible constraints or failed numerical checks.
         """
         phase_ref = self.solver_state_keys[0].phaseref
-        values = {
-            key.name: float(completed_state[key])
-            for key in self.solver_state_keys
-        }
-        volume_l = biological_volume(phase) * 1000.0  # [L], auxiliary populations/product are separate
-        concentrations = {  # [mmol/L]
-            name: float(mass / mw * 1e6 / volume_l)
-            for name, mass, mw in zip(phase.name_species, phase.mass_j, phase.mw)
-            if name in self.definition.extracellular_species
-        }
-        snapshot_values = values
-        if self.population_state == 'biomass_kg':
-            snapshot_values = dict(viable_cells_million=0., dead_cells_million=0.,
-                                   ivcd_million_cell_day_per_ml=0., **values)
-        snapshot = CultureSnapshot(concentrations, volume_l, **snapshot_values)
+        snapshot = self._snapshot(phase, completed_state)
+        values = {key.name: float(completed_state[key]) for key in self.solver_state_keys}
+        volume_l = snapshot.volume_l  # [L].
+        concentrations = snapshot.concentrations_mmol_l  # [mmol/L].
         provider_result = self.rate_provider.evaluate(snapshot, self.conditions)
         self.unit_converter.validate_rate_units(provider_result.units)
         rules = provider_result.rates
@@ -1694,7 +1838,8 @@ class RateReconciledCulture(Mechanism):
             state_rates,
             {"flux_solution": solution, "rate_provider": provider_result,
              "material_cancellation": {material_key: cancellation},
-             "material_rate_error_budget": {material_key: material_budget}},
+             "material_rate_error_budget": {material_key: material_budget},
+             "process": kwargs.get("process")},
             float(species_rate.sum()),
         )
         self.previous_solution = self.last_solution = solution

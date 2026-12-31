@@ -1,4 +1,4 @@
-# E. Coli Yeast-Extract Fed-Batch Process
+# E. Coli Yeast-Extract Fed-Batch Process — source and assumptions
 
 Open `direct/workflow.ipynb` and run all cells. Each nominal case reads
 `mechanism.json` and `thermo.json` from its own folder under `direct/inputs/`.
@@ -12,9 +12,15 @@ doses, F10 delivers 15 mL/h from 16 h to 26.5 h. F11 delivers 10 mL/h for
 5 h then 20 mL/h for 5.5 h. Both include two 10 mL samples and one 5 mL
 nutrient-free addition.
 
-`ConfiguredRates` evaluates the JSON equations through the native vessel mass
-balances. `WorkingVolume` tracks liquid volume; native streams supply feeds and
-scheduled additions and samples update inventories between solves.
+## Native execution
+
+`ConfiguredRates` evaluates the direct rule graph; `RateReconciledCulture`
+reconciles kinetic targets against the declared network constraints. Both use
+`build_bioreactor`, `assembly.solve()` and native mass balances.
+All species, equations, coefficients, initial amounts, feed compositions and
+event schedules come from JSON. `WorkingVolume` integrates declared inlet
+flows; native streams supply feed mass. Additions and well-mixed withdrawals
+update inventories between ordinary native solves.
 
 Select `mechanism: "configured-kinetics"` using the same top-level input layout as the metabolic models. Fill `model.kinetics.rule_graph`, `species_mass_rates`, and `rate_unit`; inactive sections and `flux_time_unit` remain empty/null. The generic shared capabilities support batch and fed-batch, with named piecewise-constant inlets, additions, and sampling. A flow event replaces its named inlet; zero flow stops it. No organism-specific equations are embedded in the architecture.
 
@@ -47,7 +53,7 @@ Source: Schröder-Kleeberg et al. (2025), [Modelling of Escherichia coli Batch a
 - The model uses the authors’ feed-logging factor of 1.336 kg/L as an assumed stock density (see `reference/provenance.json`). Stock and base density (1 kg/L for base) affect carrier mass. The recipe specifies feed volume and glucose dose independently. Base is modeled as a nutrient-free addition, without ionic chemistry. Evaporation is omitted.
 - The configured BDF Jacobian perturbations avoid a failure near depletion. Absolute tolerance is 1e-15 in native solver units because the initial biomass inventory is of order 1e-7 kg; relative tolerance is 1e-10. These are numerical settings, not fitted biological coefficients.
 
-## Verification
+## Results and limits
 
 Run `MPLBACKEND=Agg python -m pytest tests/Bioreactor/test_bioreactor_ecoli_ye.py tests/Bioreactor/test_bioreactor_oxygen.py tests/Bioreactor/test_bioreactor_source_records.py`.
 The tests compare both nominal runs with independent concentration-based Radau balances,
@@ -95,3 +101,10 @@ deriving experimental acceptance limits.
 
 Oxygen demand is diagnostic. The model omits dissolved-oxygen feedback and
 transfer limits and uses the published coefficients without refitting.
+
+### Rate reconciliation
+
+Run `reconciliation/workflow.ipynb` for the same nominal cases with flux
+constraints. After source preparation, `verify_scenarios.py` compares stock
+and initial biomass assumptions and reports oxygen demand from both kinetic
+targets and accepted fluxes. See [the workflow](reconciliation/README.md).

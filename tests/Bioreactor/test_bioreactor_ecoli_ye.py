@@ -373,6 +373,19 @@ def test_batch_rejects_continuous_inlet():
         build_bioreactor(canonical_input(case, config), thermo_path=str(DIRECT / 'inputs/F10/thermo.json')).solve()
 
 
+def test_configured_kinetics_accepts_shared_blank_template_sections():
+    from PharmaPy.Bioreactors import build_bioreactor
+    case, config = [read_input_json(DIRECT / 'inputs/F10' / f)
+                    for f in ('case.json', 'mechanism.json')]
+    template = read_input_json(ROOT / 'doc/online_docs/bioreactors/templates/mechanism.json')
+    template['model']['kinetics'].update(config['model']['kinetics'])
+    config['model'] = template['model']
+    original = deepcopy((case, config))
+    assembly = build_bioreactor(canonical_input(case, config), thermo_path=str(DIRECT / 'inputs/F10/thermo.json'))
+    assert type(assembly.mechanism).__name__ == 'ConfiguredRates'
+    assert (case, config) == original
+
+
 def test_configured_batch_uses_the_same_builder_and_balances():
     from PharmaPy.Bioreactors import build_bioreactor
     case, config = [read_input_json(DIRECT / 'inputs/F10' / f)

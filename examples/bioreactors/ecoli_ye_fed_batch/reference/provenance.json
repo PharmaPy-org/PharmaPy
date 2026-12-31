@@ -16,6 +16,16 @@
         "uri": "https://www.mdpi.com/2306-5354/12/10/1081",
         "section": "Correction Statement",
         "role": "Publisher confirms republication correcting Equation 16 and readability of Equations 1 and 2; accessed 2026-12-02."
+      },
+      {
+        "uri": "https://www.nordzucker.com/en/wp-content/uploads/2020/08/Functional_prop_on_tech_level_uk_2020.pdf#page=18",
+        "section": "Page 18, Figure 1, Glucose curve (not glucose syrup or sucrose)",
+        "role": "Approximate aqueous glucose density at 20 degC versus mass percent; graph-read scenario values rounded to 0.01 kg/L."
+      },
+      {
+        "uri": "https://www.fao.org/4/ac183e/ac183e04.htm",
+        "section": "Section 4, Table I, 30 degC; EIFAC (1986)",
+        "role": "Freshwater oxygen saturation reference: moist air, 760 mmHg, zero salinity; 7.54 mg/L."
       }
     ],
     "sharing_conditions": "The article is CC BY 4.0. The TU Berlin project lists no separate data license. The article license does not establish redistribution permission for repository records.",
@@ -256,6 +266,30 @@
       "value": 1336.0,
       "unit": "g/L",
       "basis": "Original gravimetric-channel processing factor; not a measured stock density. See README feed-record audit."
+    },
+    "stock_60_percent": {
+      "mass_fraction": 0.6,
+      "density_kg_l": 1.28,
+      "basis": "Approximate glucose curve at 60 mass percent, Nordic Sugar p.18 Fig.1 (20 degC), rounded to 0.01 kg/L. Prescribed stock-temperature scenario, not an experimental stock measurement.",
+      "temperature_c": 20.0
+    },
+    "stock_600_g_l": {
+      "concentration_g_l": 600.0,
+      "density_kg_l": 1.22,
+      "basis": "Approximate glucose curve near 49 mass percent, Nordic Sugar p.18 Fig.1 (20 degC), rounded to 0.01 kg/L. Self-consistent mass fraction = 600/(1000*1.22) = 0.4918. Prescribed stock-temperature scenario, not an experimental stock measurement.",
+      "temperature_c": 20.0
+    },
+    "initial_biomass_factor": {
+      "value": 1.1,
+      "unit": "-",
+      "basis": "Symmetric logarithmic perturbation by factor and reciprocal. A 10% local sensitivity design, not an empirical uncertainty range."
+    },
+    "oxygen_water_reference": {
+      "concentration_g_l": 0.00754,
+      "temperature_c": 30.0,
+      "pressure_mmhg": 760.0,
+      "salinity_ppt": 0.0,
+      "basis": "FAO section 4 Table I (EIFAC 1986): moist-air freshwater saturation. Reference scenario only; no broth or vessel capacity is inferred."
     }
   },
   "thermo_sha256": "dd7bd2687b30622828522e610e721d95a2e8314a66f2f36be326c71c18de66f0",

@@ -150,6 +150,16 @@ def prepare(checkout: Path, example: Path = EXAMPLE) -> None:
         records[name] = model
         hashes[name] = info['mechanism_sha256']
 
+        # Both models replay the same source inventory and schedule.
+        inputs = example / 'reconciliation/inputs' / run
+        culture = json.loads((inputs / 'mechanism.json').read_bytes())
+        culture['recipes'] = model['recipes']
+        culture['state']['species'] = model['state']['species']
+        culture['state']['biomass_kg'] = measurements['biomass']['g_l'][0] * volume / 1000.  # [kg]
+        prefix = f'inputs/reconciliation/{run}'
+        outputs[f'{prefix}/thermo.json'] = outputs[thermo_name]
+        outputs[f'{prefix}/mechanism.json'] = (json.dumps(culture, indent=2, allow_nan=False) + '\n').encode()
+
     # Validate every output before creating files. Repeated runs preserve local edits.
     for name, record in records.items():
         encoded = (json.dumps(record, indent=2, ensure_ascii=False, allow_nan=False) + '\n').encode()

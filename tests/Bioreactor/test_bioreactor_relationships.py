@@ -1,6 +1,11 @@
 """Independent equations and cross-family checks for declarative relationships."""
 
+from .input_helpers import canonical_input, build_case, read_input_json
+
 from copy import deepcopy
+import json
+from .input_helpers import read_input_json
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -145,6 +150,18 @@ def test_monod_half_saturation_and_domain():
 
 
 
+@pytest.mark.parametrize('mode', ['direct', 'reconciliation'])
+@pytest.mark.parametrize('run', ['F10', 'F11'])
+def test_examples_compile_without_mutation(mode, run):
+    root = Path(__file__).parents[2] / 'examples/bioreactors/ecoli_ye_fed_batch'
+    folder = root / mode / 'inputs' / run
+    case = read_input_json(folder/'case.json')
+    mechanism = read_input_json(folder/'mechanism.json')
+    before = deepcopy(mechanism)
+    _, normalized = normalize_forward_inputs(canonical_input(case, mechanism))
+    assert mechanism == before
+    assert '"relationship"' not in json.dumps(normalized)
+    assert '"relationship"' in json.dumps(mechanism)
 
 
 @pytest.mark.parametrize('count', [1, 2, 8, 32])
