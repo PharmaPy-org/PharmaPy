@@ -378,6 +378,12 @@ def _validate_graph(definition, outputs=None):
         A rule has extra fields, references accepted fluxes before
         reconciliation, refers to a later rule, or a required output is missing.
     """
+    if not isinstance(definition.parameters, Mapping) or not isinstance(definition.constants, Mapping):
+        raise ValueError("parameters and constants must be mappings")
+    if not all(_finite_number(value) for value in definition.parameters.values()):
+        raise ValueError("parameters must be finite real numbers")
+    if not all(_finite_number(value) for value in definition.constants.values()):
+        raise ValueError("constants must be finite real numbers")
     available = set()
     for rule in definition.rule_graph:
         if not isinstance(rule, Mapping) or set(rule) != {"identifier", "expression"}:
