@@ -43,6 +43,8 @@ from PharmaPy.Bioreactors import (
     read_observations,
     sampling_times,
 )
+from PharmaPy.Bioreactors.input_format import _numeric_vector
+from PharmaPy.Bioreactors.observations import _validate_declaration
 from PharmaPy.ParamEstim import (
     DerivativeCheck,
     Experiment,
@@ -971,16 +973,11 @@ def _apply_parameters_to_document(
     if len(set(names)) != len(names):
         raise ValueError("parameter_names must not contain duplicate entries.")
 
-    raw_theta = np.asarray(parameters)
-    if raw_theta.dtype == bool or np.iscomplexobj(raw_theta):
-        raise ValueError("parameters must be a finite real 1-D vector.")
-    theta = np.asarray(raw_theta, dtype=float)
+    theta = _numeric_vector(parameters, "parameter vector")
     if theta.shape != (len(names),):
         raise ValueError(
             f"parameters shape {theta.shape} != expected ({len(names)},)."
         )
-    if not np.isfinite(theta).all():
-        raise ValueError("All kinetic parameters must be finite.")
 
     updated = deepcopy(document)
     root = updated.get("parameters")
@@ -1006,12 +1003,11 @@ def _apply_parameters_to_document(
                     raise ValueError(f"Unknown schema-3 parameter path {name!r}.")
                 parent = parent[seg]
             elif isinstance(parent, list):
-                try:
-                    idx = int(seg)
-                except ValueError as exc:
+                if not (seg.isascii() and seg.isdecimal()):
                     raise ValueError(
                         f"Invalid list index {seg!r} in schema-3 parameter path {name!r}."
-                    ) from exc
+                    )
+                idx = int(seg)
                 if idx < 0 or idx >= len(parent):
                     raise ValueError(f"List index out of range in parameter path {name!r}.")
                 parent = parent[idx]
@@ -1024,12 +1020,11 @@ def _apply_parameters_to_document(
                 raise ValueError(f"Unknown schema-3 parameter path {name!r}.")
             key: Any = leaf
         elif isinstance(parent, list):
-            try:
-                idx = int(leaf)
-            except ValueError as exc:
+            if not (leaf.isascii() and leaf.isdecimal()):
                 raise ValueError(
                     f"Invalid list index {leaf!r} in schema-3 parameter path {name!r}."
-                ) from exc
+                )
+            idx = int(leaf)
             if idx < 0 or idx >= len(parent):
                 raise ValueError(f"List index out of range in parameter path {name!r}.")
             key = idx
@@ -1109,19 +1104,22 @@ def simulate_bioreactor_measurements(
     Raises
     ------
     ValueError
-        If ``definition`` is not ``None``, ``time_s`` is empty/nonfinite/not 1-D,
-        ``parameter_names`` or ``parameters`` fail ``#551`` validation, or
-        supplied ``source_data`` fails ``read_observations`` validation.
+        If ``definition`` is not ``None``, ``declaration`` fails schema
+        validation, ``time_s`` is empty/nonfinite/not 1-D or contains Booleans
+        or non-numbers, ``parameter_names`` or ``parameters`` fail ``#551``
+        validation, or supplied ``source_data`` fails ``read_observations``
+        validation.
     """
     if definition is not None:
         raise ValueError(
             "separate bioreactor inputs are unsupported; supply one canonical combined case"
         )
+    declared_fields = _validate_declaration(declaration)
     if source_data is not None:
         read_observations(declaration, source_data)
 
-    requested_s = np.asarray(time_s, dtype=float)  # [s]
-    if requested_s.ndim != 1 or requested_s.size == 0 or not np.isfinite(requested_s).all():
+    requested_s = _numeric_vector(time_s, "requested times [s]")  # [s]
+    if requested_s.size == 0:
         raise ValueError("time_s must be a nonempty 1-D array of finite timestamps [s].")
 
     updated_doc = _apply_parameters_to_document(dict(case), parameters, parameter_names)
@@ -1133,7 +1131,7 @@ def simulate_bioreactor_measurements(
     query_decl = {
         "schema_version": 1,
         "time_unit": "s",
-        "fields": deepcopy(declaration["fields"]),
+        "fields": deepcopy(declared_fields),
     }
     order = np.argsort(requested_s, kind="stable")
     inv_order = np.empty_like(order)

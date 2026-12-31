@@ -429,7 +429,7 @@ def test_simulate_bioreactor_measurements_551_validation_parity() -> None:
     bad_source = deepcopy(valid_source)
     glc_value_key = case_data.declaration["fields"]["glucose"]["value_key"]
     bad_source["glucose"][glc_value_key] = np.array([1.0], dtype=float)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="observations for 'glucose' need equal nonempty"):
         cal.simulate_bioreactor_measurements(
             linear_seeds,
             query_t_s,
@@ -490,6 +490,57 @@ def test_simulate_bioreactor_measurements_551_validation_parity() -> None:
         with pytest.raises(ValueError, match="numeric scalar"):
             cal._apply_parameters_to_document(
                 bad_target_doc, np.array([1.0], dtype=float), (bad_path,)
+            )
+
+    # Signed list indices rejected (require unsigned ASCII decimal indices).
+    with pytest.raises(ValueError, match="Invalid list index"):
+        cal._apply_parameters_to_document(
+            list_doc, np.array([1.5], dtype=float), ("extra_vec.+0",)
+        )
+
+    # Mixed bool/numeric and numeric-string parameters rejected before coercion.
+    two_paths = ("rates.mu_max", "rates.k_d0")
+    for bad_params in ([0.04, True], ["0.04", 0.0008]):
+        with pytest.raises(ValueError, match="parameter vector must be a one-dimensional vector of finite numbers"):
+            cal.simulate_bioreactor_measurements(
+                bad_params,
+                query_t_s,
+                case=case_doc,
+                parameter_names=two_paths,
+                declaration=case_data.declaration,
+                thermo_path=case_data.thermo_path,
+            )
+
+    # Mixed bool/numeric timestamps rejected before coercion.
+    with pytest.raises(ValueError, match=r"requested times \[s\] must be a one-dimensional vector of finite numbers"):
+        cal.simulate_bioreactor_measurements(
+            linear_seeds,
+            [0.0, True],
+            case=case_doc,
+            parameter_names=schema3_paths,
+            declaration=case_data.declaration,
+            thermo_path=case_data.thermo_path,
+        )
+
+    # Invalid declaration rejected even when source_data is None.
+    bad_time_unit_decl = deepcopy(case_data.declaration)
+    bad_time_unit_decl["time_unit"] = "weeks"
+    bad_schema_decl = deepcopy(case_data.declaration)
+    bad_schema_decl["schema_version"] = 999
+    for bad_decl, match_msg in (
+        (bad_time_unit_decl, "measurement time_unit must be s, min, h or day"),
+        (bad_schema_decl, "unsupported measurement schema_version"),
+        ({}, "measurement declaration requires exactly"),
+    ):
+        with pytest.raises(ValueError, match=match_msg):
+            cal.simulate_bioreactor_measurements(
+                linear_seeds,
+                query_t_s,
+                case=case_doc,
+                parameter_names=schema3_paths,
+                declaration=bad_decl,
+                thermo_path=case_data.thermo_path,
+                source_data=None,
             )
 
 
