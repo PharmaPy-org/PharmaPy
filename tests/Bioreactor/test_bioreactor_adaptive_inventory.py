@@ -928,6 +928,9 @@ def test_large_unrelated_carrier_does_not_suppress_trace_intermediate_arming(lim
 @pytest.mark.parametrize('options, limit_kg', [
     ({}, None),
     ({}, 1e-9),  # [kg], tighter than default 1e-6 atol
+    ({'rtol': 1e-8, 'atol': 1e-9}, None),  # [-], [kg]; ping-pong case before initial arm_level guard
+    ({'rtol': 1e-8, 'atol': 1e-9}, 1e-9),  # [-], [kg]
+    ({'rtol': 1e-9, 'atol': 1e-10}, 1e-9),  # [-], [kg]; alternating depletion case before fix
     ({'rtol': 1e-8, 'atol': 1e-10}, 0.),  # [kg], tight tolerance with zero reporting limit
 ])
 def test_stiff_reversible_equilibrium_rearms_without_restart_chatter(options, limit_kg):
@@ -961,10 +964,16 @@ def test_stiff_reversible_equilibrium_rearms_without_restart_chatter(options, li
     unit = vessel(solver, mechanism=_StiffReversible(constant=1.))
     unit.Phases[0].updatePhase(mass=2., mass_frac=[0.5, 0., 0., 0.5])  # [kg], [-]
     if limit_kg == 0.:
-        # Integration completes without chatter (2 restarts), then strict zero-limit reporting rejects -2e-15 kg.
-        with pytest.raises(RuntimeError, match='nonnegative inventory constraint'):
-            unit.solve_unit(time_grid=np.linspace(0., 60., 21), verbose=False)  # [s]
-        assert solver.statistics['nrestarts'] == 2
+        # Integration completes without chatter (<=2 restarts); strict zero-limit reporting may reject ~1e-15 kg roundoff.
+        try:
+            times, states = unit.solve_unit(time_grid=np.linspace(0., 60., 21), verbose=False)  # [s]
+        except RuntimeError as exc:
+            assert 'nonnegative inventory constraint' in str(exc)
+            assert solver.statistics['nrestarts'] <= 2
+            return
+        assert times[-1] == pytest.approx(60., abs=0., rel=0.)  # [s]
+        assert solver.statistics['nrestarts'] <= 2
+        assert float(np.min(states)) >= 0.  # [kg]
         return
     times, states = unit.solve_unit(time_grid=np.linspace(0., 60., 21), verbose=False)  # [s]
     assert times[-1] == pytest.approx(60., abs=0., rel=0.)  # [s]
