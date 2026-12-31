@@ -153,6 +153,7 @@ class MultiPhaseVessel():
         if state_events is None:
             state_events = []
         self.state_event_list = state_events
+        self.stopped_by_event = False
 
         # Whether mechanisms and the controller hand their switching
         # surfaces to the integrator. Root-finding pays off when a surface
@@ -2712,10 +2713,12 @@ class MultiPhaseVessel():
             factor = scales[part.start] if part is not None else 1.  # [-]
             if part is not None:
                 row[part] -= factor * transfer.species_flow
-                operation_count[part] += _LIMITER_ROUNDOFF_OPERATIONS
+                if factor < 1.:
+                    operation_count[part] += _LIMITER_ROUNDOFF_OPERATIONS
             for state_slice, rate in transfer.material_writes:
                 row[state_slice] -= factor * rate
-                operation_count[state_slice] += _LIMITER_ROUNDOFF_OPERATIONS
+                if factor < 1.:
+                    operation_count[state_slice] += _LIMITER_ROUNDOFF_OPERATIONS
         return row
 
     def scale_outlet_transfers(self, buffer, scales, *, rates=None) -> None:
