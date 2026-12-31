@@ -79,7 +79,7 @@ def _check_working_volume(name):
 
 
 # Public-path regressions, independent balances, and failure qualification.
-@pytest.mark.parametrize('name', ['generic_batch', 'generic_fed_batch'])
+@pytest.mark.parametrize('name', ['generic_batch', 'generic_fed_batch', 'synthetic_culture'])
 @pytest.mark.parametrize('mode', ['batch', 'fed-batch'])
 @pytest.mark.parametrize('backend', ['scipy', 'fixed-step'])
 def test_volume_replay_reset_and_copy(name, mode, backend):
@@ -124,7 +124,8 @@ def test_feed_mass_volume_and_observation_sides(basis, jump):
 def test_stock_target_and_solute_only_addition():
     a = build()
     # Change liquid mass without changing working volume, exposing mass/density shortcuts.
-    mass = a.phase.mass_j.copy(); mass[-1] *= .9
+    mass = a.phase.mass_j.copy()
+    mass[-1] *= .9
     a.phase.updatePhase(mass_j=mass)
     event = dict(time=0., event_type='stock_to_target', target_species='nutrient',
                  target_concentration_mmol_l=20., concentrations_mmol_l={'nutrient': 100.})
@@ -179,7 +180,7 @@ def test_working_volume_rejects_unconnected_flow_physics():
         volume.update_state({}, unit=a.unit)
 
 
-@pytest.mark.parametrize('name', ['generic_batch'])
+@pytest.mark.parametrize('name', ['generic_batch', 'synthetic_culture'])
 @pytest.mark.parametrize('policy', ['native', 'working-volume'])
 def test_sampling_preserves_concentrations_and_removes_extensive_biology(name, policy):
     if policy == 'native':
@@ -206,7 +207,7 @@ def test_sampling_preserves_concentrations_and_removes_extensive_biology(name, p
         np.testing.assert_allclose(getattr(result, key + '_liquid0')[0], value*.9, rtol=1e-14)
 
 
-@pytest.mark.parametrize('name', ['generic_fed_batch'])
+@pytest.mark.parametrize('name', ['generic_fed_batch', 'synthetic_culture'])
 @pytest.mark.parametrize('backend', ['scipy', 'fixed-step'])
 def test_metabolic_models_share_configured_flow_and_sampling(name, backend):
     p = (Path(__file__).parent / 'fixtures' if name == 'synthetic_culture' else EXAMPLES) / name / 'inputs'

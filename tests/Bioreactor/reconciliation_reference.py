@@ -731,38 +731,85 @@ def load(name):
     return read_input_json(path/'case.json'), read_input_json(path/'mechanism.json'), path/'thermo.json'
 
 
-def compare(rows, reference, scale, require_all=False):
-    """Compare saved matching times and event sides without interpolation.
+def scaled_error(observed, expected, scale):
+    """Measure complete aligned observations without broadcasting channels.
 
     Parameters
     ----------
-    rows : ndarray
-        Normalized residual coefficients [1/model coordinate unit], or saved observation rows with their declared axes.
-    reference : Reference or ndarray
-        Independent oracle or saved independent trajectory with component-wise observation units.
+    observed, expected : ndarray
+        Matrices of samples by channel in the same declared channel units.
     scale : float or ndarray
-        Positive normalization in the corresponding flux or observation component units.
-    require_all : bool
-        Require every saved time/event side to be covered by the reference.
+        Positive reference magnitude in each channel's units.
 
     Returns
     -------
     float
-        Largest component-scaled reference discrepancy [-].
+        Largest absolute scaled error [-].
+
+    Raises
+    ------
+    ValueError
+        Empty, incomplete or nonfinite samples, or invalid channel scales.
     """
-    errors=[]
-    for segment in np.unique(rows[:,0]):
-        part=rows[rows[:,0]==segment]
-        ref=reference[reference[:,0]==segment]
-        # Only common saved times: no interpolation across depletion or event jumps.
-        right=np.clip(np.searchsorted(ref[:,1],part[:,1]),0,len(ref)-1)
-        left=np.maximum(right-1,0)
-        index=np.where(abs(ref[left,1]-part[:,1])<abs(ref[right,1]-part[:,1]),left,right)
-        valid=abs(ref[index,1]-part[:,1])<1e-11
-        if require_all and not valid.all():
-            raise ValueError('reference does not cover every saved time and event side')
-        errors.extend(abs(part[valid,2:]-ref[index[valid],2:])/scale)
-    return float(np.max(errors))
+    scale = np.asarray(scale)  # [channel units]
+    if observed.ndim != 2 or not observed.size or observed.shape != expected.shape:
+        raise ValueError('reference coverage requires the same rows and columns')
+    if scale.shape not in ((), (observed.shape[1],)) or np.any(scale <= 0.):
+        raise ValueError('each channel requires a positive scale')
+    if not all(np.isfinite(values).all() for values in (observed, expected, scale)):
+        raise ValueError('observations and scales must be finite')
+    return float(np.max(abs(observed - expected) / scale))
+
+
+def compare(rows, reference, scale, require_all=False):
+    """Match times within each event segment without interpolation.
+
+    Parameters
+    ----------
+    rows, reference : ndarray
+        Saved segment index [-], time [day] and declared observation columns.
+    scale : float or ndarray
+        Positive normalization in the observation units.
+    require_all : bool
+        Require one-to-one coverage of both histories.
+
+    Returns
+    -------
+    float
+        Largest scaled error [-] across common samples.
+
+    Raises
+    ------
+    ValueError
+        Missing, duplicate, nonfinite or misaligned observations.
+    """
+    for data in (rows, reference):
+        if data.ndim != 2 or not len(data) or data.shape[1] < 3 or not np.isfinite(data).all():
+            raise ValueError('comparison requires finite segment, time and observation columns')
+        if len(np.unique(data[:, :2], axis=0)) != len(data):
+            raise ValueError('duplicate observations invalidate reference coverage')
+    if rows.shape[1] != reference.shape[1]:
+        raise ValueError('observation columns differ')
+    errors = []
+    matched = 0
+    for segment in np.intersect1d(rows[:, 0], reference[:, 0]):
+        part = rows[rows[:, 0] == segment]
+        ref = reference[reference[:, 0] == segment]
+        ref = ref[np.argsort(ref[:, 1])]
+        right = np.minimum(np.searchsorted(ref[:, 1], part[:, 1]), len(ref) - 1)
+        left = np.maximum(right - 1, 0)
+        index = np.where(abs(ref[left, 1]-part[:, 1]) < abs(ref[right, 1]-part[:, 1]), left, right)
+        # Retain the saved-time matching tolerance across day/second round trips.
+        valid = abs(ref[index, 1]-part[:, 1]) < 1e-11  # [day]
+        if not valid.any():
+            continue
+        if len(np.unique(index[valid])) != valid.sum():
+            raise ValueError('ambiguous reference coverage')
+        errors.append(scaled_error(part[valid, 2:], ref[index[valid], 2:], scale))
+        matched += int(valid.sum())
+    if not matched or (require_all and not matched == len(rows) == len(reference)):
+        raise ValueError('reference does not cover every saved time and event side')
+    return max(errors)
 
 
 def diagnose_failure(report):
