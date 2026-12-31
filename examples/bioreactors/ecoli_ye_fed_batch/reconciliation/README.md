@@ -117,3 +117,16 @@ MPLBACKEND=Agg python -m pytest tests/Bioreactor/test_bioreactor_ecoli_reconcili
 
 `outputs/assessment.json` records the comparison with direct-model trajectories.
 The optional source audit also checks measurement RMSE.
+
+## Kinetics selection
+
+Both runs use `monod` for `q_s`, `q_a`, `q_b` and the nested uptake term in `q_ac`. The existing `additive-inhibition`, `capacity-limited-rate` and `yield-sum` compositions remain explicit. Concentrations/affinities use their declared mass bases and uptake maxima their source-specific normalization. Edit the relevant `inputs/F10/mechanism.json` or `inputs/F11/mechanism.json`; Step 2 displays their parameter/rule selections. Retain each run's feed history, source coefficients and reconciliation constraints to reproduce the published case.
+
+Step 2 lists available forms through `relationship_catalog()`. See
+[named relationship inputs](../../../../doc/online_docs/bioreactors/USER_GUIDE.md#select-a-named-relationship).
+
+### Neutral kinetic correction
+
+Set `parameters.corrections.theta` to change the correction; zero preserves
+the baseline. See the [shared correction contract](../../../../doc/online_docs/bioreactors/USER_GUIDE.md#optional-configurable-kinetic-correction)
+for the equation and concentration basis.

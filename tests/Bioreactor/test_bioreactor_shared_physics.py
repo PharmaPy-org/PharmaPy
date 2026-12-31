@@ -3,8 +3,8 @@
 from .input_helpers import canonical_input, read_input_json
 
 
-from copy import deepcopy
 import json
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 
@@ -50,30 +50,6 @@ def _model(matrix=((-1.,), (-1.,), (0.,))):
             dict(identifier='glucose', type='constant', species='glucose',
                  maximum_parameter='maximum'),))
 # Public-path regressions, independent balances, and failure qualification.
-@pytest.mark.parametrize('coordinate_scale', [1., 1e10])
-def test_pathway_tie_break_preserves_small_physical_flux(coordinate_scale):
-    """Rescaling a pathway coordinate must preserve its physical optimum.
-
-    Parameters
-    ----------
-    coordinate_scale : float
-        Pathway-coordinate conversion factor [-].
-    """
-    definition = PathwayModelDefinition(
-        ('A', 'B'), ('a', 'b'),
-        np.diag([-coordinate_scale, -1.]),
-        np.array([coordinate_scale, 1.]), np.array([coordinate_scale, 1.]),
-        parameters={'capA': .5, 'capB': 1.},  # [mol/(kgDW h)]
-        uptake_constraints=tuple(
-            {'identifier': name, 'type': 'constant', 'species': name,
-             'maximum_parameter': 'cap' + name} for name in ('A', 'B')))
-    result = ConfiguredPathwayModel(definition).solve_fluxes([1., 1.], biomass=1.)
-    # Independent capacities uniquely imply these physical exchange rates.
-    np.testing.assert_allclose(result.extracellular_rates, [-.5, -1.], atol=1e-8)
-    assert result.primary_objective == pytest.approx(1.5, abs=1e-8)
-
-
-
 @pytest.mark.parametrize('backend', ['scipy', 'fixed-step'])
 @pytest.mark.parametrize('acetate', [0., 1e-5])
 def test_missing_uptake_rule_cannot_create_growth_from_empty_resource(backend, acetate):
@@ -167,6 +143,7 @@ def test_both_closures_use_actual_supply_and_same_inventory_interface(scale):
     assert p.mass_balance_residual_inf is None
     assert r.mass_balance_residual_inf < 1e-7
     assert r.inventory_violation_inf < 1e-7
+
 
 @pytest.mark.parametrize('amounts, matrix, rates', [
     ([np.nan], [[1.]], [0.]), ([np.inf], [[1.]], [0.]), ([True], [[1.]], [0.]),

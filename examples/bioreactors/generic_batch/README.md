@@ -8,8 +8,20 @@ operating conditions, kinetics and properties. The shared `build_bioreactor`
 workflow creates native PharmaPy reactors and exports CSV/PNG/SVG trajectories
 under `outputs/`. No runner or verification helper is required.
 
-The synthetic inputs demonstrate execution and material accounting, not
-experimental validation. Analytical checks are in
+The synthetic inputs demonstrate execution and material accounting. Analytical checks are in
 `tests/Bioreactor/test_bioreactor_generic_example.py`.
 
-See the [bioreactor construction contracts](../../../PharmaPy/Bioreactors/README.md) for the canonical input layout, volume and density assumptions, explicit recipe timing, native records and scientific limits.
+## Kinetics selection
+
+The shipped empirical uptake capacity is defined in `model.pathways.rule_graph` and connected by a `type: "provider"` constraint. Select its `relationship` and fill the required inputs; constant capacities use a parameter expression. Set `parameters.corrections.theta` to change the optional correction. Native `constant`, `monod`, and `transfer-cap` constraints remain supported; switching back to them also requires removing unused provider bindings. The oxygen transfer cap remains a native constraint.
+
+Step 2 lists available forms through `relationship_catalog()`. See
+[named relationship inputs](../../../doc/online_docs/bioreactors/USER_GUIDE.md#select-a-named-relationship).
+
+### Neutral kinetic correction
+
+Set `parameters.corrections.theta` to change the correction; zero preserves
+the baseline. See the [shared correction contract](../../../doc/online_docs/bioreactors/USER_GUIDE.md#optional-configurable-kinetic-correction)
+for the equation, scales and pathway bindings.
+
+The [bioreactor construction contracts](../../../PharmaPy/Bioreactors/README.md) describe input migration, volume and density assumptions, recipe timing, native records and scientific limits.
