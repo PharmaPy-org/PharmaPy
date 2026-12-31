@@ -52,7 +52,7 @@ class DeclaredStreamDensity(Mechanism):
             Density is nonfinite or nonpositive.
         """
         super().__init__()
-        if not np.isfinite(density) or density <= 0.:
+        if not _finite_number(density) or density <= 0.:
             raise ValueError('stream density must be finite and positive')
         self.density = float(density)  # [kg/m3]
         self.source_phase = source_phase
