@@ -75,7 +75,9 @@ def _segments(histories, field, species=None):
         if values.ndim == 1:
             values = values[:, None]
         if field == 'mass_j_liquid0':
-            index = tuple(history.di_states[field]['index'])
+            index = _field_index(history, field)
+            if index is None:
+                raise ValueError('species column order and count must match the native history')
             if expected_index is None:
                 expected_index = index
             if values.ndim != 2 or index != expected_index or len(index) != values.shape[1]:
@@ -308,10 +310,9 @@ def refinement_report(coarse, medium, fine, *, scales: Mapping, tolerance: float
         raise ValueError('positive refinement budget and field scales required')
     report = {}
     for field, declared_scale in scales.items():
-        if field == 'mass_j_liquid0' and len(coarse):
-            species = coarse[0].di_states[field]['index']
-        else:
-            species = _field_index(coarse[0], field) if len(coarse) else None
+        species = _field_index(coarse[0], field) if len(coarse) else None
+        if field == 'mass_j_liquid0' and len(coarse) and species is None:
+            raise ValueError('species column order and count must match the native history')
         levels = [_segments(run, field, species) for run in (coarse, medium, fine)]
         if field != 'mass_j_liquid0':
             # Catch an unindexed coarse run paired with an indexed refined run.

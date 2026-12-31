@@ -353,6 +353,20 @@ def test_refinement_rejects_swapped_species_order_across_real_reactors(field, tm
     document = json.loads((folder / 'mechanism.json').read_text())
 
     def solve_ordered(names, nutrient_mol, tracer_mol):
+        """Solve one reactor with species ordered according to ``names``.
+
+        Parameters
+        ----------
+        names : sequence of str
+            Ordered species names for the generated thermodynamic JSON.
+        nutrient_mol, tracer_mol : float
+            Initial species amounts [mol].
+
+        Returns
+        -------
+        tuple
+            Native DynamicResult history segments.
+        """
         thermo_file = tmp_path / f'{names[0]}.json'
         thermo_file.write_text(json.dumps({name: thermo[name] for name in names}))
         case = deepcopy(document)
@@ -361,6 +375,18 @@ def test_refinement_rejects_swapped_species_order_across_real_reactors(field, tm
 
     first = solve_ordered(['nutrient', 'tracer', 'water'], 0.01, 0.02)  # [mol]
     second = solve_ordered(['tracer', 'nutrient', 'water'], 0.02, 0.01)  # [mol]
-    scales = {field: [1., 1., 1.]}  # [kg] for mass_j_liquid0, [mol/m3] for mole_conc_liquid0
+    scales = {field: [1., 1., 1.]}  # [kg] for mass_j_liquid0, [kmol/m3] for mole_conc_liquid0
+    # Exchanged inventories produce identical arrays, so any positive budget passes without index checks.
     with pytest.raises(ValueError, match='column order'):
         refinement_report(first, first, second, scales=scales, tolerance=1.e-9)  # [-]
+    if field == 'mass_j_liquid0':
+        for bad_kind in ('missing', 'none'):
+            unindexed = deepcopy(second)
+            if bad_kind == 'missing':
+                unindexed[0].di_states['mass_j_liquid0'].pop('index')
+            else:
+                unindexed[0].di_states['mass_j_liquid0']['index'] = None
+            with pytest.raises(ValueError, match='species column order'):
+                refinement_report(unindexed, first, first, scales=scales, tolerance=1.e-9)  # [-]
+            with pytest.raises(ValueError, match='species column order'):
+                refinement_report(first, first, unindexed, scales=scales, tolerance=1.e-9)  # [-]

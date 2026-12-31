@@ -577,9 +577,7 @@ class BasePhase(ThermoPhysicalManager):
             return
 
         if self.phase_family == "liquid" and "density" in self._overrides:
-            self._set_override_mass_conc(
-                np.array(value, dtype=float) * self.mw, basis='mole_conc',
-            )
+            self._set_override_mass_conc(value, basis='mole_conc', scale=self.mw)
             return
 
         # Index rather than unpack: conc_to_frac returns 2 or 3 values
@@ -662,45 +660,53 @@ class BasePhase(ThermoPhysicalManager):
         self.mass_frac = out[0]  # [-]
 
 
-    def _set_override_mass_conc(self, value, basis: str) -> None:
+    def _set_override_mass_conc(self, value, basis: str, scale=None) -> None:
         """Close solvent composition against an overridden liquid mixture density.
 
         Parameters
         ----------
         value : array-like
-            Species mass concentrations [kg/m**3], shape ``(num_species,)`` or
-            ``(num_points, num_species)``.
+            One-dimensional species concentrations, shape ``(num_species,)``
+            matching ``mass_frac.setter`` ([kg/m**3] for ``'mass_conc'`` or
+            [mol/L] for ``'mole_conc'`` when ``scale=self.mw``).
         basis : str
             Public property name (``'mass_conc'`` or ``'mole_conc'``) used in
             solvent-index and validation messages.
+        scale : array-like, optional
+            Per-species factor converting ``value`` to [kg/m**3] after shape
+            validation (for example ``self.mw`` [g/mol] for ``'mole_conc'``).
 
         Raises
         ------
         ValueError
-            If concentrations are nonfinite, negative, misshapen, lack a
-            designated solvent, or exceed the declared liquid density.
+            If concentrations are Boolean, nonfinite, negative, misshapen, lack
+            a designated solvent, or exceed the declared liquid density.
         """
         solvent_ind = self._require_solvent_index(basis)
-        conc = np.array(value, dtype=float, copy=True)  # [kg/m**3]
-        if conc.ndim not in (1, 2) or conc.shape[-1] != self.num_species:
-            raise ValueError(
-                f"{basis} must have shape (num_species,) or (num_points, num_species)"
-            )
+        raw_input = np.asarray(value, dtype=object)
+        if raw_input.ndim != 1 or raw_input.shape != (self.num_species,):
+            raise ValueError(f"{basis} must have shape ({self.num_species},)")
+        if any(isinstance(entry, (bool, np.bool_)) for entry in raw_input):
+            raise ValueError(f"{basis} values must be finite and nonnegative")
+        raw = np.array(raw_input, dtype=float, copy=True)  # [kg/m**3] or [mol/L]
+        if not np.all(np.isfinite(raw)) or np.any(raw < 0.):
+            raise ValueError(f"{basis} values must be finite and nonnegative")
+        conc = raw * scale if scale is not None else raw  # [kg/m**3]
         if not np.all(np.isfinite(conc)) or np.any(conc < 0.):
             raise ValueError(f"{basis} values must be finite and nonnegative")
-        rho_raw = np.asarray(self.getDensity(basis="mass"), dtype=float)  # [kg/m**3]
-        if not np.all(np.isfinite(rho_raw)) or np.any(rho_raw <= 0.):
+        rho_raw = np.asarray(self.density, dtype=float)  # [kg/m**3]
+        if rho_raw.ndim != 0 or not np.isfinite(rho_raw) or rho_raw <= 0.:
             raise ValueError("liquid mixture density must be finite and positive")
-        rho_mass = np.broadcast_to(rho_raw, conc.shape[:-1])  # [kg/m**3]
+        rho_mass = float(rho_raw)  # [kg/m**3]
         solute_mask = np.ones(self.num_species, dtype=bool)
         solute_mask[solvent_ind] = False
-        solute_sum = np.sum(conc[..., solute_mask], axis=-1)  # [kg/m**3]
-        if np.any(solute_sum > rho_mass):
+        solute_sum = float(np.sum(conc[solute_mask]))  # [kg/m**3]
+        if solute_sum > rho_mass:
             raise ValueError(
                 f"{basis} solute mass concentration exceeds liquid mixture density"
             )
-        conc[..., solvent_ind] = rho_mass - solute_sum  # [kg/m**3]
-        self.mass_frac = conc / np.expand_dims(rho_mass, axis=-1)  # [-]
+        conc[solvent_ind] = rho_mass - solute_sum  # [kg/m**3]
+        self.mass_frac = conc / rho_mass  # [-]
 
 
     def _require_solvent_index(self, basis):
