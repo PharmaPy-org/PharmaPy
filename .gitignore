@@ -100,3 +100,11 @@ ENV/
 *.rar
 
 source/crystallization/
+
+# Generated bioreactor outputs and local reference data
+/examples/bioreactors/**/outputs/
+/examples/bioreactors/ecoli_ye_fed_batch/reference/F10.json
+/examples/bioreactors/ecoli_ye_fed_batch/reference/F11.json
+/examples/bioreactors/ecoli_ye_fed_batch/reference/operating_records.json
+/examples/bioreactors/ecoli_ye_fed_batch/reference/oxygen_observations.json
+/examples/bioreactors/ecoli_ye_fed_batch/reference/inputs/
