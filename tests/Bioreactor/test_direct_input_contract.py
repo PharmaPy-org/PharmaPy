@@ -170,6 +170,22 @@ def test_provider_rejects_non_numeric_constants(constants):
         build_rate_provider(declaration, definition, ('rate',))
 
 
+@pytest.mark.parametrize('parameters', [{'factor': True}, {'factor': '1.0'}, {'factor': float('inf')}, []])
+def test_provider_rejects_non_numeric_parameters(parameters):
+    """Rule-graph validation rejects Boolean, string, nonfinite, and non-mapping parameters.
+
+    Parameters
+    ----------
+    parameters : object
+        Invalid parameter declaration supplied directly to the provider.
+    """
+    rule = dict(identifier='rate', expression={'op': 'multiply', 'args': [2., {'parameter': 'factor'}]})
+    definition = SimpleNamespace(rule_graph=[rule], parameters=parameters, constants={})
+    declaration = dict(type='rule-graph', output_units={'rate': '1/h'})
+    with pytest.raises(ValueError, match='parameters'):
+        build_rate_provider(declaration, definition, ('rate',))
+
+
 @pytest.mark.parametrize('field, bad', [('identifier', False), ('identifier', '  '), ('version', [])])
 def test_provider_rejects_invalid_identity_metadata(field, bad):
     """Rule-graph provider requires nonblank string identifier and version metadata.
@@ -186,3 +202,37 @@ def test_provider_rejects_invalid_identity_metadata(field, bad):
     declaration = {'type': 'rule-graph', 'output_units': {'rate': '1/h'}, field: bad}
     with pytest.raises(ValueError, match='identifier|version'):
         build_rate_provider(declaration, definition, ('rate',))
+
+
+@pytest.mark.parametrize('field, bad', [
+    ('rate_key', False), ('rate_key', '  '), ('rate_key', ''),
+    ('provider_id', False), ('provider_id', '  '),
+    ('version', 123), ('version', '  '),
+])
+def test_rate_provider_result_rejects_invalid_names_and_identity(field, bad):
+    """``RateProviderResult`` validates rate keys, provider_id, and version directly.
+
+    Parameters
+    ----------
+    field : {'rate_key', 'provider_id', 'version'}
+        Field to corrupt.
+    bad : object
+        Invalid non-string or blank value.
+    """
+    from PharmaPy.Bioreactors.rate_providers import RateProviderResult
+
+    kwargs = dict(
+        rates={'rate': 1.},  # [1/h]
+        units={'rate': '1/h'},
+        provider_id='rule-graph',
+        version='1.0',
+        inside_validity_domain=True,
+        diagnostics={},
+    )
+    if field == 'rate_key':
+        kwargs['rates'] = {bad: 1.}  # [1/h]
+        kwargs['units'] = {bad: '1/h'}
+    else:
+        kwargs[field] = bad
+    with pytest.raises(ValueError, match='rate names|identity and version'):
+        RateProviderResult(**kwargs)
