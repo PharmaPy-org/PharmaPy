@@ -40,15 +40,24 @@ def test_configured_source_follows_native_first_order_balance():
                                rtol=0., atol=MASS_ATOL)  # [kg], closed mass balance
 
 
-def test_density_contract_rejects_inconsistent_declared_volume():
+def test_density_contract_rejects_inconsistent_declared_volume(tmp_path):
+    """Omitted density uses native liquid density rather than carrier density."""
     declaration = json.loads((EXAMPLES / 'mechanism.json').read_text())
     case, _ = normalize_forward_inputs(declaration)
-    phase = LiquidPhase(EXAMPLES / 'thermo.json', mass=1., mass_frac=[.001, .999], verbose=False)  # [kg], [-]
+    thermo = json.loads((EXAMPLES / 'thermo.json').read_text())
+    for entry in thermo.values():
+        if isinstance(entry, dict) and 'rho_liq' in entry:
+            entry['rho_liq'] = 1100.  # [kg/m3], differs from 1.0 kg/L carrier density
+    thermo_path = tmp_path / 'thermo_1100.json'
+    thermo_path.write_text(json.dumps(thermo))
+    phase = LiquidPhase(thermo_path, mass=1., mass_frac=[.001, .999], verbose=False)  # [kg], [-]
     operation = case['operation']
-    operation['initial_volume'] = {'value': 2., 'unit': 'L'}  # [L], native phase holds one litre
+    operation['carrier_density_kg_l'] = 1.  # [kg/L], must not be silently substituted
+    operation['initial_volume'] = {'value': 1., 'unit': 'L'}  # [L], matches carrier only
     with pytest.raises(ValueError, match='initial_mass_kg must agree'):
         density_contract(operation, phase)
     operation['density'] = {'mode': 'constant-mixture', 'value': 1., 'unit': 'kg/L'}  # [kg/L], fixed mixture basis
+    operation['initial_volume'] = {'value': 2., 'unit': 'L'}  # [L], disagrees with 1 kg at 1 kg/L
     with pytest.raises(ValueError, match='initial_mass_kg must agree'):
         density_contract(operation, phase)
 
@@ -144,6 +153,8 @@ def test_configuration_rejects_implicit_numbers(bad):
     bad : bool or str
         Non-numeric input on the basis of each tested field.
     """
+    from PharmaPy.Bioreactors.mechanisms import DeclaredStreamDensity
+
     for section, field, value in [('operation', 'density', dict(mode='constant-mixture', value=bad, unit='kg/L')),
                                   ('operation', 'conditions', {'gain': bad}),
                                   ('numerical', 'jacobian_relative_step', bad),
@@ -152,6 +163,13 @@ def test_configuration_rejects_implicit_numbers(bad):
         document[section][field] = value
         with pytest.raises(ValueError, match='real|finite|positive'):
             build_bioreactor(document, thermo_path=EXAMPLES / 'thermo.json')
+    document = json.loads((EXAMPLES / 'mechanism.json').read_text())
+    document['model']['kinetics']['constants'] = {'k_bad': bad}
+    document['model']['kinetics']['rule_graph'][1]['expression']['args'][0] = {'constant': 'k_bad'}
+    with pytest.raises(ValueError, match='constants|real|finite'):
+        build_bioreactor(document, thermo_path=EXAMPLES / 'thermo.json')
+    with pytest.raises(ValueError, match='finite|positive'):
+        DeclaredStreamDensity(bad)
 
 
 def test_conservation_checks_numeric_coefficients_before_conversion():
@@ -237,3 +255,33 @@ def test_conservation_cannot_pass_nonfinite_residuals():
     declaration = dict(basis='mol/extent', reactions={'transfer': reaction}, invariants={'mass': mass})
     with pytest.raises(ValueError, match='finite'):
         reaction_contract(declaration, phase)
+
+
+def test_declared_density_concentration_round_trip(tmp_path):
+    """Concentration setters close solvent against declared density without drift."""
+    from PharmaPy.Bioreactors.mechanisms import DeclaredStreamDensity
+
+    thermo = json.loads((EXAMPLES / 'thermo.json').read_text())
+    for entry in thermo.values():
+        if isinstance(entry, dict) and 'rho_liq' in entry:
+            entry['rho_liq'] = 2000.  # [kg/m3], twice the declared mixture density
+    thermo_path = tmp_path / 'thermo_2000.json'
+    thermo_path.write_text(json.dumps(thermo))
+    phase = LiquidPhase(
+        thermo_path, mass=1., mass_frac=[.2, .8], name_solv='water', verbose=False,
+    )  # [kg], [-]
+    phase.mechanisms = DeclaredStreamDensity(1000.)  # [kg/m3]
+    for target in (phase, phase.to_stream()):
+        expected_mass_frac = target.mass_frac.copy()  # [-]
+        expected_mass_conc = target.mass_conc.copy()  # [kg/m3]
+        expected_mole_conc = target.mole_conc.copy()  # [mol/L]
+        target.updatePhase(mass_conc=expected_mass_conc)
+        np.testing.assert_allclose(target.mass_frac, expected_mass_frac, rtol=1e-12, atol=0.)
+        np.testing.assert_allclose(target.mass_conc, expected_mass_conc, rtol=1e-12, atol=0.)
+        target.updatePhase(mole_conc=expected_mole_conc)
+        np.testing.assert_allclose(target.mass_frac, expected_mass_frac, rtol=1e-12, atol=0.)
+        np.testing.assert_allclose(target.mole_conc, expected_mole_conc, rtol=1e-12, atol=0.)
+        with pytest.raises(ValueError, match='exceeds liquid mixture density'):
+            target.updatePhase(mass_conc=[1200., 0.])  # [kg/m3], solute > 1000 kg/m3
+        with pytest.raises(ValueError, match='finite and nonnegative'):
+            target.updatePhase(mass_conc=[-1., 1000.])  # [kg/m3]
