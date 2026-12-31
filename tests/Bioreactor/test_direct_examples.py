@@ -15,6 +15,7 @@ EXAMPLES = Path(__file__).parents[2] / 'examples/bioreactors/direct_kinetics'
 # local-error units in the small first-order verification trajectory.
 MASS_ATOL = 1.e-11  # [kg], independently compared species-inventory budget
 VOLUME_ATOL = 1.e-12  # [m3], one solver absolute-error unit for volume
+FLOW_ATOL = 1.e-12  # [m3/s], same 1e-12 numerical budget applied to volumetric flow
 
 
 # These analytical balances are independent of the configured rule evaluator.
@@ -195,7 +196,7 @@ def test_flow_switch_and_recipe_time_basis():
     events.append(dict(events[0], time=.5, volume_flow=dict(value=.5, unit='L/h')))
     first = build_bioreactor(document, thermo_path=folder / 'thermo.json')
     reference, final = first.solve()
-    assert final.outlet_vol_flow[0] == pytest.approx(.0005 / 3600., abs=VOLUME_ATOL)
+    assert final.outlet_vol_flow[0] == pytest.approx(.0005 / 3600., abs=FLOW_ATOL)
     document['numerical']['step'] = dict(value=360., unit='s')  # [s], 0.1 h
     repeated = build_bioreactor(document, thermo_path=folder / 'thermo.json')
     history, snapshot = repeated.solve()
@@ -247,3 +248,87 @@ def test_inlet_validation_does_not_depend_on_delivery():
     assembly = build_bioreactor(document, thermo_path=folder / 'thermo.json')
     assembly.solve()
     assert assembly.phase.mass == pytest.approx(1.05, abs=MASS_ATOL, rel=0.)  # 1 kg + 0.1 kg/h for 0.5 h
+    # Zero-flow stop declarations must still satisfy solution-density bounds at build time.
+    impossible_stop = dict(flow, volume_flow=dict(value=0., unit='L/h'),
+                           concentrations=dict(unit='g/L', values={'nutrient': 1100.}))  # [g/L] > 1 kg/L
+    document['recipes']['batch'] = [start, impossible_stop]
+    with pytest.raises(ValueError, match='invalid inlet concentrations or solution density'):
+        build_bioreactor(document, thermo_path=folder / 'thermo.json')
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize('backend', ['scipy', pytest.param('assimulo', marks=pytest.mark.assimulo)])
+@pytest.mark.parametrize('mode', ['batch', 'fed_batch'])
+def test_continuation_after_coincident_terminal_event(backend, mode):
+    """Continue a window stopped by a terminal StateEvent at a scheduled event time.
+
+    Parameters
+    ----------
+    backend : str
+        Native adaptive solver (SciPy or Assimulo CVode).
+    mode : {'batch', 'fed_batch'}
+        Batch bolus feed or fed-batch inlet start/stop schedule.
+    """
+    if backend == 'assimulo':
+        pytest.importorskip('assimulo')
+    folder = EXAMPLES / mode / 'inputs'
+    document = json.loads((folder / 'mechanism.json').read_text())
+    document['numerical']['backend'] = backend
+    stop_time_s = 720.  # [s], 0.2 h boundary matching stop_surface
+    end_time_s = 1800.  # [s], declared 0.5 h runtime
+    if mode == 'batch':
+        # 0.2 L nutrient-free solvent at 1 kg/L adds 0.2 kg at 0.2 h (720 s).
+        document['recipes']['batch'] = [dict(
+            time=dict(value=stop_time_s, unit='s'),
+            event_type='feed',
+            volume=dict(value=.2, unit='L'),
+            concentrations=dict(unit='g/L', values={}),
+        )]
+        expected_final_mass = 1.2  # [kg], 1.0 kg initial + 0.2 kg bolus
+    else:
+        # Start 0.1 L/h at 0.2 h (720 s) and stop at 0.4 h (1440 s): 0.02 kg added.
+        start_event = dict(document['recipes']['batch'][0], time=.2)  # [h]
+        stop_event = dict(start_event, time=.4, volume_flow=dict(value=0., unit='L/h'))  # [h]
+        document['recipes']['batch'] = [start_event, stop_event]
+        expected_final_mass = 1.02  # [kg], 1.0 kg initial + 0.1 kg/h * 0.2 h
+    assembly = build_bioreactor(document, thermo_path=folder / 'thermo.json')
+    assert assembly.unit.stopped_by_event is False
+    assembly.unit.state_event_list = [StateEvent('stop', stop_surface, terminal=True)]
+    first = assembly.solve()
+    elapsed_s = assembly.unit.elapsed_time  # [s]
+    assert assembly.unit.stopped_by_event is True
+    assert elapsed_s == pytest.approx(stop_time_s, rel=0., abs=1.e-9)
+    assert first[-1].mass_j_liquid0[-1].sum() == pytest.approx(1., rel=0., abs=MASS_ATOL)
+    assert len(assembly.unit.inlet_connections) == 0
+
+    # Continue from the event-stopped endpoint without recompiling (which calls unit.reset()).
+    assembly.time_grid = np.r_[elapsed_s, assembly.time_grid[assembly.time_grid > elapsed_s]]  # [s]
+    second = assembly.solve()
+    assert second[0].time[0] == pytest.approx(elapsed_s, rel=0., abs=1.e-9)
+    assert second[-1].time[-1] == pytest.approx(end_time_s, rel=0., abs=1.e-9)
+    assert second[-1].mass_j_liquid0[-1].sum() == pytest.approx(expected_final_mass, rel=0., abs=MASS_ATOL)
+    assert len(assembly.unit.inlet_connections) == 0
+
+
+@pytest.mark.integration
+def test_adjacent_windows_do_not_double_apply_boundary_event():
+    """Apply a terminal bolus feed exactly once across adjacent completed windows."""
+    folder = EXAMPLES / 'batch' / 'inputs'
+    document = json.loads((folder / 'mechanism.json').read_text())
+    boundary_time_s = 720.  # [s], 0.2 h split between adjacent windows
+    # 0.2 L nutrient-free solvent at 1 kg/L adds 0.2 kg once at 720 s.
+    document['recipes']['batch'] = [dict(
+        time=dict(value=boundary_time_s, unit='s'),
+        event_type='feed',
+        volume=dict(value=.2, unit='L'),
+        concentrations=dict(unit='g/L', values={}),
+    )]
+    assembly = build_bioreactor(document, thermo_path=folder / 'thermo.json')
+    full_grid = assembly.time_grid.copy()  # [s]
+    assembly.time_grid = full_grid[full_grid <= boundary_time_s]  # [s]
+    first = assembly.solve()
+    assert first[-1].mass_j_liquid0[-1].sum() == pytest.approx(1.2, rel=0., abs=MASS_ATOL)
+    assembly.time_grid = full_grid[full_grid >= boundary_time_s]  # [s]
+    second = assembly.solve()
+    assert second[-1].time[-1] == pytest.approx(1800., rel=0., abs=1.e-9)
+    assert second[-1].mass_j_liquid0[-1].sum() == pytest.approx(1.2, rel=0., abs=MASS_ATOL)

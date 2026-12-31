@@ -153,6 +153,7 @@ class MultiPhaseVessel():
         if state_events is None:
             state_events = []
         self.state_event_list = state_events
+        self.stopped_by_event = False
 
         # Whether mechanisms and the controller hand their switching
         # surfaces to the integrator. Root-finding pays off when a surface
