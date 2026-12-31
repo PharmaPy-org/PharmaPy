@@ -130,6 +130,8 @@ def _validate_graph(definition, outputs=None):
     """
     if not isinstance(definition.parameters, Mapping) or not isinstance(definition.constants, Mapping):
         raise ValueError("parameters and constants must be mappings")
+    if not all(_finite_number(value) for value in definition.parameters.values()):
+        raise ValueError("parameters must be finite real numbers")
     if not all(_finite_number(value) for value in definition.constants.values()):
         raise ValueError("constants must be finite real numbers")
     available = set()

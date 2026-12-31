@@ -914,6 +914,7 @@ class MultiPhaseVessel():
 
         self.elapsed_time = 0
         self.result = None
+        self.stopped_by_event = False
 
         if self._initial_solver_state is not None:
             self.update_phases_from_state(self._initial_solver_state)
