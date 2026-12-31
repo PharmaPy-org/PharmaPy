@@ -539,7 +539,7 @@ class BasePhase(ThermoPhysicalManager):
         """
         if self.mass_frac is None:
             return None
-        if self.phase_family in ("solid", "vapor"):
+        if self.phase_family in ("solid", "vapor") or "density" in self._overrides:
             rho_mass = self.getDensity(basis="mass")  # [kg/m**3]
             return (
                 np.asarray(self.mass_frac, dtype=float)
@@ -562,7 +562,8 @@ class BasePhase(ThermoPhysicalManager):
         ----------
         value : array-like
             Species molar concentrations [mol/L], shape ``(num_species,)`` or
-            ``(num_points, num_species)``.
+            ``(num_points, num_species)``. Liquid phases with an active density
+            override accept 1D ``(num_species,)`` input only.
 
         Raises
         ------
@@ -574,6 +575,10 @@ class BasePhase(ThermoPhysicalManager):
             total = conc.sum(axis=-1, keepdims=True)  # [mol/L]
             mole_frac = np.divide(conc, total, out=np.zeros_like(conc), where=total > 0)  # [-]
             self.mole_frac = mole_frac  # [-]
+            return
+
+        if self.phase_family == "liquid" and "density" in self._overrides:
+            self._set_override_mass_conc(value, basis='mole_conc', scale=self.mw)
             return
 
         # Index rather than unpack: conc_to_frac returns 2 or 3 values
@@ -605,7 +610,7 @@ class BasePhase(ThermoPhysicalManager):
         """
         if self.mass_frac is None:
             return None
-        if self.phase_family in ("solid", "vapor"):
+        if self.phase_family in ("solid", "vapor") or "density" in self._overrides:
             rho_mass = self.getDensity(basis="mass")  # [kg/m**3]
             return (
                 np.asarray(self.mass_frac, dtype=float)
@@ -627,7 +632,8 @@ class BasePhase(ThermoPhysicalManager):
         ----------
         value : array-like
             Species mass concentrations [kg/m**3], shape ``(num_species,)`` or
-            ``(num_points, num_species)``.
+            ``(num_points, num_species)``. Liquid phases with an active density
+            override accept 1D ``(num_species,)`` input only.
 
         Raises
         ------
@@ -641,6 +647,10 @@ class BasePhase(ThermoPhysicalManager):
             self.mass_frac = mass_frac  # [-]
             return
 
+        if self.phase_family == "liquid" and "density" in self._overrides:
+            self._set_override_mass_conc(value, basis='mass_conc')
+            return
+
         # See mole_conc.setter. Unpacking here was an outright bug: this
         # helper returns a 3-tuple whenever a solvent index is supplied, so
         # mass_conc= always raised "mass_frac must sum to one".
@@ -650,6 +660,55 @@ class BasePhase(ThermoPhysicalManager):
         )
 
         self.mass_frac = out[0]  # [-]
+
+
+    def _set_override_mass_conc(self, value, basis: str, scale=None) -> None:
+        """Close solvent composition against an overridden liquid mixture density.
+
+        Parameters
+        ----------
+        value : array-like
+            One-dimensional species concentrations, shape ``(num_species,)``
+            matching ``mass_frac.setter`` ([kg/m**3] for ``'mass_conc'`` or
+            [mol/L] for ``'mole_conc'`` when ``scale=self.mw``).
+        basis : str
+            Public property name (``'mass_conc'`` or ``'mole_conc'``) used in
+            solvent-index and validation messages.
+        scale : array-like, optional
+            Per-species factor converting ``value`` to [kg/m**3] after shape
+            validation (for example ``self.mw`` [g/mol] for ``'mole_conc'``).
+
+        Raises
+        ------
+        ValueError
+            If concentrations are Boolean, nonfinite, negative, misshapen, lack
+            a designated solvent, or exceed the declared liquid density.
+        """
+        solvent_ind = self._require_solvent_index(basis)
+        raw_input = np.asarray(value, dtype=object)
+        if raw_input.ndim != 1 or raw_input.shape != (self.num_species,):
+            raise ValueError(f"{basis} must have shape ({self.num_species},)")
+        if any(isinstance(entry, (bool, np.bool_)) for entry in raw_input):
+            raise ValueError(f"{basis} values must be finite and nonnegative")
+        raw = np.array(raw_input, dtype=float, copy=True)  # [kg/m**3] or [mol/L]
+        if not np.all(np.isfinite(raw)) or np.any(raw < 0.):
+            raise ValueError(f"{basis} values must be finite and nonnegative")
+        conc = raw * scale if scale is not None else raw  # [kg/m**3]
+        if not np.all(np.isfinite(conc)) or np.any(conc < 0.):
+            raise ValueError(f"{basis} values must be finite and nonnegative")
+        rho_raw = np.asarray(self.density, dtype=float)  # [kg/m**3]
+        if rho_raw.ndim != 0 or not np.isfinite(rho_raw) or rho_raw <= 0.:
+            raise ValueError("liquid mixture density must be finite and positive")
+        rho_mass = float(rho_raw)  # [kg/m**3]
+        solute_mask = np.ones(self.num_species, dtype=bool)
+        solute_mask[solvent_ind] = False
+        solute_sum = float(np.sum(conc[solute_mask]))  # [kg/m**3]
+        if solute_sum > rho_mass:
+            raise ValueError(
+                f"{basis} solute mass concentration exceeds liquid mixture density"
+            )
+        conc[solvent_ind] = rho_mass - solute_sum  # [kg/m**3]
+        self.mass_frac = conc / rho_mass  # [-]
 
 
     def _require_solvent_index(self, basis):
@@ -1669,9 +1728,50 @@ class BasePhase(ThermoPhysicalManager):
     def density(self):
         return self.getDensity()
 
+    def _declared_density(self, mass_frac=None, mole_frac=None, phase="liquid",
+                          temp=None, basis="mass", weights=None):
+        """Apply a declared liquid density to each requested composition.
+
+        Parameters
+        ----------
+        mass_frac, mole_frac : array_like, optional
+            Fractions [-] by species or by row and species. As in getDensityMix,
+            use the fractions matching the requested basis when both are given.
+        phase, temp : str, float, optional
+            Liquid phase and temperature [K], unused for a prescribed density.
+        basis : {'mass', 'mole'}, optional
+            Density basis.
+        weights : array_like, optional
+            Native presence weights [-] aligned with the selected fractions.
+
+        Returns
+        -------
+        float or ndarray
+            Density [kg/m3] or [kmol/m3], scalar or one value per row.
+
+        Raises
+        ------
+        ValueError
+            The basis or composition dimensions are invalid.
+        """
+        if basis not in ("mass", "mole"):
+            raise ValueError("basis must be 'mass' or 'mole'")
+        use_mole = mass_frac is None or (basis == "mole" and mole_frac is not None)
+        fractions = np.asarray(mole_frac if use_mole else mass_frac, dtype=float)  # [-]
+        name = "mole_frac" if use_mole else "mass_frac"
+        self._validate_weights_shape(fractions if weights is None else weights, fractions, name)
+        if basis == "mass":
+            return self.density if fractions.ndim == 1 else np.full(len(fractions), self.density)
+        if use_mole:
+            return self.density / self.getMolWeight(mole_frac=fractions)
+        return self.density * np.sum(fractions / self.mw, axis=-1)
+
     @overridable
     def getDensity(self, *args, **kwargs):
-        """Ideal-mixing or ideal-gas density at the phase's or requested composition.
+        """Return density at the stored or requested composition.
+
+        A declared liquid density overrides ideal mass-density mixing.
+        Molar density uses that same density and the requested composition.
 
         Parameters
         ----------
@@ -1736,6 +1836,10 @@ class BasePhase(ThermoPhysicalManager):
         elif args_list[3] is None:
             args_list[3] = self.temp
 
+        if self.phase_family == "liquid" and "density" in self._overrides:
+            requested_phase = args_list[2] if len(args_list) > 2 else kwargs["phase"]
+            if requested_phase == "liquid":
+                return self._declared_density(*args_list, **kwargs)
         return super().getDensityMix(*args_list, **kwargs)
 
 
@@ -1747,7 +1851,8 @@ class BasePhase(ThermoPhysicalManager):
         BaseStream
             Refactored stream of the matching phase family carrying the same
             thermodynamic state and mass/molar/volumetric magnitudes as flow
-            rates.
+            rates. A stream_mechanisms override can replace inventory-only
+            mechanisms with independent stream properties.
         """
         stream_cls = self.stream_class
         if stream_cls is None:
@@ -1768,6 +1873,11 @@ class BasePhase(ThermoPhysicalManager):
         stream.controllable = ('mass_flow', 'mole_flow', 'vol_flow', 'temp')
         stream.time_upstream = None
         stream.bipartite = None
+
+        # A phase-owned volume is an inventory, not a stream flow controller.
+        mechanisms = self._call_override("stream_mechanisms")
+        if mechanisms is not None:
+            stream.mechanisms = copy.deepcopy(mechanisms, {id(self): stream})
 
         # Per-instance copies: these are class attributes on BasePhase, so
         # updating them in place leaked the stream-only names onto every
