@@ -792,7 +792,7 @@ def test_trace_intermediate_below_atol_arms_depletion_and_respects_tight_limit(m
     solver = ScipyBackend(method=method, options={'max_step': 0.1}, inventory_boundaries=True)
     unit = vessel(solver, mechanism=_TraceIntermediate(halt_when_empty=False))
     unit.Phases[0].updatePhase(mass=2., mass_frac=[0.5, 0., 0., 0.5])  # [kg], [-]
-    with pytest.raises((RuntimeError, Exception), match='negative|depletion|nonnegative'):
+    with pytest.raises(RuntimeError, match='negative|depletion|nonnegative'):
         unit.solve_unit(time_grid=[0., 1., 2., 3.], verbose=False)  # [s]
 
     key = StateKey('mass_j', PhaseRef('liquid', 0))
@@ -812,6 +812,61 @@ def test_trace_intermediate_below_atol_arms_depletion_and_respects_tight_limit(m
         # Unannounced t=1 s switch adds up to max_step * rate = 0.1 * 5e-7 = 5e-8 kg error.
         assert states[-1, 2] == pytest.approx(5e-7, abs=5e-8, rel=0.)  # [kg]
         assert states[-1, :3].sum() == pytest.approx(1., abs=1e-12, rel=0.)  # [kg]
+
+
+@pytest.mark.parametrize('limit_kg', [1e-10, 1e-9])
+def test_large_unrelated_carrier_does_not_suppress_trace_intermediate_arming(limit_kg):
+    """A 1e6 kg inert carrier must not suppress arming of a 2e-9 kg/s trace intermediate.
+
+    Parameters
+    ----------
+    limit_kg : float
+        Explicit negative-inventory tolerance [kg] tighter than default atol.
+    """
+    class _SmallHalt(_TraceIntermediate):
+        """Staged 2e-9 kg/s transfer halting once species 1 hits zero."""
+
+        def __init__(self) -> None:
+            """Store the 2e-9 kg/s transfer rate."""
+            super().__init__(halt_when_empty=True)
+            self.constant = 2e-9  # [kg/s]
+
+    key = StateKey('mass_j', PhaseRef('liquid', 0))
+    solver = ScipyBackend(
+        method='BDF',
+        options={'max_step': 0.1},
+        inventory_boundaries=True,
+        inventory_limits={key: limit_kg},
+    )
+    unit = vessel(solver, mechanism=_SmallHalt())
+    carrier = 1e6  # [kg], six orders of magnitude larger than the reactant
+    total = 1. + carrier  # [kg]
+    unit.Phases[0].updatePhase(mass=total, mass_frac=[1. / total, 0., 0., carrier / total])
+    times, states = unit.solve_unit(time_grid=[0., 1., 2., 3.], verbose=False)  # [s]
+    assert times[-1] == pytest.approx(3., abs=0., rel=0.)  # [s]
+    assert states[-1, 1] == pytest.approx(0., abs=limit_kg, rel=0.)  # [kg]
+    assert solver.statistics['nrestarts'] == 1
+
+
+def test_stiff_reversible_equilibrium_rearms_without_restart_chatter():
+    """Default LSODA completes stiff reversible A<->B->C without hitting max_restarts."""
+    class _StiffReversible(SequentialReaction):
+        """Reversible ``A <-> B -> C`` with rates 100, 1e4, and 50 [1/s]."""
+
+        def get_solver_state_rates(self, process, phase, **kwargs):
+            """Evaluate mass-conserving reversible rates [kg/s]."""
+            key = StateKey('mass_j', process.phaseref)
+            mass = np.asarray(kwargs['completed_state'][key], dtype=float)  # [kg]
+            forward = 100. * mass[0] - 1e4 * mass[1]  # [kg/s]
+            drain = 50. * mass[1]  # [kg/s]
+            return TransferResult({key: np.array([-forward, forward - drain, drain, 0.])}, {}, 0.)
+
+    solver = ScipyBackend(method='LSODA', inventory_boundaries=True)
+    unit = vessel(solver, mechanism=_StiffReversible(constant=1.))
+    unit.Phases[0].updatePhase(mass=2., mass_frac=[0.5, 0., 0., 0.5])  # [kg], [-]
+    times, states = unit.solve_unit(time_grid=np.linspace(0., 60., 21), verbose=False)  # [s]
+    assert times[-1] == pytest.approx(60., abs=0., rel=0.)  # [s]
+    assert np.all(states.sum(axis=1) == pytest.approx(2., abs=1e-10, rel=0.))  # [kg]
 
 
 @pytest.mark.parametrize('method', ['BDF', 'RK45', 'Radau', 'LSODA'])

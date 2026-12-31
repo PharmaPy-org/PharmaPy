@@ -1,5 +1,6 @@
 """Conservation and stream consistency when native inventory limiting activates."""
 
+import math
 from pathlib import Path
 
 import numpy as np
@@ -1631,7 +1632,6 @@ class SqrtDecay(Conversion):
         """
         key = StateKey('mass_j', process.phaseref)
         mass = float(kwargs['completed_state'][key][0])  # [kg]
-        import math
         rate = math.sqrt(mass)  # [kg/s]
         return TransferResult({key: np.array([-rate, rate, 0., 0.])}, {}, 0.)
 
@@ -1676,13 +1676,24 @@ def test_default_scipy_rejects_sustained_sink_below_atol(method, with_event):
 
 
 def test_radau_restoring_decay_allows_atol_residual_with_firing_time_stop():
-    """Restoring sequential decay with a firing time stop passes default Radau."""
+    """Asymmetric restoring sequential decay with a firing time stop passes default Radau."""
+    class AsymmetricSequential(Conversion):
+        """Sequential first-order decay ``A -> B -> C`` with distinct rate constants."""
+
+        def get_solver_state_rates(self, process, phase, completed_state=None, **kwargs) -> TransferResult:
+            """Return rates with ``k1 = 1/s`` and ``k2 = 10/s`` [kg/s]."""
+            key = StateKey('mass_j', process.phaseref)
+            mass = np.asarray(completed_state[key], dtype=float)  # [kg]
+            first = 1. * mass[0]  # [kg/s]
+            second = 10. * mass[1]  # [kg/s]
+            return TransferResult({key: np.array([-first, first - second, second, 0.])}, {}, 0.)
+
     unit, _ = power_vessel(1, 1., None, 1e-6, ScipyBackend)
-    unit.intraphase_processes = [IntraPhaseProcess(PhaseRef('liquid', 0), SequentialFirstOrder(4.))]
+    unit.intraphase_processes = [IntraPhaseProcess(PhaseRef('liquid', 0), AsymmetricSequential())]
     unit.integrator = ScipyBackend(method='Radau')
-    # Time-only terminal stop at 23 s inside [0, 46] s grid.
+    # Time-only terminal stop at 23 s inside [0, 46] s grid (red on R1, green on R2).
     unit.state_event_list = [StateEvent('stop', lambda time, state, unit: time - 23., 1, True)]
-    times, states = unit.solve_unit(time_grid=[0., 46.], verbose=False)  # [s]
+    times, states = unit.solve_unit(time_grid=np.linspace(0., 46., 41), verbose=False)  # [s]
     assert times[-1] == pytest.approx(23., abs=1e-9, rel=0.)  # [s]
     assert states.min() >= -1e-6  # [kg], default SciPy atol
 
@@ -1769,3 +1780,9 @@ def test_composite_zero_surface_stop_and_negative_target_rejection(backend_kind)
     neg_unit.state_event_list = [StateEvent('sum_neg', partial(_stop_sum, offset=-5e-13), -1, True)]
     with pytest.raises(RuntimeError, match='Inventory depletion'):
         neg_unit.solve_unit(time_grid=[0., 2. * expected_stop], verbose=False)  # [s]
+
+    # Unequal charges within default atol (offset 1e-7 kg) exhaust species 1 before A + B == 0.
+    asym_unit = _paired_vessel(0.3, 0.3 - 1e-7, 1.0, make_backend())  # [kg], [kg], [kg/s]
+    asym_unit.state_event_list = [StateEvent('sum_asym', _stop_sum, -1, True)]
+    with pytest.raises(RuntimeError, match='Inventory depletion'):
+        asym_unit.solve_unit(time_grid=[0., 0.6], verbose=False)  # [s]

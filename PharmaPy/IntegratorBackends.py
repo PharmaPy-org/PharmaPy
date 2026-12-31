@@ -90,8 +90,11 @@ _SUNDIALS_ROOT_TIME_EPS_FACTOR = 100.  # [-]
 # Heuristic margin over the defining column's overshoot time so asymmetric
 # parallel slopes crossing inside the same root step are treated as coincident.
 _COINCIDENT_OVERSHOOT_FACTOR = 4.  # [-]
-# Arm initially empty pools far below tolerance while staying above arithmetic
-# cancellation roundoff so trace intermediates below atol still catch depletion.
+# Heuristic arming fraction for never-depleted empty pools: 0.1% of the active
+# acceptance tolerance (atol or inventory_limits) catches trace intermediates
+# peaking below atol while staying above solver cancellation noise. After a
+# pool's first depletion restart, it re-arms at full tolerance to avoid chatter
+# on stiff reversible equilibria.
 _EMPTY_POOL_ARM_FRACTION = 1e-3  # [-]
 _DEFAULT_SCIPY_ATOL = 1e-6  # [native state units], scipy.integrate.solve_ivp default atol
 
@@ -292,26 +295,34 @@ def _handle_crossings(unit, solver, event_info) -> None:
                     if any(_defines_zero_surface(_single_event(i), solver.t, solver.y, col, spacings[col])
                            for i in terminal_indices):
                         defining.add(col)
+                from_joint = False
                 if not defining and candidates:
                     for i in terminal_indices:
                         defining.update(_joint_zero_columns(
                             _single_event(i), solver.t, solver.y, candidates, spacings,
                         ))
+                    from_joint = bool(defining)
                 if not defining:
                     raise RuntimeError("Inventory depletion outside the terminal surface")
                 unmatched = pending - defining
-                if unmatched:
+                joint_pending = defining & pending if from_joint else set()
+                if unmatched or joint_pending:
                     rates, _ = _boundary_rates(unit, solver.t, solver.y)
-                    overshoot_s = max(
-                        (abs(solver.y[c] / rates[c]) for c in defining if rates[c] < 0.),
-                        default=0.,
-                    )  # [s]
                     root_time_s = _SUNDIALS_ROOT_TIME_EPS_FACTOR * np.finfo(float).eps * (1. + abs(solver.t))  # [s]
-                    window_s = max(root_time_s, _COINCIDENT_OVERSHOOT_FACTOR * overshoot_s)  # [s]
-                    for col in unmatched:
-                        spacing = np.spacing(abs(initial[col]))  # [native inventory units]
-                        if abs(solver.y[col]) > max(spacing, abs(rates[col]) * window_s):
+                    # Composite roots must exhaust every participating column within root-time roundoff.
+                    for col in joint_pending:
+                        if abs(solver.y[col]) > max(spacings[col], abs(rates[col]) * root_time_s):
                             raise RuntimeError("Inventory depletion outside the terminal surface")
+                    if unmatched:
+                        overshoot_s = max(
+                            (abs(solver.y[c] / rates[c]) for c in defining if rates[c] < 0.),
+                            default=0.,
+                        )  # [s]
+                        window_s = max(root_time_s, _COINCIDENT_OVERSHOOT_FACTOR * overshoot_s)  # [s]
+                        for col in unmatched:
+                            spacing = np.spacing(abs(initial[col]))  # [native inventory units]
+                            if abs(solver.y[col]) > max(spacing, abs(rates[col]) * window_s):
+                                raise RuntimeError("Inventory depletion outside the terminal surface")
             finally:
                 # Restore phases and the event cache after probing the surface.
                 unit.evaluate_events(solver.t, solver.y)
@@ -1298,27 +1309,6 @@ class AssimuloDAEBackend(_AssimuloOptions, IntegratorBackend):
             verbose=True,
             any_event=True,
     ):
-        """Compile the Assimulo IDA problem and attach vessel switching surfaces.
-
-        Parameters
-        ----------
-        unit : MultiPhaseVessel
-            Vessel to compile.
-        eval_sens, jac_v_prod : bool, optional
-            Not supported for IDA; ``eval_sens=True`` raises ``NotImplementedError``.
-        options : dict, optional
-            Solver option overrides.
-        verbose : bool, optional
-            When False, suppresses solver verbosity.
-        any_event : bool, optional
-            Retained for backend interface compatibility.
-
-        Returns
-        -------
-        ndarray
-            Packed initial state vector [native state units].
-        """
-
         """Build the IDA problem and solver for one unit.
 
         Parameters
@@ -3310,7 +3300,7 @@ class ScipyBackend(IntegratorBackend):
 
     def _at_empty_root(self, result, column: int, spacing: float,
                        candidate_columns: tuple[int, ...] = (),
-                       initial: np.ndarray | None = None) -> bool:
+                       initial: Optional[np.ndarray] = None) -> bool:
         """Check a negative terminal residual against the actual event surface.
 
         Parameters
@@ -3396,7 +3386,8 @@ class ScipyBackend(IntegratorBackend):
             # Native event evaluation also updates the phase and event cache.
             event(time, states)
 
-    def _solve_segment(self, unit, start, end, initial, grid, options):
+    def _solve_segment(self, unit, start, end, initial, grid, options,
+                       rearm_at_tol: Optional[set] = None):
         """Integrate one segment, allowing trial points beyond a terminal root.
 
         Parameters
@@ -3411,6 +3402,9 @@ class ScipyBackend(IntegratorBackend):
             Requested reporting times [s].
         options : dict
             SciPy tolerances and step controls.
+        rearm_at_tol : set of int, optional
+            Material columns that already underwent a depletion restart and
+            re-arm at their full tolerance to prevent stiff-equilibrium chatter.
 
         Returns
         -------
@@ -3439,15 +3433,24 @@ class ScipyBackend(IntegratorBackend):
                         (part.stop - part.start,),
                     )  # [native state units]
                     eff_tol[part] = np.minimum(eff_tol[part], limit_vec)
-        # Floor above 16 ulp of the state scale prevents cancellation noise from arming empty pools.
-        roundoff_floor = 16. * np.finfo(float).eps * max(1.0, float(np.max(np.abs(initial))))  # [native state units]
+        roundoff = getattr(unit, '_material_rate_roundoff', None)
+        col_roundoff = {}  # [native state units] per component
+        if roundoff is not None:
+            span = max(0., end - start)  # [s]
+            for r_key, r_material in unit._positivity_groups:
+                r_part = unit.solver_state_collection.slices[r_key]
+                for offset, col in enumerate(range(r_part.start, r_part.stop)):
+                    # 4x the component's own rate roundoff across the segment stays
+                    # dimensionally consistent and independent of unrelated carrier states.
+                    col_roundoff[col] = 4. * max(0., float(roundoff[r_material.start + offset])) * span
+        rearm_set = set() if rearm_at_tol is None else rearm_at_tol
         armed = {column for column in self._material_columns if initial[column] > 0.}
         events = list(self._events)
         for column in self._material_columns:
             tol_col = float(eff_tol[column])  # [native state units]
-            arm_level = max(
-                roundoff_floor,
-                min(0.5 * tol_col, _EMPTY_POOL_ARM_FRACTION * tol_col),
+            arm_level = (
+                tol_col if column in rearm_set
+                else max(col_roundoff.get(column, 0.), _EMPTY_POOL_ARM_FRACTION * tol_col)
             )  # [native state units]
             root = partial(_depleted, column, armed, arm_level)
             root.index = column
@@ -3657,6 +3660,7 @@ class ScipyBackend(IntegratorBackend):
         segment_states = states_init
         short_segments = 0
         depleted_columns = set()
+        rearm_at_tol = set()
 
         while True:
 
@@ -3671,7 +3675,8 @@ class ScipyBackend(IntegratorBackend):
                 ]
 
             solution, events = self._solve_segment(
-                unit, segment_time, final_time, segment_states, segment_grid, kwargs)
+                unit, segment_time, final_time, segment_states, segment_grid, kwargs,
+                rearm_at_tol=rearm_at_tol)
             kwargs.pop("first_step", None)
 
             self._nsegments += 1
@@ -3723,9 +3728,11 @@ class ScipyBackend(IntegratorBackend):
                 left = step(t_left)  # [native units per state]
                 right = step(t_right)  # [native units per state]
                 event_states[position] = 0.
+                rearm_at_tol.add(position)
                 for column in self._material_columns:
                     if left[column] > 0. and right[column] <= 0.:
                         event_states[column] = 0.
+                        rearm_at_tol.add(column)
                 # Give coincident, armed user terminal surfaces precedence over internal restarts.
                 coincident_user = []
                 for user_idx, user_event in enumerate(self._events):
