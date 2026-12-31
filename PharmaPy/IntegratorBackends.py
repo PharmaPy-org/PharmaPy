@@ -1,5 +1,6 @@
 import importlib.util
 from functools import partial
+from typing import Optional
 import numpy as np
 from abc import ABC, abstractmethod
 from scipy import integrate
@@ -216,26 +217,34 @@ def _handle_crossings(unit, solver, event_info) -> None:
                     if any(_defines_zero_surface(_single_event(i), solver.t, solver.y, col, spacings[col])
                            for i in terminal_indices):
                         defining.add(col)
+                from_joint = False
                 if not defining and candidates:
                     for i in terminal_indices:
                         defining.update(_joint_zero_columns(
                             _single_event(i), solver.t, solver.y, candidates, spacings,
                         ))
+                    from_joint = bool(defining)
                 if not defining:
                     raise RuntimeError("Inventory depletion outside the terminal surface")
                 unmatched = pending - defining
-                if unmatched:
+                joint_pending = defining & pending if from_joint else set()
+                if unmatched or joint_pending:
                     rates, _ = _boundary_rates(unit, solver.t, solver.y)
-                    overshoot_s = max(
-                        (abs(solver.y[c] / rates[c]) for c in defining if rates[c] < 0.),
-                        default=0.,
-                    )  # [s]
                     root_time_s = _SUNDIALS_ROOT_TIME_EPS_FACTOR * np.finfo(float).eps * (1. + abs(solver.t))  # [s]
-                    window_s = max(root_time_s, _COINCIDENT_OVERSHOOT_FACTOR * overshoot_s)  # [s]
-                    for col in unmatched:
-                        spacing = np.spacing(abs(initial[col]))  # [native inventory units]
-                        if abs(solver.y[col]) > max(spacing, abs(rates[col]) * window_s):
+                    # Composite roots must exhaust every participating column within root-time roundoff.
+                    for col in joint_pending:
+                        if abs(solver.y[col]) > max(spacings[col], abs(rates[col]) * root_time_s):
                             raise RuntimeError("Inventory depletion outside the terminal surface")
+                    if unmatched:
+                        overshoot_s = max(
+                            (abs(solver.y[c] / rates[c]) for c in defining if rates[c] < 0.),
+                            default=0.,
+                        )  # [s]
+                        window_s = max(root_time_s, _COINCIDENT_OVERSHOOT_FACTOR * overshoot_s)  # [s]
+                        for col in unmatched:
+                            spacing = np.spacing(abs(initial[col]))  # [native inventory units]
+                            if abs(solver.y[col]) > max(spacing, abs(rates[col]) * window_s):
+                                raise RuntimeError("Inventory depletion outside the terminal surface")
             finally:
                 # Restore phases and the event cache after probing the surface.
                 unit.evaluate_events(solver.t, solver.y)
@@ -2699,7 +2708,7 @@ class ScipyBackend(IntegratorBackend):
 
     def _at_empty_root(self, result, column: int, spacing: float,
                        candidate_columns: tuple[int, ...] = (),
-                       initial: np.ndarray | None = None) -> bool:
+                       initial: Optional[np.ndarray] = None) -> bool:
         """Check a negative terminal residual against the actual event surface.
 
         Parameters
