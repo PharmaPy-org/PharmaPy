@@ -285,3 +285,37 @@ def test_declared_density_concentration_round_trip(tmp_path):
             target.updatePhase(mass_conc=[1200., 0.])  # [kg/m3], solute > 1000 kg/m3
         with pytest.raises(ValueError, match='finite and nonnegative'):
             target.updatePhase(mass_conc=[-1., 1000.])  # [kg/m3]
+        with pytest.raises(ValueError, match='finite and nonnegative'):
+            target.updatePhase(mass_conc=[True, 0.])
+
+    # Uninitialized phases (mass_frac is None) must still close against DeclaredStreamDensity.
+    empty_phase = LiquidPhase(thermo_path, name_solv='water', verbose=False)
+    empty_phase.mechanisms = DeclaredStreamDensity(1000.)  # [kg/m3]
+    empty_phase.mass_conc = [200., 0.]  # [kg/m3]
+    np.testing.assert_allclose(empty_phase.mass_frac, [0.2, 0.8], rtol=1e-12, atol=0.)  # [-]
+    empty_mole_phase = LiquidPhase(thermo_path, name_solv='water', verbose=False)
+    empty_mole_phase.mechanisms = DeclaredStreamDensity(1000.)  # [kg/m3]
+    empty_mole_phase.mole_conc = [2., 0.]  # [mol/L]
+    expected_solute_mass = 2. * empty_mole_phase.mw[0]  # [kg/m3]
+    np.testing.assert_allclose(
+        empty_mole_phase.mass_frac,
+        [expected_solute_mass / 1000., 1. - expected_solute_mass / 1000.],
+        rtol=1e-12, atol=0.,
+    )
+
+    # Three-species phases/streams with unequal MWs must reject broadcastable bad shapes.
+    thermo['tracer'] = dict(thermo['nutrient'])
+    thermo['tracer']['mw'] = 200.  # [g/mol], twice nutrient MW
+    thermo['nutrient']['mw'] = 100.  # [g/mol]
+    three_path = tmp_path / 'thermo_three.json'
+    three_path.write_text(json.dumps(thermo))
+    three_phase = LiquidPhase(
+        three_path, mass=1., mass_frac=[0.1, 0.9, 0.], name_solv='water', verbose=False,
+    )  # [kg], [-]
+    three_phase.mechanisms = DeclaredStreamDensity(1000.)  # [kg/m3]
+    for target in (three_phase, three_phase.to_stream()):
+        for bad in (1.0, [1.0], [[1.0]], [1.0, 2.0]):
+            with pytest.raises(ValueError, match='must have shape'):
+                target.updatePhase(mole_conc=bad)
+            with pytest.raises(ValueError, match='must have shape'):
+                target.updatePhase(mass_conc=bad)
