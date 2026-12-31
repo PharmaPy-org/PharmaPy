@@ -5,8 +5,9 @@ import json
 from pathlib import Path
 import numpy as np
 import pytest
-from PharmaPy.Bioreactors import read_observations, sampling_times
+from PharmaPy.Bioreactors import build_bioreactor, read_observations, sampling_times
 from PharmaPy.Bioreactors.diagnostics import (inventory_report, refinement_report, validity_report, observation_report)
+from PharmaPy.Bioreactors.observations import predict_measurements
 from PharmaPy.Bioreactors.verification import run_convergence
 from .direct_helpers import native_case
 
@@ -92,10 +93,11 @@ def test_native_inventory_ledger_accounts_for_feed_and_sample_without_mutation()
 def test_refinement_compares_real_fixed_step_native_solutions():
     runs = [native_case(rate=1., step=step, fixed=True).solve() for step in (.1, .05, .025)]
     # First-order discretization of n'=-n: refinement shrinks the actual error.
-    report = refinement_report(*runs, scales={'mass_j_liquid0': [.001, 1.]}, tolerance=.1)
+    scales = {'mass_j_liquid0': [.001, 1.]}  # [kg], initial nutrient and water scales
+    report = refinement_report(*runs, scales=scales, tolerance=.1)  # [-], 10% relative budget
     assert report['passed']
     assert report['fields']['mass_j_liquid0']['decreasing']
-    assert not refinement_report(*runs, scales={'mass_j_liquid0': [.001, 1.]}, tolerance=1e-8)['passed']
+    assert not refinement_report(*runs, scales=scales, tolerance=1e-8)['passed']  # [-], tight budget
     expected = .001*np.exp(-.5)  # [kg], independent exact concentration conversion at constant volume
     errors = [abs(run[-1].mass_j_liquid0[-1, 0]-expected) for run in runs]  # [kg]
     assert errors[2] < errors[1] < errors[0]
@@ -130,7 +132,7 @@ def test_observation_report_matches_times_and_keeps_unobserved_tail_unscored():
     report = observation_report(assembly, histories, declaration, observations,
                                 windows={'late': (1200., 1800.)})
     field = report['fields']['substrate']
-    assert field['metrics']['all']['rmse'] < 1e-8
+    assert field['metrics']['all']['rmse'] < 1e-8  # [g/L], well above 1e-12 kg solver atol over 1 L
     assert field['metrics']['late']['status'] == 'no_observations'
     assert field['unobserved_tail']
     assert report['statistical_acceptance'] == 'not_assessed'
@@ -163,7 +165,7 @@ def test_observation_report_preserves_event_side(side, expected, time_h):
     histories = assembly.solve(report_times=sampling_times(observations))
     field = observation_report(assembly, histories, declaration, observations)['fields']['substrate']
     assert field['event_side'] == side
-    assert field['metrics']['all']['rmse'] < 1e-8
+    assert field['metrics']['all']['rmse'] < 1e-8  # [g/L], well above 1e-12 kg solver atol over 1 L
     assert field['unobserved_head'] and field['unobserved_tail']
 
 
@@ -293,9 +295,13 @@ def test_endpoint_snapshot_preserves_its_event_side(time_s, side, expected):
 
 
 def test_history_validation_across_public_reports():
-    assembly = native_case(pulse=True)
+    assembly = native_case(pulse=True, domain=True)
     histories = assembly.solve()
     assembly.diagnostics(histories)
+    declaration = {'schema_version': 1, 'time_unit': 's', 'fields': {'substrate': {
+        'species': 'nutrient', 'quantity': 'concentration', 'unit': 'g/L', 'event_side': 'pre',
+        'time_key': 't', 'value_key': 'y'}}}
+    observations = read_observations(declaration, {'substrate': {'t': [0.], 'y': [1.]}})  # [s], [g/L]
     with pytest.raises(ValueError, match='tolerance'):
         assembly.diagnostics(histories, depletion_tolerance_mmol=True)
     with pytest.raises(ValueError, match='history'):
@@ -304,11 +310,57 @@ def test_history_validation_across_public_reports():
         assembly.balance_report(histories, invariant_budget={'mass': 1.})
     wrong = deepcopy(histories)
     wrong[0].di_states['mass_j_liquid0']['index'] = list(reversed(assembly.phase.name_species))
+    scales = {'mass_j_liquid0': [.001, 1.]}  # [kg], initial nutrient and water scales
     with pytest.raises(ValueError, match='column order'):
-        refinement_report(histories, histories, wrong, scales={'mass_j_liquid0': [.001, 1.]}, tolerance=.1)
+        refinement_report(histories, histories, wrong, scales=scales, tolerance=.1)  # [-]
     with pytest.raises(ValueError, match='species'):
         assembly.diagnostics(wrong)
+    with pytest.raises(ValueError, match='species column order'):
+        validity_report(assembly, wrong)
+    with pytest.raises(ValueError, match='species column order'):
+        predict_measurements(assembly, wrong, declaration, observations)
+    truncated = deepcopy(histories)
+    for history in truncated:
+        history.mass_j_liquid0 = history.mass_j_liquid0[:, :1]
+    with pytest.raises(ValueError, match='species column order'):
+        validity_report(assembly, truncated)
+    with pytest.raises(ValueError, match='species column order'):
+        predict_measurements(assembly, truncated, declaration, observations)
     wrong = deepcopy(histories)
     wrong[0].time[0] = np.nan
     with pytest.raises(ValueError, match='history'):
         assembly.diagnostics(wrong)
+    with pytest.raises(ValueError, match='history'):
+        validity_report(assembly, wrong)
+    with pytest.raises(ValueError, match='history'):
+        predict_measurements(assembly, wrong, declaration, observations)
+
+
+@pytest.mark.parametrize('field', ['mass_j_liquid0', 'mole_conc_liquid0'])
+def test_refinement_rejects_swapped_species_order_across_real_reactors(field, tmp_path):
+    """Reject real reactors with reversed species order and exchanged inventories.
+
+    Parameters
+    ----------
+    field : {'mass_j_liquid0', 'mole_conc_liquid0'}
+        State field (``di_states``) or derived field (``di_fstates``).
+    tmp_path : pathlib.Path
+        Isolated directory for the permuted thermodynamic JSON files.
+    """
+    folder = Path(__file__).parents[2] / 'tests/Bioreactor/fixtures/direct_conversion'
+    thermo = json.loads((folder / 'thermo.json').read_text())
+    thermo['tracer'] = dict(thermo['nutrient'])
+    document = json.loads((folder / 'mechanism.json').read_text())
+
+    def solve_ordered(names, nutrient_mol, tracer_mol):
+        thermo_file = tmp_path / f'{names[0]}.json'
+        thermo_file.write_text(json.dumps({name: thermo[name] for name in names}))
+        case = deepcopy(document)
+        case['state']['species']['amounts'] = {'nutrient': nutrient_mol, 'tracer': tracer_mol}  # [mol]
+        return build_bioreactor(case, thermo_path=thermo_file).solve()
+
+    first = solve_ordered(['nutrient', 'tracer', 'water'], 0.01, 0.02)  # [mol]
+    second = solve_ordered(['tracer', 'nutrient', 'water'], 0.02, 0.01)  # [mol]
+    scales = {field: [1., 1., 1.]}  # [kg] for mass_j_liquid0, [mol/m3] for mole_conc_liquid0
+    with pytest.raises(ValueError, match='column order'):
+        refinement_report(first, first, second, scales=scales, tolerance=1.e-9)  # [-]

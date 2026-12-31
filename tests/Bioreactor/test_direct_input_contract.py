@@ -120,6 +120,13 @@ def test_recipes_require_named_lists_of_events(recipes):
 def test_normalization_keeps_supplied_policy_entries():
     document = json.loads(EXAMPLE.read_text())
     assert isinstance(Units.from_inputs(EXAMPLE), Units)
+    assert isinstance(Units.from_inputs(document), Units)
+    for bad_version in (1, 2):
+        legacy = dict(document, schema_version=bad_version)
+        with pytest.raises(ValueError, match='schema'):
+            Units.from_inputs(legacy)
+    with pytest.raises(ValueError, match='separate|combined|mechanism'):
+        Units.from_inputs(document, {'model': {}})
     document['numerical'].update(method=[], inventory_acceptance={'mass_j': None})
     definition = SimpleNamespace(rule_graph=[dict(identifier='gain', expression=1.)],
                                  parameters={}, constants={})
@@ -145,3 +152,37 @@ def test_provider_rejects_invalid_names_units_and_unknown_operands():
         definition.rule_graph = rules
         with pytest.raises(ValueError, match='unique|unknown'):
             build_rate_provider(declaration, definition, ('rate',))
+
+
+@pytest.mark.parametrize('constants', [{'factor': True}, {'factor': '1.0'}, {'factor': float('nan')}, []])
+def test_provider_rejects_non_numeric_constants(constants):
+    """Rule-graph validation rejects Boolean, string, nonfinite, and non-mapping constants.
+
+    Parameters
+    ----------
+    constants : object
+        Invalid constant declaration supplied to the provider.
+    """
+    rule = dict(identifier='rate', expression={'op': 'multiply', 'args': [2., {'constant': 'factor'}]})
+    definition = SimpleNamespace(rule_graph=[rule], parameters={}, constants=constants)
+    declaration = dict(type='rule-graph', output_units={'rate': '1/h'})
+    with pytest.raises(ValueError, match='constants'):
+        build_rate_provider(declaration, definition, ('rate',))
+
+
+@pytest.mark.parametrize('field, bad', [('identifier', False), ('identifier', '  '), ('version', [])])
+def test_provider_rejects_invalid_identity_metadata(field, bad):
+    """Rule-graph provider requires nonblank string identifier and version metadata.
+
+    Parameters
+    ----------
+    field : str
+        Metadata field name.
+    bad : object
+        Malformed metadata value.
+    """
+    rule = dict(identifier='rate', expression=1.)  # [1/h]
+    definition = SimpleNamespace(rule_graph=[rule], parameters={}, constants={})
+    declaration = {'type': 'rule-graph', 'output_units': {'rate': '1/h'}, field: bad}
+    with pytest.raises(ValueError, match='identifier|version'):
+        build_rate_provider(declaration, definition, ('rate',))
