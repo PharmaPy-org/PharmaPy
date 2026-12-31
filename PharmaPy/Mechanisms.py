@@ -13,6 +13,7 @@ from PharmaPy.Errors import (PharmaPyNonImplementedError, PharmaPySpecificationE
                              PharmaPyTypeError, PharmaPyValueError)
 from PharmaPy.CrystallizationKernels import KernelConditions
 from PharmaPy.MomentInversion import invert_moments
+from PharmaPy.SizeDistributions import number_density_from_volume
 from time import perf_counter
 
 eps = np.finfo(float).eps
@@ -1792,6 +1793,9 @@ class OneDFVMMechanism(PopulationBalanceMechanism):
         breakage=None,
         fragments=None,
         limiter="van_leer",
+        distrib_basis="intensive",
+        vol_slurry=None,
+        basis_mass=None,
     ):
         """Finite-volume population balance on a fixed size grid.
 
@@ -1807,7 +1811,9 @@ class OneDFVMMechanism(PopulationBalanceMechanism):
             Size grid [um], shape ``(num_grid,)``, strictly increasing.
             Uniform and geometric grids are both supported.
         distrib_init : numpy.ndarray
-            Initial number density [#/(um m3 slurry)], shape ``(num_grid,)``.
+            Initial distribution, shape ``(num_grid,)``, in the form
+            ``distrib_basis`` names: by default the number density
+            [#/(um m3 slurry)] that the state holds.
         kinetics : CrystKinetics, optional
             Crystallization kinetics, usually set later through the vessel's
             ``CrystKinetics`` property.
@@ -1845,6 +1851,28 @@ class OneDFVMMechanism(PopulationBalanceMechanism):
             ``FLUX_LIMITERS``: ``'van_leer'``, the default, or
             ``'van_albada'``, the smooth one (see ``van_albada_limiter``).
             Chosen at construction.
+        distrib_basis : str, optional
+            What ``distrib_init`` is, one of ``DISTRIBUTION_BASES``.
+            ``'intensive'``, the default, is the number density
+            [#/(um m3 slurry)] that the state holds. The others are input
+            forms, converted on the way in:
+
+            - ``'extensive'``: the number density of the whole charge
+              [#/um], divided by ``vol_slurry``;
+            - ``'vol_perc'``: the share of the crystal volume in each size
+              cell, in any unit, which ``basis_mass`` gives a magnitude
+              (``PharmaPy.SizeDistributions.number_density_from_volume``);
+            - ``'mass_perc'``: the share of the crystal mass in each cell,
+              converted the same way, since one crystal density makes the
+              mass and volume shares equal, as the legacy ``SolidPhase``
+              converts ``distrib_type='mass_frac'``.
+        vol_slurry : float, optional
+            Volume [m3] of the slurry the distribution belongs to. Needed for
+            every basis but ``'intensive'``: a solid on its own has no slurry
+            volume.
+        basis_mass : float, optional
+            Mass [kg] of the crystals that ``'vol_perc'`` and ``'mass_perc'``
+            spread over the grid, those bases giving only a shape.
 
         Raises
         ------
@@ -1859,7 +1887,8 @@ class OneDFVMMechanism(PopulationBalanceMechanism):
             kernel or selection function is infinite at zero size (its
             ``needs_finite_nuclei`` is true) and ``rad`` is not positive; or
             if the fragments on this grid fail the checks of
-            ``FVMKernelSources``.
+            ``FVMKernelSources``. Also as ``_as_number_density`` raises it
+            for ``distrib_basis``, ``vol_slurry`` and ``basis_mass``.
         """
         super().__init__(
             owning_phase=owning_phase,
@@ -1906,6 +1935,8 @@ class OneDFVMMechanism(PopulationBalanceMechanism):
         FVMKernelSources.check_arguments(agglomeration, breakage, fragments, self.rad)
         self.distribution_state_name = distribution_state_name
         assert len(distrib_init)==len(x_grid), "x_grid and distrib must be the same length"
+        distrib_init = self._as_number_density(
+            distrib_init, distrib_basis, vol_slurry, basis_mass)
         setattr(self,distribution_state_name,distrib_init)
         # self.x_grid is in microns and distrib is counts per micron-bin per m3
         self.solver_states = (
@@ -1928,6 +1959,79 @@ class OneDFVMMechanism(PopulationBalanceMechanism):
         self.kernel_sources = (
             FVMKernelSources(self, agglomeration, breakage, fragments)
             if agglomeration is not None or breakage is not None else None)
+
+    # The forms ``distrib_init`` may take (``__init__``).
+    DISTRIBUTION_BASES = ('intensive', 'extensive', 'vol_perc', 'mass_perc')
+
+    def _as_number_density(self, distrib, basis, vol_slurry, basis_mass):
+        """
+        Return ``distrib_init`` as the number density the state holds.
+
+        Parameters
+        ----------
+        distrib : array-like
+            ``distrib_init``, shape ``(num_grid,)``, in the form ``basis``
+            names.
+        basis : str
+            One of ``DISTRIBUTION_BASES``; see ``__init__``.
+        vol_slurry : float or None
+            Volume of the slurry [m3].
+        basis_mass : float or None
+            Mass of the crystals [kg], for a fraction basis.
+
+        Returns
+        -------
+        array-like
+            Number density [#/(um m3 slurry)]; ``distrib`` itself for
+            ``'intensive'``.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If ``basis`` is not one of ``DISTRIBUTION_BASES``; if
+            ``vol_slurry`` is missing or not positive for any other basis
+            than ``'intensive'``; or if a fraction basis has no positive
+            ``basis_mass`` or no crystal density.
+        """
+        if basis == 'intensive':
+            return distrib
+
+        if basis not in self.DISTRIBUTION_BASES:
+            raise PharmaPyValueError(
+                f"distrib_basis={basis!r} is not one of "
+                f"{self.DISTRIBUTION_BASES}.")
+
+        if vol_slurry is None or not vol_slurry > 0:
+            raise PharmaPyValueError(
+                f"distrib_basis={basis!r} needs vol_slurry, the positive "
+                f"volume [m3] of the slurry, but got {vol_slurry!r}. The "
+                "state is a number density per m3 of slurry, and a solid on "
+                "its own has no slurry volume.")
+
+        if basis == 'extensive':
+            return self._per_slurry_volume(distrib, vol_slurry)
+
+        if basis_mass is None or not basis_mass > 0:
+            raise PharmaPyValueError(
+                f"distrib_basis={basis!r} gives only the shape of the "
+                "distribution; basis_mass, the positive mass [kg] of the "
+                f"crystals, gives it a magnitude, but got {basis_mass!r}.")
+
+        try:
+            density = self.density  # [kg/m3]
+        except AttributeError:
+            density = None
+
+        if density is None or not density > 0:
+            raise PharmaPyValueError(
+                f"distrib_basis={basis!r} converts a mass to a volume with "
+                "the crystal density, which this mechanism does not have. "
+                "Pass density, or give it an owning phase.")
+
+        crystal_volume = basis_mass / density / vol_slurry  # [m3/m3 slurry]
+
+        return number_density_from_volume(self.x_grid, distrib,
+                                          crystal_volume, self.kv)
 
     def add_solver_state_variables(self, collection, overwrite=False,
                                    phase_ref=None):
