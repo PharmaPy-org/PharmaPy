@@ -23,10 +23,11 @@ from collections.abc import Mapping, Sequence
 from copy import deepcopy
 import csv
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 from importlib.metadata import version as pkg_version
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 from typing import Any
@@ -133,9 +134,19 @@ FIELD_BASES: dict[str, str] = {
     "ammonium": "concentration (ammonium ion)",
 }
 
-# Full 11-parameter CHO-K1 unstructured kinetic vector in log10 space
-# (Xing et al., Biotechnol. Bioeng. 2010, 106(1), 62-72;
-# Jang & Barford, Biochem. Eng. J. 2000, 4(2), 153-168).
+# Full 11-parameter CHO-K1 unstructured kinetic vector in log10 space.
+# Kinetic structure follows large-scale CHO fed-batch Monod/inhibition modeling
+# (Xing, Z., Bishop, N., Leister, K., & Li, Z. J., Biotechnology Progress, 2010,
+# 26(1), 208-219, DOI 10.1002/btpr.284, PubMed 19834967) and the hybridoma
+# unstructured kinetic-structure precedent of Jang, J.-D., & Barford, J. P.
+# (Biochemical Engineering Journal, 2000, 4(2), 153-168,
+# DOI 10.1016/S1369-703X(99)00041-8; hybridoma structure precedent only, NOT a
+# CHO-K1 numerical parameter source).
+# Primary-literature reference values from Xing et al. (2010) on their 5000 L
+# CHO process (mu_max ~ 0.029 1/h, K_glc = 0.56 mM ~ 0.101 g/L,
+# K_I,lac = 57.7 mM ~ 5.20 g/L, K_I,amm = 4.7 mM) provide order-of-magnitude
+# context across CHO cell lines/media; all fixed parameter values and all
+# optimization bounds below are explicitly labeled modeling/design assumptions.
 # Parameter order is fixed across screening, fitting, replay, and MBDoE.
 ALL_PARAMETER_SPECS: tuple[dict[str, Any], ...] = (
     {
@@ -143,125 +154,182 @@ ALL_PARAMETER_SPECS: tuple[dict[str, Any], ...] = (
         "path": ("rates", "mu_max"),
         "unit": "log10(1/h)",
         "linear_unit": "1/h",
-        "seed": float(np.log10(0.045)),  # [log10(1/h)], ~15.4 h CHO doubling time
-        "lower": float(np.log10(0.01)),  # [log10(1/h)], slow mammalian growth floor
-        "upper": float(np.log10(0.15)),  # [log10(1/h)], CHO-K1 physiological ceiling
+        "seed": float(np.log10(0.045)),  # [log10(1/h)], ~15.4 h CHO doubling time (design seed)
+        "lower": float(np.log10(0.01)),  # [log10(1/h)], slow mammalian growth bound (design assumption)
+        "upper": float(np.log10(0.15)),  # [log10(1/h)], CHO-K1 physiological ceiling (design assumption)
         "core_optimized": True,
-        "source": "Xing et al. (2010) Table I typical CHO mu_max = 0.025-0.060 1/h",
+        "provenance_class": "fitted_core_parameter",
+        "source": (
+            "Fitted in core calibration. Bounds [0.01, 0.15] 1/h are physiological "
+            "CHO-K1 design bounds (cf. Xing et al., Biotechnol. Prog. 2010, 26(1), "
+            "208-219, DOI 10.1002/btpr.284, mu_max ~ 0.029 1/h on a different CHO line)."
+        ),
     },
     {
         "name": "log10_K_S",
         "path": ("affinities", "K_S"),
         "unit": "log10(g/L)",
         "linear_unit": "g/L",
-        "seed": float(np.log10(0.18)),  # [log10(g/L)], 1.0 mmol/L glucose (Xing 2010)
-        "lower": float(np.log10(0.02)),  # [log10(g/L)], 0.11 mM lower Monod bound
-        "upper": float(np.log10(2.0)),  # [log10(g/L)], 11.1 mM upper Monod bound
+        "seed": float(np.log10(0.18)),  # [log10(g/L)], 1.0 mmol/L D-glucose (modeling assumption)
+        "lower": float(np.log10(0.02)),  # [log10(g/L)], 0.11 mM lower Monod bound (design assumption)
+        "upper": float(np.log10(2.0)),  # [log10(g/L)], 11.1 mM upper Monod bound (design assumption)
         "core_optimized": False,
-        "source": "Fixed in core fit: Xing et al. (2010) K_Glc ~ 0.09-0.36 g/L (0.5-2.0 mM)",
+        "provenance_class": "modeling_assumption",
+        "source": (
+            "Modeling assumption (fixed in core fit because glucose depletes "
+            "rapidly under ~14.6 h sampling): K_S = 0.18 g/L (~1.0 mmol/L D-glucose; "
+            "order-of-magnitude prior, cf. Xing et al. 2010 K_glc = 0.56 mM ~ 0.101 g/L)."
+        ),
     },
     {
         "name": "log10_K_iL",
         "path": ("affinities", "K_iL"),
         "unit": "log10(g/L)",
         "linear_unit": "g/L",
-        "seed": float(np.log10(10.0)),  # [log10(g/L)], ~111 mM lactate inhibition
-        "lower": float(np.log10(1.0)),  # [log10(g/L)], strong inhibition lower bound
-        "upper": float(np.log10(80.0)),  # [log10(g/L)], weak inhibition upper bound
+        "seed": float(np.log10(10.0)),  # [log10(g/L)], ~111 mM lactate inhibition (design seed)
+        "lower": float(np.log10(1.0)),  # [log10(g/L)], strong inhibition bound (design assumption)
+        "upper": float(np.log10(80.0)),  # [log10(g/L)], weak inhibition bound (design assumption)
         "core_optimized": True,
-        "source": "Xing et al. (2010) / Jang & Barford (2000) K_iLac ~ 4-25 g/L",
+        "provenance_class": "fitted_core_parameter",
+        "source": (
+            "Fitted in core calibration. Bounds [1.0, 80.0] g/L are wide positive "
+            "design bounds (cf. Xing et al. 2010 K_I,lac = 57.7 mM ~ 5.20 g/L; "
+            "Jang & Barford 2000 hybridoma inhibition-form precedent)."
+        ),
     },
     {
         "name": "log10_K_iA",
         "path": ("affinities", "K_iA"),
         "unit": "log10(mmol/L)",
         "linear_unit": "mmol/L",
-        "seed": float(np.log10(15.0)),  # [log10(mmol/L)], Xing et al. (2010) K_iAmm
-        "lower": float(np.log10(1.0)),  # [log10(mmol/L)]
-        "upper": float(np.log10(100.0)),  # [log10(mmol/L)]
+        "seed": float(np.log10(15.0)),  # [log10(mmol/L)], modeling assumption (weak/moderate inhibition)
+        "lower": float(np.log10(1.0)),  # [log10(mmol/L)], design assumption
+        "upper": float(np.log10(100.0)),  # [log10(mmol/L)], design assumption
         "core_optimized": False,
-        "source": "Fixed in core fit (collinear with K_iL): Xing et al. (2010) K_iAmm ~ 10-20 mmol/L",
+        "provenance_class": "modeling_assumption",
+        "source": (
+            "Modeling assumption (fixed in core fit because ammonium co-accumulates "
+            "with lactate, collinearity ~304 with K_iL): K_iA = 15.0 mmol/L "
+            "(order-of-magnitude prior; cf. Xing et al. 2010 K_I,amm = 4.7 mM on a "
+            "different CHO process)."
+        ),
     },
     {
         "name": "log10_k_d0",
         "path": ("rates", "k_d0"),
         "unit": "log10(1/h)",
         "linear_unit": "1/h",
-        "seed": float(np.log10(0.0008)),  # [log10(1/h)], ~0.019 1/day basal death
-        "lower": float(np.log10(1.0e-4)),  # [log10(1/h)]
-        "upper": float(np.log10(0.02)),  # [log10(1/h)]
+        "seed": float(np.log10(0.0008)),  # [log10(1/h)], ~0.019 1/day basal death (modeling assumption)
+        "lower": float(np.log10(1.0e-4)),  # [log10(1/h)], design assumption
+        "upper": float(np.log10(0.02)),  # [log10(1/h)], design assumption
         "core_optimized": False,
-        "source": "Fixed in core fit (high ~96% exponential viability): Xing et al. (2010) basal k_d ~ 0.001 1/h",
+        "provenance_class": "modeling_assumption",
+        "source": (
+            "Modeling assumption (fixed in core fit because exponential-phase "
+            "viability stays ~96%, driving unfixed log10_k_d0 onto its lower bound): "
+            "k_d0 = 0.0008 1/h (~0.019 1/day nutrient-replete basal death)."
+        ),
     },
     {
         "name": "log10_k_dS",
         "path": ("rates", "k_dS"),
         "unit": "log10(1/h)",
         "linear_unit": "1/h",
-        "seed": float(np.log10(0.020)),  # [log10(1/h)], starvation death rate
-        "lower": float(np.log10(0.002)),  # [log10(1/h)]
-        "upper": float(np.log10(0.15)),  # [log10(1/h)]
+        "seed": float(np.log10(0.020)),  # [log10(1/h)], starvation death rate (design seed)
+        "lower": float(np.log10(0.002)),  # [log10(1/h)], design assumption
+        "upper": float(np.log10(0.15)),  # [log10(1/h)], design assumption
         "core_optimized": True,
-        "source": "Xing et al. (2010) nutrient-depletion death rate 0.01-0.05 1/h",
+        "provenance_class": "fitted_core_parameter",
+        "source": (
+            "Fitted in core calibration. Bounds [0.002, 0.15] 1/h are wide positive "
+            "design bounds for post-depletion starvation death."
+        ),
     },
     {
         "name": "log10_Y_XS",
         "path": ("yields", "Y_XS"),
         "unit": "log10((10^6 cells/mL)/(g/L))",
         "linear_unit": "(10^6 cells/mL)/(g/L)",
-        "seed": float(np.log10(1.35)),  # [log10((10^6 cells/mL)/(g/L))]
-        "lower": float(np.log10(0.25)),  # [log10((10^6 cells/mL)/(g/L))]
-        "upper": float(np.log10(5.0)),  # [log10((10^6 cells/mL)/(g/L))]
+        "seed": float(np.log10(1.35)),  # [log10((10^6 cells/mL)/(g/L))], design seed
+        "lower": float(np.log10(0.25)),  # [log10((10^6 cells/mL)/(g/L))], design assumption
+        "upper": float(np.log10(5.0)),  # [log10((10^6 cells/mL)/(g/L))], design assumption
         "core_optimized": True,
-        "source": "CHO-K1 true cell yield on glucose 0.5-3.0 x 10^9 cells/g (Xing et al. 2010)",
+        "provenance_class": "fitted_core_parameter",
+        "source": (
+            "Fitted in core calibration. Bounds [0.25, 5.0] (10^6 cells/mL)/(g/L) "
+            "are mammalian CHO cell-yield design bounds."
+        ),
     },
     {
         "name": "log10_m_S",
         "path": ("maintenance", "m_S"),
         "unit": "log10(g/(10^9 cells h))",
         "linear_unit": "g/(10^9 cells h)",
-        "seed": float(np.log10(0.015)),  # [log10(g/(10^9 cells h))]
-        "lower": float(np.log10(1.0e-4)),  # [log10(g/(10^9 cells h))]
-        "upper": float(np.log10(0.20)),  # [log10(g/(10^9 cells h))]
+        "seed": float(np.log10(0.015)),  # [log10(g/(10^9 cells h))], modeling assumption
+        "lower": float(np.log10(1.0e-4)),  # [log10(g/(10^9 cells h))], design assumption
+        "upper": float(np.log10(0.20)),  # [log10(g/(10^9 cells h))], design assumption
         "core_optimized": False,
-        "source": "Fixed in core fit (collinear with Y_XS): Xing et al. (2010) glucose maintenance ~0.01-0.02 g/(10^9 cells h)",
+        "provenance_class": "modeling_assumption",
+        "source": (
+            "Modeling assumption (fixed in core fit due to collinearity ~33 with "
+            "Y_XS and K_S): m_S = 0.015 g/(10^9 cells h) glucose maintenance prior."
+        ),
     },
     {
         "name": "log10_Y_LS",
         "path": ("yields", "Y_LS"),
         "unit": "log10(g/g)",
         "linear_unit": "g/g",
-        "seed": float(np.log10(0.70)),  # [log10(g/g)], glycolytic lactate/glucose mass yield
-        "lower": float(np.log10(0.15)),  # [log10(g/g)]
-        "upper": float(np.log10(1.20)),  # [log10(g/g)], upper envelope above 1.0 g/g stoichiometry
+        "seed": float(np.log10(0.70)),  # [log10(g/g)], design seed
+        "lower": float(np.log10(0.15)),  # [log10(g/g)], design assumption
+        "upper": float(np.log10(1.20)),  # [log10(g/g)], lumped glucose + amino-acid yield bound
         "core_optimized": True,
-        "source": "Glycolytic CHO lactate yield 0.4-0.95 g/g (Jang & Barford 2000; Xing et al. 2010)",
+        "provenance_class": "fitted_core_parameter",
+        "source": (
+            "Fitted in core calibration (fitted value ~0.6935 g/g). Pure "
+            "homofermentative glycolysis stoichiometry is 2*MW_lactate/MW_glucose "
+            "= 1.000 g/g; upper design bound 1.20 g/g accommodates minor lumped "
+            "lactate overflow from unmeasured amino-acid catabolism projected onto q_S."
+        ),
     },
     {
         "name": "log10_Y_AX",
         "path": ("yields", "Y_AX"),
         "unit": "log10(mmol/10^9 cells)",
         "linear_unit": "mmol/10^9 cells",
-        "seed": float(np.log10(0.72)),  # [log10(mmol/10^9 cells)], lumped L-gln deamination
-        "lower": float(np.log10(0.10)),  # [log10(mmol/10^9 cells)]
-        "upper": float(np.log10(4.0)),  # [log10(mmol/10^9 cells)]
+        "seed": float(np.log10(0.72)),  # [log10(mmol/10^9 cells)], design seed
+        "lower": float(np.log10(0.10)),  # [log10(mmol/10^9 cells)], design assumption
+        "upper": float(np.log10(4.0)),  # [log10(mmol/10^9 cells)], design assumption
         "core_optimized": True,
-        "source": "Lumped growth-associated ammonium yield from unmeasured L-glutamine metabolism",
+        "provenance_class": "fitted_core_parameter",
+        "source": (
+            "Fitted in core calibration. Bounds [0.10, 4.0] mmol/(10^9 cells) are "
+            "design bounds for lumped growth-associated ammonium release from "
+            "unmeasured L-glutamine metabolism."
+        ),
     },
     {
         "name": "log10_m_A",
         "path": ("maintenance", "m_A"),
         "unit": "log10(mmol/(10^9 cells h))",
         "linear_unit": "mmol/(10^9 cells h)",
-        "seed": float(np.log10(0.010)),  # [log10(mmol/(10^9 cells h))]
-        "lower": float(np.log10(1.0e-4)),  # [log10(mmol/(10^9 cells h))]
-        "upper": float(np.log10(0.15)),  # [log10(mmol/(10^9 cells h))]
+        "seed": float(np.log10(0.010)),  # [log10(mmol/(10^9 cells h))], modeling assumption
+        "lower": float(np.log10(1.0e-4)),  # [log10(mmol/(10^9 cells h))], design assumption
+        "upper": float(np.log10(0.15)),  # [log10(mmol/(10^9 cells h))], design assumption
         "core_optimized": False,
-        "source": "Fixed in core fit (collinear with Y_AX): basal ammonium release ~0.01 mmol/(10^9 cells h)",
+        "provenance_class": "modeling_assumption",
+        "source": (
+            "Modeling assumption (fixed in core fit due to collinearity with Y_AX): "
+            "m_A = 0.010 mmol/(10^9 cells h) basal non-growth ammonium release "
+            "representing unmeasured L-glutamine maintenance/deamination."
+        ),
     },
 )
 
 ALL_PARAMETER_NAMES: tuple[str, ...] = tuple(spec["name"] for spec in ALL_PARAMETER_SPECS)
+ALL_PARAMETER_SCHEMA3_PATHS: tuple[str, ...] = tuple(
+    ".".join(spec["path"]) for spec in ALL_PARAMETER_SPECS
+)
 ALL_PARAMETER_UNITS: dict[str, str] = {
     spec["name"]: spec["unit"] for spec in ALL_PARAMETER_SPECS
 }
@@ -296,16 +364,29 @@ CORE_UPPER_BOUNDS: np.ndarray = np.array(
 CORE_BOUNDS = Bounds(CORE_LOWER_BOUNDS, CORE_UPPER_BOUNDS)
 
 # Structural starvation-death switching constant held fixed in mechanism_template.json
-# (Xing et al. 2010 starvation transition around ~1 mM = 0.18-0.20 g/L glucose).
+# (modeling assumption placed near the empirical glucose depletion transition;
+# not attributed to Xing et al. 2010, which models metabolite-induced cell death).
 FIXED_K_DS_G_L = 0.20  # [g/L]
 
-# Working and 100x-refined numerical solver tolerances (design assumptions matching
-# smooth CHO trajectories with 1e-4 kg inventories).
+# Empirical glucose censoring floor [g/L] (design assumption): the companion
+# descriptor (Uhlendorff et al., 2026, 10.20944/preprints202611.0377.v1) notes
+# blank offline metabolite cells represent concentrations below detection /
+# quantification limit without publishing an exact numeric LOD. Set to 0.10 g/L
+# just below the lowest positive finite glucose reading in the curated fed-batch
+# dataset (0.1065 g/L in EXP011_R01).
+EMPIRICAL_GLUCOSE_CENSOR_FLOOR_G_L = 0.10  # [g/L]
+
+# Working and 100x-refined numerical solver tolerances (design assumptions:
+# reactor species inventories are 1e-5 to 4e-3 kg in a ~0.55 L vessel;
+# atol = 1e-12 kg keeps 100x tolerance-refinement drift <= 7.2e-8, giving
+# >14x margin below StatsModule's certified SVD rank floor at cond ~ 98).
 WORKING_RTOL = 1.0e-8  # [-], working relative ODE integration tolerance
 WORKING_ATOL = 1.0e-12  # [native state units: kg, m3], working absolute tolerance
 REFINEMENT_FACTOR = 100.0  # [-], 100x tolerance-refinement audit factor
 REFINED_RTOL = WORKING_RTOL / REFINEMENT_FACTOR  # [-], 1e-10
 REFINED_ATOL = WORKING_ATOL / REFINEMENT_FACTOR  # [native state units], 1e-14
+# Default Assimulo maximum step [h] when mechanism_template omits maximum_step.
+DEFAULT_ASSIMULO_MAX_STEP_H = 2.0  # [h]
 # Forward finite-difference step matched to sqrt(WORKING_RTOL) in log10 space
 # (typical parameter scale = 1.0 decade); central-difference reference step
 # matched to WORKING_RTOL**(1/3) per Nocedal & Wright (2006) Sec. 8.1.
@@ -313,16 +394,31 @@ FD_FORWARD_STEP = float(np.sqrt(WORKING_RTOL))  # [log10 units], 1.0e-4
 FD_CENTRAL_REL_STEP = float(WORKING_RTOL ** (1.0 / 3.0))  # [-], ~2.154e-3
 PARAM_SCALE_DECADE = 1.0  # [log10 units], uniform 1-decade scaling in log10 space
 MAX_OPTIMIZER_NFEV = 60  # [-], trust-region reflective evaluation budget
-# Optimizer tolerances matched above the LSODA (rtol=1e-8) / forward-FD (1e-4)
-# derivative noise floor (~1e-7) while remaining >1000x tighter than parameter SEs (~1e-2).
-OPTIMIZER_FTOL = 1.0e-7  # [-], objective change stopping tolerance
-OPTIMIZER_XTOL = 1.0e-7  # [-], parameter step stopping tolerance
-OPTIMIZER_GTOL = 1.0e-7  # [-], gradient norm stopping tolerance
+# Optimizer tolerances matched directly to the forward-FD step (1e-4) while
+# remaining >75x tighter than the smallest parameter SE (0.0078 on log10_Y_LS)
+# and >1000x tighter than SE(log10_K_iL) = 0.1107; verified to agree with 1e-7
+# tolerances to 1.01e-3 * SE and identical 9-digit objective (173.353619).
+OPTIMIZER_FTOL = 1.0e-4  # [-], objective change stopping tolerance
+OPTIMIZER_XTOL = 1.0e-4  # [-], parameter step stopping tolerance
+OPTIMIZER_GTOL = 1.0e-4  # [-], gradient norm stopping tolerance
+# Replay tolerance defaults (design choices tightly bounding numerical replay
+# drift well below parameter SEs ~1e-2 log10 units).
+REPLAY_DEFAULT_RTOL = 1.0e-4  # [-]
+REPLAY_DEFAULT_ATOL = 1.0e-5  # [log10 units]
 # Replay tolerance expressed as a fraction of the recorded conditional SE
 # (design choice: 1% of SE bounds numerical replay drift well below statistical uncertainty).
 REPLAY_SE_FRACTION = 0.01  # [-]
 # Multi-start agreement threshold in units of conditional SE (design choice matching replay).
 MULTISTART_MAX_SE_SPREAD = 0.01  # [-]
+# Interior safety margins [log10 units] keeping perturbed seeds and profile
+# grids strictly inside CORE_BOUNDS (design assumptions).
+MULTISTART_BOUND_MARGIN = 0.05  # [log10 units]
+PROFILE_BOUND_MARGIN = 1.0e-3  # [log10 units]
+# Profile-likelihood scan defaults (design assumptions: 7 points over +/-3 SE
+# bracket the 95% chi-square(1) threshold with minimal refit cost).
+PROFILE_DEFAULT_GRID_POINTS = 7  # [-]
+PROFILE_DEFAULT_SPAN_SE = 3.0  # [-]
+PROFILE_CONFIDENCE_LEVEL = 0.95  # [-]
 # Upper cap for jacobian_rtol passed into StatsModule.get_identifiability (strictly < 1).
 MAX_VALID_JACOBIAN_RTOL = 0.99  # [-]
 # Bounded screening pass constants for the full 11-parameter identifiability check
@@ -331,6 +427,10 @@ MAX_VALID_JACOBIAN_RTOL = 0.99  # [-]
 SCREENING_MAX_NFEV = 15  # [-]
 SCREENING_TOL = 1.0e-4  # [-]
 SCREENING_JACOBIAN_RTOL = 1.0e-3  # [-]
+# Floating-point tolerances for timestamp and record-bounds verification.
+TIMESTAMP_MATCH_ATOL_H = 1.0e-9  # [h]
+RECORD_BOUNDS_ATOL = 1.0e-12  # [log10 units]
+_GIT_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 # Three dispersed interior multi-start seeds in log10 space for the 6 core parameters
 # (nominal seed, low-shifted seed, high-shifted seed, all strictly interior to CORE_BOUNDS).
@@ -354,9 +454,9 @@ class ChoRunData:
     values : dict of str to numpy.ndarray
         Per-channel arrays in declared assay units (``NaN`` preserved for BLOD).
     vcd_sem : numpy.ndarray
-        Cedex VCD technical standard error of the mean [10^6 cells/mL].
+        Countstar BioTech VCD technical standard error of the mean [10^6 cells/mL].
     tcd_sem : numpy.ndarray
-        Cedex TCD technical standard error of the mean [10^6 cells/mL].
+        Countstar BioTech TCD technical standard error of the mean [10^6 cells/mL].
     recipe : dict
         Extracted initial state, operating parameters, piecewise events, and
         volume-closure audit from ``data/recipes_extracted.json``.
@@ -383,14 +483,14 @@ class EmpiricalNoiseSummary:
         Number of matched finite timestamp pairs ``N_c`` per channel [-].
     heteroscedasticity_corr : dict of str to float
         Pearson correlation ``corr(|y_R01 - y_R02|, mean)`` [-] per channel.
-    cedex_vcd_sem_median : float
-        Median Cedex VCD technical SEM [10^6 cells/mL] across the pooled pairs.
-    cedex_vcd_sem_mean : float
-        Mean Cedex VCD technical SEM [10^6 cells/mL] across the pooled pairs.
-    cedex_tcd_sem_median : float
-        Median Cedex TCD technical SEM [10^6 cells/mL] across the pooled pairs.
-    cedex_tcd_sem_mean : float
-        Mean Cedex TCD technical SEM [10^6 cells/mL] across the pooled pairs.
+    countstar_vcd_sem_median : float
+        Median Countstar BioTech VCD technical SEM [10^6 cells/mL] across the pooled pairs.
+    countstar_vcd_sem_mean : float
+        Mean Countstar BioTech VCD technical SEM [10^6 cells/mL] across the pooled pairs.
+    countstar_tcd_sem_median : float
+        Median Countstar BioTech TCD technical SEM [10^6 cells/mL] across the pooled pairs.
+    countstar_tcd_sem_mean : float
+        Mean Countstar BioTech TCD technical SEM [10^6 cells/mL] across the pooled pairs.
     pairs : tuple of tuple of str
         Parallel reactor pairs used in the variance pool.
     """
@@ -398,10 +498,10 @@ class EmpiricalNoiseSummary:
     sigma_bio: dict[str, float]
     pair_counts: dict[str, int]
     heteroscedasticity_corr: dict[str, float]
-    cedex_vcd_sem_median: float
-    cedex_vcd_sem_mean: float
-    cedex_tcd_sem_median: float
-    cedex_tcd_sem_mean: float
+    countstar_vcd_sem_median: float
+    countstar_vcd_sem_mean: float
+    countstar_tcd_sem_median: float
+    countstar_tcd_sem_mean: float
     pairs: tuple[tuple[str, str], ...]
 
 
@@ -485,13 +585,38 @@ def compute_empirical_noise(
     -------
     EmpiricalNoiseSummary
         Pooled per-channel biological SDs, pair counts, heteroscedasticity
-        correlations, and Cedex VCD/TCD technical SEM summaries.
+        correlations, and Countstar BioTech VCD/TCD technical SEM summaries.
 
     Raises
     ------
     ValueError
         If ``pairs`` is empty, timestamps do not match, any channel has zero
         finite matched pairs, or any pooled variance is non-positive/non-finite.
+
+    Notes
+    -----
+    1. **Same-run variance pooling:** For TCX6D calibration, the parallel pair
+       ``(EXP012_R01, EXP012_R02)`` supplies both the empirical noise estimates
+       and the calibration observations because ``EXP011_R02`` was contaminated
+       and ``EXP010`` used a different basal medium (TC-42).
+    2. **Inclusion of ``t = 0 h``:** Matched finite inoculation readings at
+       ``t = 0 h`` are included in the biological replicate variance pool
+       (``viable_cells``, ``dead_cells``, ``glucose``; ``lactate`` and
+       ``ammonium`` are blank/``NaN`` at ``t = 0 h`` and therefore excluded
+       automatically). Excluding ``t = 0 h`` shifts the pooled SDs by at most
+       ~3% (``viable_cells`` 0.1991 vs 0.2056, ``dead_cells`` 0.3647 vs 0.3766,
+       ``glucose`` 0.2272 vs 0.2226).
+    3. **Small glucose sample count:** Only ``N_pairs = 7`` finite matched
+       glucose pairs exist before post-depletion censoring (``0-90 h``), giving
+       wider chi-square sampling uncertainty on ``sigma_bio['glucose']`` than on
+       the 15-16 pair channels.
+    4. **Objective convention:** ``ParameterEstimation`` / SciPy ``least_squares``
+       minimizes ``0.5 * sum_i ((y_pred,i - y_obs,i) / sigma_i)^2``, so the
+       reported residual mean square satisfies ``s^2 = 2 * objective / dof``.
+    5. **Initial-condition BLOD assumption:** Raw ``.xlsx`` leaves ``t = 0 h``
+       lactate and ammonium blank (below detection/quantification limit); the
+       ODE initial conditions explicitly assume ``L(0) = 0 g/L`` and
+       ``A(0) = 0 mmol/L``.
     """
     if not pairs:
         raise ValueError("At least one parallel reactor pair is required for empirical noise.")
@@ -507,7 +632,7 @@ def compute_empirical_noise(
             raise ValueError(f"Replicate pair ({r1_id!r}, {r2_id!r}) missing from loaded runs.")
         run1, run2 = runs[r1_id], runs[r2_id]
         if run1.times_h.shape != run2.times_h.shape or not np.allclose(
-            run1.times_h, run2.times_h, rtol=0.0, atol=1.0e-9
+            run1.times_h, run2.times_h, rtol=0.0, atol=TIMESTAMP_MATCH_ATOL_H
         ):
             raise ValueError(
                 f"Replicate pair ({r1_id}, {r2_id}) has mismatched sampling timestamps."
@@ -554,10 +679,10 @@ def compute_empirical_noise(
         sigma_bio=sigma_bio,
         pair_counts=pair_counts,
         heteroscedasticity_corr=hetero_corr,
-        cedex_vcd_sem_median=float(np.median(vcd_all)),
-        cedex_vcd_sem_mean=float(np.mean(vcd_all)),
-        cedex_tcd_sem_median=float(np.median(tcd_all)),
-        cedex_tcd_sem_mean=float(np.mean(tcd_all)),
+        countstar_vcd_sem_median=float(np.median(vcd_all)),
+        countstar_vcd_sem_mean=float(np.mean(vcd_all)),
+        countstar_tcd_sem_median=float(np.median(tcd_all)),
+        countstar_tcd_sem_mean=float(np.mean(tcd_all)),
         pairs=tuple((a, b) for a, b in pairs),
     )
 
@@ -736,37 +861,39 @@ def build_run_case_document(
             num["jacobian_state_scale"] = None
             num.pop("method", None)
             if num.get("maximum_step") is None:
-                num["maximum_step"] = {"unit": "h", "value": 2.0}
+                num["maximum_step"] = {"unit": "h", "value": DEFAULT_ASSIMULO_MAX_STEP_H}
     return doc
 
 
-def _apply_parameters_to_document(
-    document: dict[str, Any],
+def log10_params_to_schema3(
     parameters: Sequence[float] | np.ndarray,
-    parameter_names: Sequence[str],
-) -> dict[str, Any]:
-    """Return a copy of a schema-3 document with named parameters updated.
+    parameter_names: Sequence[str] = ALL_PARAMETER_NAMES,
+) -> tuple[np.ndarray, tuple[str, ...]]:
+    """Map ``log10_*`` kinetic parameters into linear dotted schema-3 parameter paths.
 
     Parameters
     ----------
-    document : dict
-        Schema-3 bioreactor declaration.
     parameters : array_like
-        Parameter vector aligned with ``parameter_names``.
-    parameter_names : sequence of str
-        Either ``log10_<name>`` entries from ``ALL_PARAMETER_SPECS`` (converted
-        via ``10 ** value`` into linear kinetic units) or dotted schema-3
-        parameter paths such as ``'rates.mu_max'`` (already in linear units).
+        1-D parameter vector aligned with ``parameter_names``. Entries whose
+        name is in ``ALL_PARAMETER_NAMES`` are converted from ``log10`` space
+        via ``10 ** value`` into linear kinetic units; entries already named as
+        dotted schema-3 paths (e.g. ``'responses.alpha_T'``) are passed through
+        unchanged in linear units.
+    parameter_names : sequence of str, optional
+        Parameter names aligned with ``parameters``. Defaults to
+        ``ALL_PARAMETER_NAMES``.
 
     Returns
     -------
-    dict
-        Updated copy of ``document``.
+    linear_values : numpy.ndarray
+        Linear kinetic parameter values aligned with ``schema3_paths``.
+    schema3_paths : tuple of str
+        Dotted schema-3 parameter paths (e.g. ``'rates.mu_max'``).
 
     Raises
     ------
     ValueError
-        If lengths disagree, values are nonfinite, or a parameter name is unknown.
+        If lengths disagree, values are nonfinite, or any parameter name is unknown.
     """
     theta = np.asarray(parameters, dtype=float)
     if theta.ndim != 1 or theta.size != len(parameter_names):
@@ -777,18 +904,71 @@ def _apply_parameters_to_document(
         raise ValueError("All kinetic parameters must be finite.")
 
     spec_by_name = {spec["name"]: spec for spec in ALL_PARAMETER_SPECS}
-    updated = deepcopy(document)
+    linear_vals: list[float] = []
+    schema3_paths: list[str] = []
     for name, val in zip(parameter_names, theta):
         if name in spec_by_name:
             group, leaf = spec_by_name[name]["path"]
-            updated["parameters"][group][leaf] = float(10.0 ** val)
+            linear_vals.append(float(10.0 ** val))
+            schema3_paths.append(f"{group}.{leaf}")
         elif "." in name:
-            group, leaf = name.split(".", 1)
-            if group not in updated["parameters"] or leaf not in updated["parameters"][group]:
-                raise ValueError(f"Unknown schema-3 parameter path {name!r}.")
-            updated["parameters"][group][leaf] = float(val)
+            linear_vals.append(float(val))
+            schema3_paths.append(name)
         else:
             raise ValueError(f"Unknown kinetic parameter name {name!r}.")
+    return np.asarray(linear_vals, dtype=float), tuple(schema3_paths)
+
+
+def _apply_parameters_to_document(
+    document: dict[str, Any],
+    parameters: Sequence[float] | np.ndarray,
+    parameter_names: Sequence[str],
+) -> dict[str, Any]:
+    """Return a copy of a schema-3 document with dotted linear parameters updated.
+
+    Parameters
+    ----------
+    document : dict
+        Schema-3 bioreactor declaration.
+    parameters : array_like
+        Linear kinetic parameter vector aligned with ``parameter_names``.
+    parameter_names : sequence of str
+        Dotted schema-3 parameter paths such as ``'rates.mu_max'``,
+        ``'yields.Y_XS'``, or ``'responses.alpha_T'``. Non-dotted or
+        ``log10_*`` names are rejected explicitly so this helper matches
+        ``#551`` (``PharmaPy.Bioreactors.observations.simulate_measurements``).
+
+    Returns
+    -------
+    dict
+        Updated copy of ``document``.
+
+    Raises
+    ------
+    ValueError
+        If lengths disagree, values are nonfinite, or any name is not a valid
+        dotted schema-3 parameter path present in ``document['parameters']``.
+    """
+    theta = np.asarray(parameters, dtype=float)
+    if theta.ndim != 1 or theta.size != len(parameter_names):
+        raise ValueError(
+            f"parameters length ({theta.size}) != parameter_names length ({len(parameter_names)})."
+        )
+    if not np.isfinite(theta).all():
+        raise ValueError("All kinetic parameters must be finite.")
+
+    updated = deepcopy(document)
+    for name, val in zip(parameter_names, theta):
+        if "." not in name:
+            raise ValueError(
+                f"Expected dotted schema-3 parameter path (e.g. 'rates.mu_max'), "
+                f"got {name!r}. Convert log10 parameters before calling "
+                "simulate_bioreactor_measurements."
+            )
+        group, leaf = name.split(".", 1)
+        if group not in updated["parameters"] or leaf not in updated["parameters"][group]:
+            raise ValueError(f"Unknown schema-3 parameter path {name!r}.")
+        updated["parameters"][group][leaf] = float(val)
     return updated
 
 
@@ -800,32 +980,37 @@ def simulate_bioreactor_measurements(
     parameter_names: Sequence[str],
     declaration: Mapping[str, Any],
     thermo_path: str | Path,
+    source_data: Mapping[str, Any] | None = None,
 ) -> np.ndarray:
     """Forward-compatible ``#551`` measurement bridge over native PharmaPy solvers.
 
-    Delegates directly on ``master`` through ``build_bioreactor``,
-    ``assembly.solve(report_times=np.unique(times_s))``, and
-    ``predict_measurements``, preserving repeated timestamps and declared field
-    order via stable sorting and inverse permutation. Designed to swap cleanly
-    to ``PharmaPy.Bioreactors.observations.simulate_measurements`` once ``#551``
-    merges.
+    Matches the ``#551`` ``PharmaPy.Bioreactors.observations.simulate_measurements``
+    contract identically: accepts **linear dotted schema-3 parameter paths**
+    (such as ``'rates.mu_max'``, ``'yields.Y_XS'``, ``'responses.alpha_T'``)
+    and optional ``source_data=None``, delegating through ``build_bioreactor``,
+    ``assembly.solve(report_times=sampling_times(...))``, and
+    ``predict_measurements`` while preserving repeated timestamps and declared
+    field order via stable sorting and inverse permutation.
 
     Parameters
     ----------
     parameters : array_like
-        Kinetic parameter vector aligned with ``parameter_names``.
+        Linear kinetic parameter vector aligned with ``parameter_names``.
     time_s : array_like
         Requested sampling timestamps [s], shape ``(n_times,)``. May be
         unsorted or contain repeated timestamps.
     case : mapping
         Schema-3 combined bioreactor input document.
     parameter_names : sequence of str
-        Parameter names aligned with ``parameters``.
+        Dotted linear schema-3 parameter paths aligned with ``parameters``.
     declaration : mapping
         Schema-1 observation declaration mapping fields to phase species, units,
         and event sides.
     thermo_path : path-like
         Path to ``thermo.json`` matching the species in ``case``.
+    source_data : mapping, optional
+        Optional retained source data mapping accepted for ``#551`` drop-in
+        signature parity; unused during forward prediction at ``time_s``.
 
     Returns
     -------
@@ -837,8 +1022,10 @@ def simulate_bioreactor_measurements(
     Raises
     ------
     ValueError
-        If ``time_s`` is empty, nonfinite, or not 1-D.
+        If ``time_s`` is empty, nonfinite, or not 1-D, or if any entry in
+        ``parameter_names`` is not a valid dotted schema-3 path.
     """
+    del source_data  # Retained for #551 drop-in signature parity.
     requested_s = np.asarray(time_s, dtype=float)  # [s]
     if requested_s.ndim != 1 or requested_s.size == 0 or not np.isfinite(requested_s).all():
         raise ValueError("time_s must be a nonempty 1-D array of finite timestamps [s].")
@@ -879,6 +1066,109 @@ def simulate_bioreactor_measurements(
     return np.column_stack(columns)
 
 
+# Maximum entries in the pure-function forward-solve cache for immutable
+# curated runs (design choice: bounds memory while deduplicating exact repeat
+# evaluations across optimization, derivative checks, refinement, and design).
+PREDICTION_CACHE_MAXSIZE = 512  # [-]
+CASE_DATA_CACHE_MAXSIZE = 8  # [-]
+
+
+@lru_cache(maxsize=CASE_DATA_CACHE_MAXSIZE)
+def _load_verified_case_data_cached(
+    example_dir_str: str,
+    cache_key: tuple[Any, ...],
+) -> ChoCaseData:
+    """Cache verified ``ChoCaseData`` loads keyed by cryptographic file digests.
+
+    Parameters
+    ----------
+    example_dir_str : str
+        Resolved root directory of the CHO-K1 example.
+    cache_key : tuple
+        Cryptographic SHA-256 identity of the curated CSV, recipes JSON,
+        ``thermo.json``, and ``mechanism_template.json`` ensuring any file edit
+        invalidates the cached bundle automatically.
+
+    Returns
+    -------
+    ChoCaseData
+        Verified on-disk dataset, recipes, noise estimates, and templates.
+    """
+    del cache_key  # Part of the immutable cryptographic hash key.
+    return load_case_data(Path(example_dir_str))
+
+
+@lru_cache(maxsize=PREDICTION_CACHE_MAXSIZE)
+def _cached_run_prediction(
+    cache_key: tuple[Any, ...],
+    example_dir_str: str,
+    run_id: str,
+    linear_params: tuple[float, ...],
+    schema3_paths: tuple[str, ...],
+    time_s: tuple[float, ...],
+    field_order: tuple[str, ...],
+    declaration_json: str,
+    numerical_json: str | None,
+) -> np.ndarray:
+    """Memoize pure deterministic forward ODE solves for verified curated runs.
+
+    Parameters
+    ----------
+    cache_key : tuple
+        Cryptographic SHA-256 identity of the curated CSV, recipes JSON,
+        ``thermo.json``, and ``mechanism_template.json`` ensuring any on-disk
+        file edit invalidates cached entries automatically.
+    example_dir_str : str
+        Resolved root directory of the CHO-K1 example.
+    run_id : str
+        Physical reactor identifier.
+    linear_params : tuple of float
+        Linear kinetic parameter values aligned with ``schema3_paths``.
+    schema3_paths : tuple of str
+        Dotted schema-3 parameter paths.
+    time_s : tuple of float
+        Requested sampling timestamps [s].
+    field_order : tuple of str
+        Exact declared column order from ``declaration['fields']``.
+    declaration_json : str
+        Canonical sorted-key JSON encoding of the Schema-1 declaration.
+    numerical_json : str or None
+        Canonical JSON encoding of optional numerical overrides, or ``None``.
+
+    Returns
+    -------
+    numpy.ndarray
+        Read-only cached prediction array of shape ``(n_times, n_fields)`` in
+        declared observation units.
+    """
+    loaded = _load_verified_case_data_cached(example_dir_str, cache_key)
+    declaration_raw = json.loads(declaration_json)
+    declaration = dict(declaration_raw)
+    declaration["fields"] = {
+        name: declaration_raw["fields"][name] for name in field_order
+    }
+    numerical_overrides = None if numerical_json is None else json.loads(numerical_json)
+    case_doc = build_run_case_document(
+        loaded, run_id, numerical_overrides=numerical_overrides
+    )
+    arr = simulate_bioreactor_measurements(
+        linear_params,
+        np.asarray(time_s, dtype=float),
+        case=case_doc,
+        parameter_names=schema3_paths,
+        declaration=declaration,
+        thermo_path=loaded.thermo_path,
+    )
+    arr.setflags(write=False)
+    return arr
+
+
+def clear_prediction_cache() -> None:
+    """Clear the in-memory pure-function forward-solve and case-data caches."""
+    _cached_run_prediction.cache_clear()
+    _load_verified_case_data_cached.cache_clear()
+
+
 def predict_cho_run(
     parameters: Sequence[float] | np.ndarray,
     time_s: Sequence[float] | np.ndarray,
@@ -890,6 +1180,11 @@ def predict_cho_run(
     numerical_overrides: Mapping[str, Any] | None = None,
 ) -> np.ndarray:
     """Predict declared CHO-K1 measurement channels for one physical reactor.
+
+    Converts ``parameters`` from ``log10`` space (``ALL_PARAMETER_NAMES``) into
+    linear dotted schema-3 parameter paths via ``log10_params_to_schema3``
+    before calling ``simulate_bioreactor_measurements``, memoizing exact repeat
+    evaluations keyed by full curated-data and model-input SHA-256 digests.
 
     Parameters
     ----------
@@ -903,7 +1198,7 @@ def predict_cho_run(
         Schema-1 measurement declaration supplied via ``Experiment.kwargs``.
     source_data : mapping, optional
         Retained source data passed through ``Experiment.kwargs`` for record
-        provenance; unused by the forward simulation.
+        provenance; unused by the deterministic forward solve.
     case_data : ChoCaseData, optional
         Pre-loaded dataset; loaded from disk when omitted.
     numerical_overrides : mapping, optional
@@ -917,17 +1212,38 @@ def predict_cho_run(
     """
     del source_data  # Retained on Experiment.kwargs for CalibrationRecord replay.
     loaded = load_case_data() if case_data is None else case_data
-    case_doc = build_run_case_document(
-        loaded, run_id, numerical_overrides=numerical_overrides
+    linear_params, schema3_paths = log10_params_to_schema3(
+        parameters, ALL_PARAMETER_NAMES
     )
-    return simulate_bioreactor_measurements(
-        parameters,
-        time_s,
-        case=case_doc,
-        parameter_names=ALL_PARAMETER_NAMES,
-        declaration=declaration,
-        thermo_path=loaded.thermo_path,
+    time_arr = np.asarray(time_s, dtype=float)  # [s]
+    if time_arr.ndim != 1 or time_arr.size == 0 or not np.isfinite(time_arr).all():
+        raise ValueError("time_s must be a nonempty 1-D array of finite timestamps [s].")
+
+    cache_key = (
+        loaded.curated_sha256.get(f"{run_id}_offline.csv", ""),
+        loaded.curated_sha256.get("recipes_extracted.json", ""),
+        loaded.input_sha256.get("inputs/thermo.json", ""),
+        loaded.input_sha256.get("inputs/mechanism_template.json", ""),
     )
+    field_order = tuple(str(name) for name in declaration["fields"])
+    decl_json = json.dumps(declaration, sort_keys=True, separators=(",", ":"))
+    num_json = (
+        None
+        if numerical_overrides is None
+        else json.dumps(dict(numerical_overrides), sort_keys=True, separators=(",", ":"))
+    )
+    cached = _cached_run_prediction(
+        cache_key,
+        str(loaded.example_dir.resolve()),
+        run_id,
+        tuple(float(v) for v in linear_params),
+        schema3_paths,
+        tuple(float(t) for t in time_arr),
+        field_order,
+        decl_json,
+        num_json,
+    )
+    return cached.copy()
 
 
 def build_run_experiment(
@@ -1005,7 +1321,10 @@ def build_run_experiment(
     raw_exp = read_observations(active_decl, source_data)
 
     # Rebuild Measurement objects attaching empirical biological uncertainties
-    # and documenting the formal cell bookkeeping basis explicitly.
+    # while keeping basis='concentration' so each Experiment can be passed
+    # directly into PharmaPy.Bioreactors.predict_measurements without error.
+    # Species-specific basis descriptions (FIELD_BASES) are preserved in
+    # Transformation metadata on CalibrationRecord.
     measurements: dict[str, Measurement] = {}
     for field_name, raw_meas in raw_exp.measurements.items():
         measurements[field_name] = Measurement(
@@ -1014,7 +1333,7 @@ def build_run_experiment(
             raw_meas.values,
             uncertainty=float(sigma_bio[field_name]),
             units=raw_meas.units,
-            basis=FIELD_BASES.get(field_name, raw_meas.basis),
+            basis="concentration",
             x_units=raw_meas.x_units,
             event_side=raw_meas.event_side,
         )
@@ -1179,7 +1498,7 @@ def screen_full_parameter_vector(
         output_names=list(FIELD_NAMES),
         dx_finitediff=FD_FORWARD_STEP,
     )
-    estimator.optimize_fn(
+    _, _, optim_status = estimator.optimize_fn(
         method="scipy",
         bounds=(ALL_PARAMETER_LOWER, ALL_PARAMETER_UPPER),
         optim_options={
@@ -1201,6 +1520,12 @@ def screen_full_parameter_vector(
         {
             "n_parameters": len(ALL_PARAMETER_NAMES),
             "parameter_names": list(ALL_PARAMETER_NAMES),
+            "optimizer_success": bool(optim_status.get("success", False)),
+            "optimizer_status": optim_status.get("status"),
+            "optimizer_message": str(optim_status.get("message", "")),
+            "optimizer_nfev": optim_status.get("nfev"),
+            "optimizer_njev": optim_status.get("njev"),
+            "max_nfev_budget": int(max_nfev),
             "estimates_log10": {
                 name: float(val)
                 for name, val in zip(ALL_PARAMETER_NAMES, report.estimates)
@@ -1233,6 +1558,7 @@ def fit_core_model(
     *,
     initial_seed: Sequence[float] | None = None,
     max_nfev: int = MAX_OPTIMIZER_NFEV,
+    tol: float | None = None,
     numerical_overrides: Mapping[str, Any] | None = None,
 ) -> tuple[ParameterEstimation, dict[str, Experiment], dict[str, dict[str, list[float]]]]:
     """Fit the identifiable 6-parameter core CHO-K1 kinetic subset.
@@ -1250,6 +1576,9 @@ def fit_core_model(
         ``ALL_PARAMETER_SEEDS``.
     max_nfev : int, optional
         Maximum SciPy objective evaluations [-]. Defaults to ``MAX_OPTIMIZER_NFEV``.
+    tol : float, optional
+        Optional symmetric ``ftol``/``xtol``/``gtol`` stopping tolerance [-].
+        Defaults to ``OPTIMIZER_FTOL`` / ``OPTIMIZER_XTOL`` / ``OPTIMIZER_GTOL``.
     numerical_overrides : mapping, optional
         Optional solver overrides forwarded to ``predict_cho_run``.
 
@@ -1290,15 +1619,18 @@ def fit_core_model(
         output_names=list(FIELD_NAMES),
         dx_finitediff=FD_FORWARD_STEP,
     )
+    ftol = OPTIMIZER_FTOL if tol is None else float(tol)  # [-]
+    xtol = OPTIMIZER_XTOL if tol is None else float(tol)  # [-]
+    gtol = OPTIMIZER_GTOL if tol is None else float(tol)  # [-]
     _, _, status = estimator.optimize_fn(
         method="scipy",
         bounds=(CORE_LOWER_BOUNDS, CORE_UPPER_BOUNDS),
         optim_options={
             "x_scale": PARAM_SCALE_DECADE,
             "max_nfev": int(max_nfev),
-            "ftol": OPTIMIZER_FTOL,
-            "xtol": OPTIMIZER_XTOL,
-            "gtol": OPTIMIZER_GTOL,
+            "ftol": ftol,
+            "xtol": xtol,
+            "gtol": gtol,
         },
         verbose=False,
     )
@@ -1335,6 +1667,7 @@ def audit_tolerance_refinement(
     derivatives: DerivativeCheck,
     *,
     experiments: Mapping[str, Experiment],
+    stencil_indices: Sequence[int] | None = None,
 ) -> dict[str, Any]:
     """Compare working tolerances against 100x-refined tolerances across stencil points.
 
@@ -1346,6 +1679,10 @@ def audit_tolerance_refinement(
         Derivative check at the accepted core optimum supplying stencil points.
     experiments : mapping of str to Experiment
         Calibration experiments defining the exact sampling grids.
+    stencil_indices : sequence of int, optional
+        Optional subset of stencil point indices (0 = accepted optimum,
+        1..2p = directional derivative-check perturbations). Defaults to
+        ``None`` (evaluate all ``2p + 1`` stencil points).
 
     Returns
     -------
@@ -1355,12 +1692,16 @@ def audit_tolerance_refinement(
     """
     offsets = {"central": (-1, 1), "forward": (1, 2), "backward": (-1, -2)}
     base_core = np.asarray(derivatives.params, dtype=float)  # [log10 units]
-    core_points = [base_core]
+    all_core_points = [base_core]
     for idx, (step, formula) in enumerate(zip(derivatives.steps, derivatives.formulas)):
         for off in offsets[formula]:
             pt = base_core.copy()
             pt[idx] += off * float(step)
-            core_points.append(pt)
+            all_core_points.append(pt)
+    if stencil_indices is None:
+        core_points = all_core_points
+    else:
+        core_points = [all_core_points[int(i)] for i in stencil_indices]
 
     core_indices = [
         i for i, flag in enumerate(CORE_OPTIMIZE_FLAGS) if flag
@@ -1453,12 +1794,11 @@ def run_multistart_check(
         for pos, (full_idx, delta) in enumerate(zip(core_indices, offsets)):
             shifted = seed[full_idx] + float(delta)
             # Keep every perturbed seed strictly interior to bounds.
-            margin = 0.05  # [log10 units]
             seed[full_idx] = float(
                 np.clip(
                     shifted,
-                    CORE_LOWER_BOUNDS[pos] + margin,
-                    CORE_UPPER_BOUNDS[pos] - margin,
+                    CORE_LOWER_BOUNDS[pos] + MULTISTART_BOUND_MARGIN,
+                    CORE_UPPER_BOUNDS[pos] - MULTISTART_BOUND_MARGIN,
                 )
             )
         est, _, _ = fit_core_model(case_data, initial_seed=seed)
@@ -1485,8 +1825,8 @@ def profile_weakest_parameter(
     estimator: ParameterEstimation,
     report_mse: IdentifiabilityReport,
     *,
-    n_grid: int = 7,
-    span_se: float = 3.0,
+    n_grid: int = PROFILE_DEFAULT_GRID_POINTS,
+    span_se: float = PROFILE_DEFAULT_SPAN_SE,
 ) -> tuple[ParameterProfile, dict[str, Any]]:
     """Compute nonlinear 95% profile-likelihood bounds on the weakest fitted parameter.
 
@@ -1497,10 +1837,12 @@ def profile_weakest_parameter(
     report_mse : IdentifiabilityReport
         MSE-scaled identifiability report selecting the largest-SE parameter.
     n_grid : int, optional
-        Number of symmetric profile grid points around the optimum (default 7).
+        Number of symmetric profile grid points around the optimum
+        (default ``PROFILE_DEFAULT_GRID_POINTS``).
     span_se : float, optional
         Half-width of the profile scan in multiples of the MSE-scaled SE
-        (default 3.0, wide enough to bracket the 95% chi-square(1) rise).
+        (default ``PROFILE_DEFAULT_SPAN_SE``, wide enough to bracket the 95%
+        chi-square(1) rise).
 
     Returns
     -------
@@ -1516,9 +1858,8 @@ def profile_weakest_parameter(
     se_val = float(report_mse.standard_errors[weakest_idx])  # [log10 units]
     lo_bound = float(CORE_LOWER_BOUNDS[weakest_idx])  # [log10 units]
     hi_bound = float(CORE_UPPER_BOUNDS[weakest_idx])  # [log10 units]
-    margin = 1.0e-3  # [log10 units]
-    grid_lo = max(lo_bound + margin, center - span_se * se_val)  # [log10 units]
-    grid_hi = min(hi_bound - margin, center + span_se * se_val)  # [log10 units]
+    grid_lo = max(lo_bound + PROFILE_BOUND_MARGIN, center - span_se * se_val)  # [log10 units]
+    grid_hi = min(hi_bound - PROFILE_BOUND_MARGIN, center + span_se * se_val)  # [log10 units]
     grid = np.linspace(grid_lo, grid_hi, int(n_grid))  # [log10 units]
 
     profile = estimator.profile_parameter(weakest_name, grid)
@@ -1526,11 +1867,22 @@ def profile_weakest_parameter(
         raise RuntimeError(
             f"Profile-likelihood scan for {weakest_name!r} had unconverged refits."
         )
-    lo_abs, hi_abs = profile.interval(alpha=0.95, include_mse=False)
-    lo_mse, hi_mse = profile.interval(alpha=0.95, include_mse=True)
+    lo_abs, hi_abs = profile.interval(alpha=PROFILE_CONFIDENCE_LEVEL, include_mse=False)
+    lo_mse, hi_mse = profile.interval(alpha=PROFILE_CONFIDENCE_LEVEL, include_mse=True)
 
     def _json_opt(val: float) -> float | None:
-        """Convert finite float to float and infinite bound to None."""
+        """Convert a finite scalar bound to ``float`` and infinite bounds to ``None``.
+
+        Parameters
+        ----------
+        val : float
+            Profile confidence endpoint [log10 parameter unit].
+
+        Returns
+        -------
+        float or None
+            Finite endpoint [log10 parameter unit], or ``None`` if unbounded.
+        """
         return float(val) if np.isfinite(val) else None
 
     summary = {
@@ -1571,7 +1923,10 @@ def channel_residual_diagnostics(
     -------
     dict
         Count, units, signed bias (prediction minus observation), RMSE,
-        stated empirical SD, ``variance_vs_stated`` [-], lag-1 Pearson
+        stated empirical SD, normalized MSE ``mse_vs_stated`` [-]
+        (``mean((r / sigma)^2)``, which includes squared bias), centered
+        unbiased sample variance ratio ``centered_var_vs_stated`` [-]
+        (``var(r / sigma, ddof=1)``, excluding mean bias), lag-1 Pearson
         autocorrelation ``rho_1`` [-], and sign-change count [-].
 
     Raises
@@ -1594,6 +1949,9 @@ def channel_residual_diagnostics(
     residual = pred_vals[observed] - obs_vals[observed]  # [obs unit]
     sigma = np.asarray(observation.uncertainty, dtype=float)[observed]  # [obs unit]
     weighted = residual / sigma  # [-]
+    centered_var_ratio: float | None = (
+        float(np.var(weighted, ddof=1)) if weighted.size > 1 else None
+    )  # [-]
     rho_1: float | None = None  # [-]
     if residual.size > 2 and np.ptp(residual[:-1]) > 0.0 and np.ptp(residual[1:]) > 0.0:
         rho_1 = float(np.corrcoef(residual[:-1], residual[1:])[0, 1])
@@ -1608,9 +1966,97 @@ def channel_residual_diagnostics(
         "bias": float(np.mean(residual)),
         "rmse": float(np.sqrt(np.mean(residual ** 2))),
         "stated_sigma": float(sigma[0]),
-        "variance_vs_stated": float(np.mean(weighted ** 2)),
+        "mse_vs_stated": float(np.mean(weighted ** 2)),
+        "centered_var_vs_stated": centered_var_ratio,
         "lag1_autocorrelation": rho_1,
         "sign_changes": sign_changes,
+    }
+
+
+def audit_post_depletion_glucose(
+    case_data: ChoCaseData,
+    full_theta: Sequence[float] | np.ndarray,
+    run_ids: Sequence[str],
+    *,
+    censor_floor_g_l: float = EMPIRICAL_GLUCOSE_CENSOR_FLOOR_G_L,
+    numerical_overrides: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Audit fitted glucose predictions at raw blank/BLOD offline timestamps.
+
+    Parameters
+    ----------
+    case_data : ChoCaseData
+        Loaded CHO-K1 dataset.
+    full_theta : array_like
+        Full 11-element ``log10`` parameter vector.
+    run_ids : sequence of str
+        Reactor identifiers to inspect.
+    censor_floor_g_l : float, optional
+        Empirical glucose censoring floor [g/L] (design assumption; defaults to
+        ``EMPIRICAL_GLUCOSE_CENSOR_FLOOR_G_L``).
+    numerical_overrides : mapping, optional
+        Optional solver overrides forwarded to ``predict_cho_run``.
+
+    Returns
+    -------
+    dict
+        Censoring floor metadata, minimum positive finite glucose reading across
+        all curated runs [g/L], and per-run predicted glucose concentrations at
+        raw blank/BLOD timestamps [g/L], flagging entries above ``censor_floor_g_l``.
+    """
+    min_positive_by_run: dict[str, float] = {}
+    for rid, run in case_data.runs.items():
+        glc = run.values["glucose"]  # [g/L]
+        pos = glc[np.isfinite(glc) & (glc > 0.0)]  # [g/L]
+        if pos.size:
+            min_positive_by_run[rid] = float(np.min(pos))
+
+    per_run: dict[str, Any] = {}
+    glc_col = FIELD_NAMES.index("glucose")
+    for run_id in run_ids:
+        run = case_data.runs[run_id]
+        blod_mask = (run.times_h > 0.0) & ~np.isfinite(run.values["glucose"])
+        blod_times_h = run.times_h[blod_mask]  # [h]
+        entries: list[dict[str, Any]] = []
+        if blod_times_h.size > 0:
+            preds = predict_cho_run(
+                full_theta,
+                blod_times_h * SECONDS_PER_HOUR,
+                run_id,
+                declaration=case_data.declaration,
+                case_data=case_data,
+                numerical_overrides=numerical_overrides,
+            )
+            for t_h, g_pred in zip(blod_times_h, preds[:, glc_col]):
+                g_val = float(g_pred)  # [g/L]
+                entries.append(
+                    {
+                        "time_h": float(t_h),
+                        "predicted_glucose_g_l": round(g_val, 6),
+                        "exceeds_censor_floor": bool(g_val > censor_floor_g_l),
+                    }
+                )
+        above = [e for e in entries if e["exceeds_censor_floor"]]
+        per_run[run_id] = {
+            "n_blod_timestamps": len(entries),
+            "n_exceeding_censor_floor": len(above),
+            "max_predicted_glucose_g_l": (
+                max(e["predicted_glucose_g_l"] for e in entries) if entries else None
+            ),
+            "predictions_at_blod": entries,
+        }
+    return {
+        "censor_floor_g_l": float(censor_floor_g_l),
+        "censor_floor_note": (
+            "Empirical censoring floor (design assumption): companion descriptor "
+            "(Uhlendorff et al., 2026, 10.20944/preprints202611.0377.v1) states "
+            "blank cells represent below-detection/quantification readings without "
+            "publishing a numeric LOD. Set below the lowest positive finite curated "
+            "glucose reading across all runs."
+        ),
+        "min_positive_curated_glucose_g_l": min(min_positive_by_run.values()),
+        "min_positive_curated_glucose_by_run_g_l": min_positive_by_run,
+        "runs": per_run,
     }
 
 
@@ -1723,7 +2169,11 @@ def capture_calibration_record(
         if filename.startswith(("EXP012_R01", "EXP012_R02")):
             role = "TCX6D fed-batch calibration observations"
         elif filename.startswith("EXP011_R01"):
-            role = "TCX6D fed-batch independent out-of-campaign holdout"
+            role = (
+                "TCX6D fed-batch independent, intervened out-of-campaign holdout "
+                "(precautionary antibiotics after EXP011_R02 contamination; "
+                "modified lower impeller configuration)"
+            )
         elif filename.startswith("EXP010_"):
             role = "TC-42 fed-batch compatibility and bleed audit (excluded from TCX6D fit)"
         elif filename == "recipes_extracted.json":
@@ -1748,38 +2198,65 @@ def capture_calibration_record(
     transformations = [
         Transformation(
             (
-                "Extract offline cell counts and metabolite assays from raw .xlsx "
-                "worksheets preserving BLOD cells as NaN (no aligned-CSV zero-fill); "
-                "map viable_cells and dead_cells onto formal g/L (1 formal g/L = "
-                "10^6 cells/mL, mw = 1.0 g/mol in thermo.json); exclude t = 0 h "
-                "initial-condition rows from least-squares residuals; drop per-channel "
-                "NaN timestamps explicitly; apply read_observations stable paired time "
-                "sort and exact hour-to-second conversion (3600 s/h); attach fixed "
-                "pooled biological replicate SDs from EXP012_R01 vs EXP012_R02."
+                f"Extract offline Countstar BioTech cell counts and offline "
+                f"metabolite assays for {run_id} from raw .xlsx worksheets "
+                "preserving BLOD cells as NaN (no aligned-CSV zero-fill); "
+                "scale cell densities to 10^6 cells/mL mapped onto formal g/L "
+                "(1 formal g/L = 10^6 cells/mL, mw = 1.0 g/mol in thermo.json); "
+                "exclude t = 0 h initial-condition rows from least-squares "
+                "residuals (assuming L(0) = 0 g/L and A(0) = 0 mmol/L for "
+                "blank t = 0 h metabolite cells); drop per-channel NaN "
+                "timestamps explicitly; apply read_observations stable paired "
+                "time sort and exact hour-to-second conversion (3600 s/h)."
             ),
             fields=list(FIELD_NAMES),
-            source="EXP012_R01_offline.csv",
+            source=f"{run_id}_offline.csv",
             parameters={
+                "run_id": run_id,
                 "time_factor_s_per_h": SECONDS_PER_HOUR,
-                "cell_bookkeeping_basis": CELL_BOOKKEEPING_SCALE_LABEL,
                 "exclude_initial_time": True,
+                "dropped_nan_times_h": deepcopy(dict(dropped_nans[run_id])),
+            },
+        )
+        for run_id in CALIBRATION_RUNS
+    ]
+    transformations.append(
+        Transformation(
+            (
+                "Pool matched finite replicate pairs across parallel reactors "
+                "EXP012_R01 and EXP012_R02 (including finite t = 0 h pairs) to "
+                "attach fixed empirical biological replicate SDs; keep "
+                "Measurement.basis='concentration' for direct predict_measurements "
+                "compatibility while recording species-specific basis labels and "
+                "LF-normalized SHA-256 digests of inputs/thermo.json and "
+                "inputs/mechanism_template.json."
+            ),
+            fields=list(FIELD_NAMES),
+            source=None,
+            parameters={
+                "replicate_pairs": [list(pair) for pair in REPLICATE_PAIRS_TCX6D],
+                "cell_bookkeeping_basis": CELL_BOOKKEEPING_SCALE_LABEL,
+                "species_basis_labels": dict(FIELD_BASES),
                 "empirical_sigma_bio": dict(case_data.noise_tcx6d.sigma_bio),
                 "empirical_pair_counts": dict(case_data.noise_tcx6d.pair_counts),
-                "dropped_nan_times_h": deepcopy(dict(dropped_nans)),
                 "input_sha256_lf": dict(case_data.input_sha256),
             },
         )
-    ]
+    )
 
+    num_cfg = case_data.mechanism_template["numerical"]
+    max_step_cfg = num_cfg.get("maximum_step") or {}
     model_solver = {
         "name": "PharmaPy ScipyBackend LSODA (working-volume + configured-kinetics)",
-        "backend": "scipy",
-        "method": "LSODA",
-        "rtol": WORKING_RTOL,
-        "atol": WORKING_ATOL,
-        "maximum_step_h": 2.0,
-        "jacobian_relative_step": 1.0e-5,
-        "jacobian_state_scale": 1.0e-6,
+        "backend": str(num_cfg["backend"]),
+        "method": str(num_cfg["method"]),
+        "rtol": float(num_cfg["relative_tolerance"]),
+        "atol": float(num_cfg["absolute_tolerance"]),
+        "maximum_step_h": (
+            float(max_step_cfg["value"]) if "value" in max_step_cfg else None
+        ),
+        "jacobian_relative_step": num_cfg.get("jacobian_relative_step"),
+        "jacobian_state_scale": num_cfg.get("jacobian_state_scale"),
         "python": sys.version.split()[0],
         "numpy": np.__version__,
         "scipy": pkg_version("scipy"),
@@ -1796,8 +2273,11 @@ def capture_calibration_record(
             revision=revision,
             description=(
                 "Schema-3 configured-kinetics + working-volume unstructured CHO-K1 "
-                "fed-batch model (Xing et al. 2010; Jang & Barford 2000) fitted in "
-                "log10 parameter space to homogeneous TCX6D runs EXP012_R01 and EXP012_R02."
+                "fed-batch model (structurally informed by Xing et al., Biotechnol. "
+                "Prog. 2010, 26(1), 208-219, DOI 10.1002/btpr.284, and hybridoma "
+                "kinetic-structure precedent Jang & Barford, Biochem. Eng. J. 2000, "
+                "4(2), 153-168) fitted in log10 parameter space to homogeneous "
+                "TCX6D runs EXP012_R01 and EXP012_R02."
             ),
         ),
         sources=sources,
@@ -1807,12 +2287,137 @@ def capture_calibration_record(
     )
 
 
+def verify_record_integrity(
+    record: CalibrationRecord,
+    case_data: ChoCaseData,
+) -> None:
+    """Verify full provenance, digest, parameter, and experiment integrity of a record.
+
+    Centralized integrity check invoked by ``verify_record_replay``,
+    ``cho_design.rebuild_fit_from_record``, and ``calibration_and_design.ipynb``.
+
+    Parameters
+    ----------
+    record : CalibrationRecord
+        Loaded calibration record to validate.
+    case_data : ChoCaseData
+        Verified on-disk dataset, input digests, and templates.
+
+    Raises
+    ------
+    ValueError
+        If case/model identity, 40-character hexadecimal ``model.revision``,
+        curated ``data/`` SHA-256 digests, model ``inputs/`` SHA-256 digests
+        (``thermo.json``, ``mechanism_template.json``), parameter names/order,
+        ``optimize_flags``, bounds, or embedded experiments disagree with
+        ``case_data``.
+    """
+    if record.case != CASE_ID or record.model.name != MODEL_NAME:
+        raise ValueError(
+            f"Record belongs to case={record.case!r}, model={record.model.name!r}; "
+            f"expected {CASE_ID!r} and {MODEL_NAME!r}."
+        )
+
+    rev = record.model.revision
+    if not isinstance(rev, str) or _GIT_SHA40_RE.fullmatch(rev) is None:
+        raise ValueError(
+            f"Record model.revision must be a 40-character lowercase hex Git SHA; got {rev!r}."
+        )
+
+    recorded_hashes = {src.name: src.sha256 for src in record.sources}
+    if recorded_hashes != case_data.curated_sha256:
+        raise ValueError(
+            "Record curated data SHA-256 digests do not match verified data/ files."
+        )
+
+    found_input_digests = False
+    for trans in record.transformations:
+        params = trans.parameters or {}
+        if "input_sha256_lf" in params:
+            found_input_digests = True
+            recorded_inputs = dict(params["input_sha256_lf"])
+            if recorded_inputs != case_data.input_sha256:
+                raise ValueError(
+                    "Record model input_sha256_lf digests do not match on-disk "
+                    "inputs/thermo.json and inputs/mechanism_template.json."
+                )
+    if not found_input_digests:
+        raise ValueError(
+            "Record transformations lack input_sha256_lf digests for model inputs."
+        )
+
+    rec_names = tuple(p.name for p in record.parameters)
+    if rec_names != ALL_PARAMETER_NAMES:
+        raise ValueError(
+            f"Record parameter names/order {rec_names!r} differ from "
+            f"expected {ALL_PARAMETER_NAMES!r}."
+        )
+    rec_flags = tuple(bool(p.optimized) for p in record.parameters)
+    if rec_flags != CORE_OPTIMIZE_FLAGS:
+        raise ValueError(
+            f"Record optimize_flags {rec_flags!r} differ from expected {CORE_OPTIMIZE_FLAGS!r}."
+        )
+
+    core_pos = 0
+    for idx, param in enumerate(record.parameters):
+        if not np.isclose(float(param.seed), float(ALL_PARAMETER_SEEDS[idx]), rtol=0.0, atol=RECORD_BOUNDS_ATOL):
+            raise ValueError(
+                f"Record parameter {param.name!r} seed {param.seed!r} differs from expected."
+            )
+        if param.optimized:
+            if (
+                param.lower is None
+                or param.upper is None
+                or not np.isclose(float(param.lower), float(CORE_LOWER_BOUNDS[core_pos]), rtol=0.0, atol=RECORD_BOUNDS_ATOL)
+                or not np.isclose(float(param.upper), float(CORE_UPPER_BOUNDS[core_pos]), rtol=0.0, atol=RECORD_BOUNDS_ATOL)
+            ):
+                raise ValueError(
+                    f"Record parameter {param.name!r} bounds ({param.lower!r}, {param.upper!r}) "
+                    "differ from CORE_BOUNDS."
+                )
+            if param.fitted is None or not np.isfinite(float(param.fitted)):
+                raise ValueError(
+                    f"Record optimized parameter {param.name!r} lacks a finite fitted value."
+                )
+            core_pos += 1
+        else:
+            if param.lower is not None or param.upper is not None:
+                raise ValueError(
+                    f"Record fixed parameter {param.name!r} unexpectedly carries optimization bounds."
+                )
+
+    expected_exps, _ = build_calibration_experiments(case_data, CALIBRATION_RUNS)
+    if tuple(record.experiments.keys()) != tuple(expected_exps.keys()):
+        raise ValueError("Record experiment keys differ from CALIBRATION_RUNS.")
+    for run_id, exp_expected in expected_exps.items():
+        exp_actual = record.experiments[run_id]
+        if exp_actual.args != exp_expected.args or exp_actual.kwargs != exp_expected.kwargs:
+            raise ValueError(f"Record experiment {run_id!r} args/kwargs tampered.")
+        for field_name, meas_expected in exp_expected.measurements.items():
+            meas_actual = exp_actual.measurements[field_name]
+            if meas_actual.basis != meas_expected.basis:
+                raise ValueError(
+                    f"{run_id}/{field_name}: recorded basis {meas_actual.basis!r} "
+                    f"!= {meas_expected.basis!r}."
+                )
+            if meas_actual.units != meas_expected.units or meas_actual.event_side != meas_expected.event_side:
+                raise ValueError(f"{run_id}/{field_name}: recorded units/event_side differ.")
+            if not np.array_equal(meas_actual.x, meas_expected.x):
+                raise ValueError(f"{run_id}/{field_name}: recorded x grid differs.")
+            if not np.array_equal(meas_actual.values, meas_expected.values, equal_nan=True):
+                raise ValueError(f"{run_id}/{field_name}: recorded values differ.")
+            if not np.array_equal(
+                meas_actual.uncertainty, meas_expected.uncertainty, equal_nan=True
+            ):
+                raise ValueError(f"{run_id}/{field_name}: recorded uncertainties differ.")
+
+
 def verify_record_replay(
     record_path: Path = DEFAULT_RECORD_PATH,
     case_data: ChoCaseData | None = None,
     *,
-    rtol: float = 1.0e-4,
-    atol: float = 1.0e-5,
+    rtol: float = REPLAY_DEFAULT_RTOL,
+    atol: float = REPLAY_DEFAULT_ATOL,
 ) -> tuple[CalibrationRecord, ParameterEstimation, np.ndarray]:
     """Load a saved ``CalibrationRecord``, audit inputs, and verify deterministic replay.
 
@@ -1839,42 +2444,15 @@ def verify_record_replay(
     Raises
     ------
     ValueError
-        If case identity, curated SHA-256 digests, or embedded experiments
-        disagree with the verified on-disk dataset.
+        If case identity, ``model.revision``, curated or model-input SHA-256
+        digests, parameter specification, or embedded experiments disagree with
+        the verified on-disk dataset.
     RerunMismatchError
         If ``record.check_rerun`` detects parameter drift beyond ``rtol``/``atol``.
     """
     loaded = load_case_data() if case_data is None else case_data
     record = CalibrationRecord.load(record_path)
-    if record.case != CASE_ID or record.model.name != MODEL_NAME:
-        raise ValueError(
-            f"Record belongs to case={record.case!r}, model={record.model.name!r}; "
-            f"expected {CASE_ID!r} and {MODEL_NAME!r}."
-        )
-
-    recorded_hashes = {src.name: src.sha256 for src in record.sources}
-    if recorded_hashes != loaded.curated_sha256:
-        raise ValueError(
-            "Record curated data SHA-256 digests do not match verified data/ files."
-        )
-
-    expected_exps, _ = build_calibration_experiments(loaded, CALIBRATION_RUNS)
-    if tuple(record.experiments.keys()) != tuple(expected_exps.keys()):
-        raise ValueError("Record experiment keys differ from CALIBRATION_RUNS.")
-    for run_id, exp_expected in expected_exps.items():
-        exp_actual = record.experiments[run_id]
-        if exp_actual.args != exp_expected.args or exp_actual.kwargs != exp_expected.kwargs:
-            raise ValueError(f"Record experiment {run_id!r} args/kwargs tampered.")
-        for field_name, meas_expected in exp_expected.measurements.items():
-            meas_actual = exp_actual.measurements[field_name]
-            if not np.array_equal(meas_actual.x, meas_expected.x):
-                raise ValueError(f"{run_id}/{field_name}: recorded x grid differs.")
-            if not np.array_equal(meas_actual.values, meas_expected.values, equal_nan=True):
-                raise ValueError(f"{run_id}/{field_name}: recorded values differ.")
-            if not np.array_equal(
-                meas_actual.uncertainty, meas_expected.uncertainty, equal_nan=True
-            ):
-                raise ValueError(f"{run_id}/{field_name}: recorded uncertainties differ.")
+    verify_record_integrity(record, loaded)
 
     est_inputs = record.estimation_inputs()
     opt_inputs = record.optimizer_inputs()
@@ -1972,6 +2550,9 @@ def run_full_calibration_workflow(
     holdout_residuals = evaluate_runs_diagnostics(
         case_data, full_theta, HOLDOUT_RUNS
     )
+    post_depletion_glucose = audit_post_depletion_glucose(
+        case_data, full_theta, (*CALIBRATION_RUNS, *HOLDOUT_RUNS)
+    )
 
     diagnostics_payload: dict[str, Any] = {
         "screening_11_param": screening,
@@ -2024,20 +2605,21 @@ def run_full_calibration_workflow(
         "profile_likelihood": profile_summary,
         "calibration_residuals": calibration_residuals,
         "holdout_residuals": holdout_residuals,
+        "post_depletion_glucose_audit": post_depletion_glucose,
         "empirical_noise_tcx6d": {
             "sigma_bio": dict(case_data.noise_tcx6d.sigma_bio),
             "pair_counts": dict(case_data.noise_tcx6d.pair_counts),
             "heteroscedasticity_corr": dict(
                 case_data.noise_tcx6d.heteroscedasticity_corr
             ),
-            "cedex_vcd_sem_median": case_data.noise_tcx6d.cedex_vcd_sem_median,
-            "cedex_tcd_sem_median": case_data.noise_tcx6d.cedex_tcd_sem_median,
+            "countstar_vcd_sem_median": case_data.noise_tcx6d.countstar_vcd_sem_median,
+            "countstar_tcd_sem_median": case_data.noise_tcx6d.countstar_tcd_sem_median,
         },
         "empirical_noise_tc42": {
             "sigma_bio": dict(case_data.noise_tc42.sigma_bio),
             "pair_counts": dict(case_data.noise_tc42.pair_counts),
-            "cedex_vcd_sem_median": case_data.noise_tc42.cedex_vcd_sem_median,
-            "cedex_tcd_sem_median": case_data.noise_tc42.cedex_tcd_sem_median,
+            "countstar_vcd_sem_median": case_data.noise_tc42.countstar_vcd_sem_median,
+            "countstar_tcd_sem_median": case_data.noise_tc42.countstar_tcd_sem_median,
         },
     }
 
@@ -2070,6 +2652,7 @@ def run_full_calibration_workflow(
         "profile_summary": profile_summary,
         "calibration_residuals": calibration_residuals,
         "holdout_residuals": holdout_residuals,
+        "post_depletion_glucose_audit": post_depletion_glucose,
         "record": record,
         "replay_diffs": replay_diffs,
         "diagnostics": diagnostics_payload,
@@ -2134,7 +2717,8 @@ def _print_summary(bundle: Mapping[str, Any]) -> None:
         for run_id, ch_map in section.items():
             parts = [
                 f"{ch}: RMSE={m['rmse']:.3f} bias={m['bias']:+.3f} "
-                f"var/s={m['variance_vs_stated']:.2f} rho1={m['lag1_autocorrelation']}"
+                f"mse/s={m['mse_vs_stated']:.2f} cvar/s={m['centered_var_vs_stated']:.2f} "
+                f"rho1={m['lag1_autocorrelation']}"
                 for ch, m in ch_map.items()
             ]
             print(f"  {run_id}: " + " | ".join(parts))

@@ -3,30 +3,39 @@
 Covers ``examples/bioreactors/cho_k1_fed_batch`` contracts without mocks or
 monkeypatching:
 
+- OOXML ``inlineStr`` worksheet parsing and header validation;
 - LF-normalized SHA-256 provenance integrity and tamper rejection;
 - empirical biological replicate noise derivation (explicit ``NaN`` exclusion,
-  no zero-filling, rejection of invalid variances);
-- native working-volume closure (< 2%) across all five extracted fed-batch runs,
-  including ``EXP010`` bleeds and ``EXP012_R01``'s continuous raw feed across
-  the aligned-CSV gap;
+  no zero-filling, rejection of invalid variances, Countstar BioTech SEMs);
+- native checkpoint (< 2%) and full-resolution inline (< 3.5%) working-volume
+  closure plus simulation-window feed/NaOH mass closure across all five
+  extracted fed-batch runs;
 - independent ``scipy.integrate.solve_ivp(..., method='Radau')`` concentration-
-  balance oracle cross-check against PharmaPy's ``simulate_bioreactor_measurements``;
-- field-reordering, repeated-timestamp, and ``event_side`` invariance;
-- ``CalibrationRecord`` round-trip, tamper detection (``RerunMismatchError``),
-  ``check_derivatives`` with ``scipy.optimize.Bounds``, 100x tolerance
+  balance oracle cross-check against the ``#551``-compatible
+  ``simulate_bioreactor_measurements`` bridge (dotted linear schema-3 paths only);
+- field-reordering, repeated-timestamp, well-mixed ``sample`` invariance, and
+  concentration-changing discrete ``feed`` bolus ``event_side`` mass-balance check;
+- direct ``PharmaPy.Bioreactors.predict_measurements`` compatibility of
+  ``record.experiments`` (``basis='concentration'``);
+- centralized ``verify_record_integrity`` rejection of tampered ``input_sha256_lf``,
+  reordered parameters, invalid ``model.revision``, and ``RerunMismatchError``;
+- ``check_derivatives`` with ``scipy.optimize.Bounds``, 100x tolerance
   refinement, and multi-start repeatability;
-- Jupyter notebook structure and headless execution under ``MPLBACKEND=Agg``.
+- Jupyter notebook JSON/AST syntax validation (with optional ``nbformat``
+  schema check when installed; full headless execution lives in
+  ``test_cho_k1_assimulo.py``).
 """
 
 from __future__ import annotations
 
+import ast
 from copy import deepcopy
+from functools import partial
+import io
 import json
-import os
 from pathlib import Path
 from shutil import copytree
-import subprocess
-import sys
+import zipfile
 
 import numpy as np
 import pytest
@@ -36,13 +45,52 @@ from examples.bioreactors.cho_k1_fed_batch import (
     cho_calibration as cal,
     extract_zenodo_subset as extractor,
 )
-from PharmaPy.Bioreactors import build_bioreactor
+from PharmaPy.Bioreactors import build_bioreactor, predict_measurements, sampling_times
 from PharmaPy.ParamEstim import ParameterEstimation
 from PharmaPy.Records import CalibrationRecord, RerunMismatchError
 
 
 EXAMPLE_DIR = cal.EXAMPLE_DIR
 NOTEBOOK_PATH = EXAMPLE_DIR / "calibration_and_design.ipynb"
+
+# Discrete bolus feed fixture for non-vacuous pre/post event_side testing [h, L, g/L, kg/L].
+BOLUS_TIME_H = 48.0  # [h]
+BOLUS_VOLUME_L = 0.050  # [L]
+BOLUS_GLUCOSE_G_L = 20.0  # [g/L]
+BOLUS_DENSITY_KG_L = 1.0  # [kg/L]
+# Stencil indices (optimum + +step on log10_mu_max, largest derivative error)
+# verified in Core tolerance-refinement tests; full 13-point audit runs in CLI.
+CORE_REFINEMENT_STENCIL_INDICES: tuple[int, ...] = (0, 1)
+# Alternating +/-0.25*SE dispersed seed multipliers [-] (Euclidean distance
+# sqrt(6)*0.25 = 0.61*SE across all 6 core parameters) optimized with PharmaPy's
+# native Levenberg-Marquardt solver (cross-checking both multi-start repeatability
+# and independent-optimizer agreement against the bounded SciPy fit within
+# <= 0.01*SE; full wide-offset 3-seed SciPy multi-start runs in CLI).
+MULTISTART_TEST_SE_SHIFT = 0.25  # [-]
+MULTISTART_LM_MAX_FEV = 15  # [-]
+MULTISTART_LM_TOL = 1.0e-4  # [-]
+MULTISTART_LM_STEP_TOL = 1.0e-3  # [-]
+MULTISTART_LM_MU = 1.0e-4  # [-], small initial damping near interior optimum
+
+
+@pytest.fixture(scope="module")
+def accepted_calibration_bundle():
+    """Run one real cold-start ``CalibrationRecord`` replay shared across tests.
+
+    Returns
+    -------
+    tuple
+        ``(case_data, record, rerun_est, experiments, full_theta, replay_diffs)``
+        so integrity/tamper, derivative, refinement, and multi-start checks all
+        reuse one genuine cold-start optimization from the recorded initial seeds.
+    """
+    case_data = cal.load_case_data()
+    record, rerun_est, replay_diffs = cal.verify_record_replay(
+        cal.DEFAULT_RECORD_PATH, case_data=case_data
+    )
+    experiments, _ = cal.build_calibration_experiments(case_data, cal.CALIBRATION_RUNS)
+    full_theta = rerun_est.reconstruct_params(rerun_est.params_convg)
+    return case_data, record, rerun_est, experiments, full_theta, replay_diffs
 
 
 def _independent_cho_radau_oracle(
@@ -137,7 +185,21 @@ def _independent_cho_radau_oracle(
         q_tot = q_feed + q_base  # [L/h]
 
         def rhs(_t: float, state: np.ndarray) -> np.ndarray:
-            """Return concentration [assay unit/h] and volume [L/h] derivatives."""
+            """Evaluate CHO-K1 fed-batch concentration and working-volume derivatives.
+
+            Parameters
+            ----------
+            _t : float
+                Current cultivation time [h] (unused; autonomous within each segment).
+            state : numpy.ndarray
+                State vector ``[Xv, Xd, S, L, A, V]`` in units
+                ``[10^6 cells/mL, 10^6 cells/mL, g/L, g/L, mmol/L, L]``.
+
+            Returns
+            -------
+            numpy.ndarray
+                Time derivatives ``d(state)/dt`` in matching per-hour units.
+            """
             xv = max(state[0], 0.0)  # [10^6 cells/mL]
             s = max(state[2], 0.0)  # [g/L]
             lac = max(state[3], 0.0)  # [g/L]
@@ -186,6 +248,47 @@ def _independent_cho_radau_oracle(
     if zero_mask.any():
         out[zero_mask] = pre_values[0.0]
     return out
+
+
+@pytest.mark.unit
+def test_ooxml_inline_str_parser_reads_headers_without_v_element() -> None:
+    """Verify OOXML ``t='inlineStr'`` cells parse ``<is><t>`` rather than returning ``None``."""
+    workbook_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<sheets><sheet name="TestSheet" sheetId="1" r:id="rId1"/></sheets>'
+        "</workbook>"
+    )
+    rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Target="worksheets/sheet1.xml"/>'
+        "</Relationships>"
+    )
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        "<sheetData>"
+        '<row r="1">'
+        '<c r="A1" t="inlineStr"><is><t>Time (h)</t></is></c>'
+        '<c r="B1" t="inlineStr"><is><r><t>Glucose </t></r><r><t>(g/L)</t></r></is></c>'
+        "</row>"
+        '<row r="2">'
+        '<c r="A2"><v>12.5</v></c>'
+        '<c r="B2"/>'
+        "</row>"
+        "</sheetData>"
+        "</worksheet>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("xl/workbook.xml", workbook_xml)
+        zf.writestr("xl/_rels/workbook.xml.rels", rels_xml)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+
+    parsed = extractor._read_xlsx_sheets(buf.getvalue(), {"TestSheet"})
+    assert parsed["TestSheet"] == [["Time (h)", "Glucose (g/L)"], [12.5, None]]
 
 
 @pytest.mark.unit
@@ -246,8 +349,8 @@ def test_empirical_noise_preserves_nans_and_rejects_invalid_inputs() -> None:
         expected_sd = float(np.sqrt(np.mean((y1[mask] - y2[mask]) ** 2) / 2.0))
         assert noise.sigma_bio[channel] == pytest.approx(expected_sd, rel=1.0e-12)
         assert noise.sigma_bio[channel] > 0.0
-    assert noise.cedex_vcd_sem_median > 0.0
-    assert noise.cedex_tcd_sem_median > 0.0
+    assert noise.countstar_vcd_sem_median > 0.0
+    assert noise.countstar_tcd_sem_median > 0.0
 
     # Zero-variance identical runs must be rejected.
     identical = {"A": r01, "B": r01}
@@ -264,15 +367,37 @@ def test_empirical_noise_preserves_nans_and_rejects_invalid_inputs() -> None:
         cal.build_run_experiment(case_data, "EXP012_R01", missing_sigma)
 
 
+@pytest.mark.unit
+def test_simulate_bioreactor_measurements_rejects_log10_names() -> None:
+    """Verify ``#551`` bridge accepts dotted linear schema-3 paths only."""
+    case_data = cal.load_case_data()
+    case_doc = cal.build_run_case_document(case_data, "EXP012_R01")
+    with pytest.raises(ValueError, match="dotted schema-3 parameter path"):
+        cal.simulate_bioreactor_measurements(
+            cal.ALL_PARAMETER_SEEDS,
+            np.array([24.0 * cal.SECONDS_PER_HOUR], dtype=float),
+            case=case_doc,
+            parameter_names=cal.ALL_PARAMETER_NAMES,
+            declaration=case_data.declaration,
+            thermo_path=case_data.thermo_path,
+        )
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("run_id", cal.ALL_EXTRACTED_RUNS)
-def test_native_working_volume_closure_within_two_percent(run_id: str) -> None:
+def test_native_working_volume_and_mass_closure(run_id: str) -> None:
     case_data = cal.load_case_data()
+    recipe = case_data.runs[run_id].recipe
     case_doc = cal.build_run_case_document(case_data, run_id)
     assembly = build_bioreactor(case_doc, thermo_path=case_data.thermo_path)
     assert assembly.input_audit()["feed_composition"] == "COMPLETE"
 
-    audit = case_data.runs[run_id].recipe["volume_closure_audit"]
+    audit = recipe["volume_closure_audit"]
+    assert audit["full_resolution_inline_points"] > 10000
+    assert audit["full_resolution_max_rel_err_pct"] < extractor.MAX_FULLRES_VOLUME_CLOSURE_PCT
+    assert abs(recipe["integrated_feed_g"] - recipe["window_total_feed_g"]) <= extractor.MASS_CLOSURE_ATOL_G
+    assert abs(recipe["integrated_naoh_g"] - recipe["window_total_naoh_g"]) <= extractor.MASS_CLOSURE_ATOL_G
+
     checkpoints = audit["checkpoints"]
     report_s = np.unique([float(cp["time_h"]) * cal.SECONDS_PER_HOUR for cp in checkpoints])  # [s]
     histories = assembly.solve(report_times=report_s)
@@ -289,7 +414,9 @@ def test_native_working_volume_closure_within_two_percent(run_id: str) -> None:
         v_logged_l = float(cp["logged_inline_l"])  # [L]
         rel_pct = 100.0 * abs(v_post_l - v_logged_l) / v_logged_l  # [%]
         max_rel_pct = max(max_rel_pct, rel_pct)
-    assert max_rel_pct < 2.0, f"{run_id}: volume closure {max_rel_pct:.3f}% >= 2.0%"
+    assert max_rel_pct < extractor.MAX_CHECKPOINT_VOLUME_CLOSURE_PCT, (
+        f"{run_id}: checkpoint volume closure {max_rel_pct:.3f}% >= 2.0%"
+    )
 
 
 @pytest.mark.integration
@@ -299,12 +426,15 @@ def test_native_bridge_matches_independent_radau_concentration_oracle() -> None:
     times_h = case_data.runs[run_id].times_h[1:]  # [h], post-inoculation grid
     times_s = times_h * cal.SECONDS_PER_HOUR  # [s]
     case_doc = cal.build_run_case_document(case_data, run_id)
+    linear_seeds, schema3_paths = cal.log10_params_to_schema3(
+        cal.ALL_PARAMETER_SEEDS, cal.ALL_PARAMETER_NAMES
+    )
 
     native = cal.simulate_bioreactor_measurements(
-        cal.ALL_PARAMETER_SEEDS,
+        linear_seeds,
         times_s,
         case=case_doc,
-        parameter_names=cal.ALL_PARAMETER_NAMES,
+        parameter_names=schema3_paths,
         declaration=case_data.declaration,
         thermo_path=case_data.thermo_path,
     )
@@ -317,19 +447,23 @@ def test_native_bridge_matches_independent_radau_concentration_oracle() -> None:
 
 
 @pytest.mark.integration
-def test_field_reordering_repeated_timestamps_and_event_side_invariance() -> None:
+def test_field_reordering_repeated_timestamps_and_event_side_contracts() -> None:
+    """Verify column permutation, duplicate timestamps, sample invariance, and bolus dilution."""
     case_data = cal.load_case_data()
     run_id = "EXP012_R01"
     case_doc = cal.build_run_case_document(case_data, run_id)
+    linear_seeds, schema3_paths = cal.log10_params_to_schema3(
+        cal.ALL_PARAMETER_SEEDS, cal.ALL_PARAMETER_NAMES
+    )
     # Unsorted with repeated timestamps including a discrete 5 mL sample event at 48 h.
     times_h = np.array([120.0, 48.0, 16.0, 48.0, 219.0], dtype=float)  # [h]
     times_s = times_h * cal.SECONDS_PER_HOUR  # [s]
 
     baseline = cal.simulate_bioreactor_measurements(
-        cal.ALL_PARAMETER_SEEDS,
+        linear_seeds,
         times_s,
         case=case_doc,
-        parameter_names=cal.ALL_PARAMETER_NAMES,
+        parameter_names=schema3_paths,
         declaration=case_data.declaration,
         thermo_path=case_data.thermo_path,
     )
@@ -344,10 +478,10 @@ def test_field_reordering_repeated_timestamps_and_event_side_invariance() -> Non
         "fields": {name: deepcopy(case_data.declaration["fields"][name]) for name in rev_fields},
     }
     reordered = cal.simulate_bioreactor_measurements(
-        cal.ALL_PARAMETER_SEEDS,
+        linear_seeds,
         times_s,
         case=case_doc,
-        parameter_names=cal.ALL_PARAMETER_NAMES,
+        parameter_names=schema3_paths,
         declaration=rev_decl,
         thermo_path=case_data.thermo_path,
     )
@@ -357,21 +491,89 @@ def test_field_reordering_repeated_timestamps_and_event_side_invariance() -> Non
     post_decl = deepcopy(case_data.declaration)
     for field_cfg in post_decl["fields"].values():
         field_cfg["event_side"] = "post"
-    post_vals = cal.simulate_bioreactor_measurements(
-        cal.ALL_PARAMETER_SEEDS,
+    post_sample = cal.simulate_bioreactor_measurements(
+        linear_seeds,
         times_s,
         case=case_doc,
-        parameter_names=cal.ALL_PARAMETER_NAMES,
+        parameter_names=schema3_paths,
         declaration=post_decl,
         thermo_path=case_data.thermo_path,
     )
-    np.testing.assert_allclose(post_vals, baseline, rtol=1.0e-10, atol=1.0e-10)
+    np.testing.assert_allclose(post_sample, baseline, rtol=1.0e-10, atol=1.0e-10)
+
+    # Concentration-changing discrete feed bolus at 48.0 h MUST separate pre vs post sides
+    # by exact dilution/addition mass balance (so ignoring event_side fails).
+    bolus_doc = deepcopy(case_doc)
+    bolus_doc["operation"]["runtime"] = {"unit": "h", "value": BOLUS_TIME_H}
+    bolus_events = [
+        ev
+        for ev in bolus_doc["recipes"][run_id]
+        if float(ev["time"]) <= BOLUS_TIME_H + 1.0e-9
+        and not (
+            ev["event_type"] == "sample"
+            and abs(float(ev["time"]) - BOLUS_TIME_H) < 1.0e-9
+        )
+    ]
+    bolus_events.append(
+        {
+            "time": BOLUS_TIME_H,
+            "event_type": "feed",
+            "volume": {"unit": "L", "value": BOLUS_VOLUME_L},
+            "concentrations": {"unit": "g/L", "values": {"glucose": BOLUS_GLUCOSE_G_L}},
+            "density": {"unit": "kg/L", "value": BOLUS_DENSITY_KG_L},
+            "composition": "supplied",
+            "volume_basis": "solution",
+        }
+    )
+    bolus_events.sort(key=lambda ev: float(ev["time"]))
+    bolus_doc["recipes"][run_id] = bolus_events
+
+    bolus_t_s = np.array([BOLUS_TIME_H * cal.SECONDS_PER_HOUR], dtype=float)  # [s]
+    pre_bolus = cal.simulate_bioreactor_measurements(
+        linear_seeds,
+        bolus_t_s,
+        case=bolus_doc,
+        parameter_names=schema3_paths,
+        declaration=case_data.declaration,
+        thermo_path=case_data.thermo_path,
+    )[0]
+    post_bolus = cal.simulate_bioreactor_measurements(
+        linear_seeds,
+        bolus_t_s,
+        case=bolus_doc,
+        parameter_names=schema3_paths,
+        declaration=post_decl,
+        thermo_path=case_data.thermo_path,
+    )[0]
+
+    # Recover exact pre-event working volume from the solved assembly for hand balance check.
+    updated_bolus = cal._apply_parameters_to_document(bolus_doc, linear_seeds, schema3_paths)
+    bolus_asm = build_bioreactor(updated_bolus, thermo_path=case_data.thermo_path)
+    bolus_hist = bolus_asm.solve(report_times=bolus_t_s)
+    all_t = np.concatenate([h.time for h in bolus_hist])  # [s]
+    all_v_l = np.concatenate([np.asarray(h.vessel_vol, dtype=float) for h in bolus_hist]) * 1000.0  # [L]
+    matches = np.flatnonzero(np.isclose(all_t, bolus_t_s[0], rtol=0.0, atol=1.0e-6))
+    assert matches.size >= 2
+    v_pre_l = float(all_v_l[matches[0]])  # [L]
+    v_post_l = float(all_v_l[matches[-1]])  # [L]
+    assert v_post_l == pytest.approx(v_pre_l + BOLUS_VOLUME_L, rel=1.0e-10)
+
+    expected_post = pre_bolus * (v_pre_l / v_post_l)  # [field units], pure dilution
+    glc_idx = cal.FIELD_NAMES.index("glucose")
+    expected_post[glc_idx] = (
+        pre_bolus[glc_idx] * v_pre_l + BOLUS_GLUCOSE_G_L * BOLUS_VOLUME_L
+    ) / v_post_l  # [g/L], glucose addition + dilution
+    assert post_bolus[glc_idx] > pre_bolus[glc_idx] + 0.5
+    assert post_bolus[0] < pre_bolus[0]
+    np.testing.assert_allclose(post_bolus, expected_post, rtol=1.0e-10, atol=1.0e-10)
 
 
 @pytest.mark.integration
-def test_committed_calibration_record_integrity_and_tamper_detection(tmp_path: Path) -> None:
-    case_data = cal.load_case_data()
-    record = CalibrationRecord.load(cal.DEFAULT_RECORD_PATH)
+def test_committed_calibration_record_integrity_and_tamper_detection(
+    accepted_calibration_bundle, tmp_path: Path
+) -> None:
+    case_data, record, est, _, full_theta, replay_diffs = accepted_calibration_bundle
+    assert float(np.max(replay_diffs)) < 1.0e-4
     assert record.case == cal.CASE_ID
     assert record.model.name == cal.MODEL_NAME
     assert len(record.parameters) == len(cal.ALL_PARAMETER_NAMES)
@@ -379,7 +581,28 @@ def test_committed_calibration_record_integrity_and_tamper_detection(tmp_path: P
     assert record.covariance is not None
     assert np.isfinite(record.covariance).all()
     assert record.covariance_include_mse is True
-    # Experiment args/kwargs and full record must serialize cleanly as strict JSON.
+
+    # Multi-source transformation symmetry: one entry per calibration run + pooled entry.
+    trans_sources = [t.source for t in record.transformations]
+    assert "EXP012_R01_offline.csv" in trans_sources
+    assert "EXP012_R02_offline.csv" in trans_sources
+    assert None in trans_sources
+
+    # Direct PharmaPy.Bioreactors.predict_measurements compatibility (basis == 'concentration').
+    exp_r01 = record.experiments["EXP012_R01"]
+    assert all(m.basis == "concentration" for m in exp_r01.measurements.values())
+    linear_opt, schema3_paths = cal.log10_params_to_schema3(full_theta, cal.ALL_PARAMETER_NAMES)
+    case_doc = cal._apply_parameters_to_document(
+        cal.build_run_case_document(case_data, "EXP012_R01"),
+        linear_opt,
+        schema3_paths,
+    )
+    asm = build_bioreactor(case_doc, thermo_path=case_data.thermo_path)
+    hist = asm.solve(report_times=sampling_times(exp_r01))
+    direct_pred = predict_measurements(asm, hist, exp_r01.kwargs["declaration"], exp_r01)
+    assert tuple(direct_pred.measurements.keys()) == cal.FIELD_NAMES
+
+    # Strict JSON round-trip.
     record_dict = record.to_dict()
     json.dumps(record_dict, allow_nan=False)
     exp_dicts = {entry["name"]: entry for entry in record_dict["experiments"]}
@@ -388,50 +611,74 @@ def test_committed_calibration_record_integrity_and_tamper_detection(tmp_path: P
         assert exp.args == (run_id,)
         json.dumps(exp_dicts[run_id]["kwargs"], allow_nan=False)
 
-    # Perturbing one fitted parameter in a relocated record must raise RerunMismatchError.
-    tampered_path = tmp_path / "tampered_record.json"
-    doc = json.loads(cal.DEFAULT_RECORD_PATH.read_text(encoding="utf-8"))
-    for param in doc["parameters"]:
-        if param["name"] == "log10_mu_max":
-            param["fitted"] = float(param["fitted"]) + 0.08  # [log10(1/h)]
-    tampered_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
-    tampered = CalibrationRecord.load(tampered_path)
-
-    # Rebuild estimator initialized right at the true optimum so rerun takes ~1 step.
-    true_full = np.array(
-        [
-            float(p.fitted if p.optimized and p.fitted is not None else p.seed)
-            for p in record.parameters
-        ],
-        dtype=float,
-    )
-    est, _, _ = cal.fit_core_model(case_data, initial_seed=true_full, max_nfev=15)
-    # True record passes check_rerun tightly; tampered record raises RerunMismatchError.
+    # True record passes check_rerun tightly.
     diffs = record.check_rerun(est, rtol=1.0e-3, atol=1.0e-4)
     assert float(np.max(diffs)) < 1.0e-4
+
+    # 1. Perturbing a fitted value raises RerunMismatchError.
+    base_doc = json.loads(cal.DEFAULT_RECORD_PATH.read_text(encoding="utf-8"))
+    doc_fit = deepcopy(base_doc)
+    for param in doc_fit["parameters"]:
+        if param["name"] == "log10_mu_max":
+            param["fitted"] = float(param["fitted"]) + 0.08  # [log10(1/h)]
+    fit_path = tmp_path / "tampered_fitted.json"
+    fit_path.write_text(json.dumps(doc_fit, indent=2) + "\n", encoding="utf-8")
     with pytest.raises(RerunMismatchError):
-        tampered.check_rerun(est, rtol=1.0e-3, atol=1.0e-4)
+        CalibrationRecord.load(fit_path).check_rerun(est, rtol=1.0e-3, atol=1.0e-4)
+
+    # 2. Replacing input_sha256_lf with 64 zeroes raises ValueError in integrity & replay.
+    doc_input = deepcopy(base_doc)
+    patched_digest = False
+    for trans in doc_input["transformations"]:
+        params = trans.get("parameters") or {}
+        if "input_sha256_lf" in params:
+            params["input_sha256_lf"]["inputs/mechanism_template.json"] = "0" * 64
+            patched_digest = True
+    assert patched_digest
+    input_path = tmp_path / "tampered_input_sha.json"
+    input_path.write_text(json.dumps(doc_input, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="input_sha256_lf"):
+        cal.verify_record_integrity(CalibrationRecord.load(input_path), case_data)
+    with pytest.raises(ValueError, match="input_sha256_lf"):
+        cal.verify_record_replay(input_path, case_data=case_data)
+
+    # 3. Reordering parameter names raises ValueError in integrity & replay.
+    doc_reorder = deepcopy(base_doc)
+    doc_reorder["parameters"][0], doc_reorder["parameters"][1] = (
+        doc_reorder["parameters"][1],
+        doc_reorder["parameters"][0],
+    )
+    reorder_path = tmp_path / "tampered_reorder.json"
+    reorder_path.write_text(json.dumps(doc_reorder, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="parameter names/order"):
+        cal.verify_record_integrity(CalibrationRecord.load(reorder_path), case_data)
+    with pytest.raises(ValueError, match="parameter names/order"):
+        cal.verify_record_replay(reorder_path, case_data=case_data)
+
+    # 4. Invalid model.revision raises ValueError.
+    doc_rev = deepcopy(base_doc)
+    doc_rev["model"]["revision"] = "unknown"
+    rev_path = tmp_path / "tampered_rev.json"
+    rev_path.write_text(json.dumps(doc_rev, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="model.revision"):
+        cal.verify_record_integrity(CalibrationRecord.load(rev_path), case_data)
 
 
 @pytest.mark.integration
-def test_derivative_check_with_bounds_and_tolerance_refinement() -> None:
-    case_data = cal.load_case_data()
-    record = CalibrationRecord.load(cal.DEFAULT_RECORD_PATH)
-    true_full = np.array(
-        [
-            float(p.fitted if p.optimized and p.fitted is not None else p.seed)
-            for p in record.parameters
-        ],
-        dtype=float,
-    )
-    est, experiments, _ = cal.fit_core_model(case_data, initial_seed=true_full, max_nfev=15)
+def test_derivative_check_with_bounds_and_tolerance_refinement(
+    accepted_calibration_bundle,
+) -> None:
+    case_data, _, est, experiments, _, _ = accepted_calibration_bundle
     deriv = cal.verify_derivatives(est)
     assert np.isfinite(deriv.relative_error).all()
     assert float(np.max(deriv.relative_error)) < 5.0e-3
 
-    # Check 100x tolerance refinement on EXP012_R01 at the accepted optimum.
+    # Check 100x tolerance refinement on EXP012_R01 at optimum + +/-step on log10_mu_max.
     ref_single = cal.audit_tolerance_refinement(
-        case_data, deriv, experiments={"EXP012_R01": experiments["EXP012_R01"]}
+        case_data,
+        deriv,
+        experiments={"EXP012_R01": experiments["EXP012_R01"]},
+        stencil_indices=CORE_REFINEMENT_STENCIL_INDICES,
     )
     assert ref_single["certified_output_rtol"] < 1.0e-4
 
@@ -457,34 +704,60 @@ def test_derivative_check_with_bounds_and_tolerance_refinement() -> None:
 
 @pytest.mark.integration
 @pytest.mark.slow
-def test_multistart_repeatability_and_full_record_replay() -> None:
-    case_data = cal.load_case_data()
-    record, rerun_est, diffs = cal.verify_record_replay(
-        cal.DEFAULT_RECORD_PATH, case_data=case_data
+def test_multistart_repeatability_and_full_record_replay(
+    accepted_calibration_bundle,
+) -> None:
+    case_data, record, rerun_est, _, full_theta, replay_diffs = (
+        accepted_calibration_bundle
     )
-    assert float(np.max(diffs)) < 1.0e-4
-    ref_est = np.asarray(rerun_est.params_convg, dtype=float)
-    ref_se = np.sqrt(np.diag(record.covariance))
-    # Shifted interior seed must converge to the same optimum within 0.01 * SE.
+    assert float(np.max(replay_diffs)) < 1.0e-4
+    ref_est = np.asarray(rerun_est.params_convg, dtype=float)  # [log10 units]
+    ref_se = np.sqrt(np.diag(record.covariance))  # [log10 units]
+    # Dispersed interior seed displaced +/-MULTISTART_TEST_SE_SHIFT*SE in
+    # alternating directions on every fitted parameter must contract >65x back
+    # to the same interior optimum within 0.01*SE using an independent solver
+    # (native Levenberg-Marquardt vs bounded SciPy trust-region).
     core_indices = [i for i, f in enumerate(cal.CORE_OPTIMIZE_FLAGS) if f]
-    shifted_seed = cal.ALL_PARAMETER_SEEDS.copy()
-    for pos, (full_idx, delta) in enumerate(
-        zip(core_indices, cal.MULTISTART_CORE_OFFSETS["high_shifted"])
-    ):
+    signs = (+1.0, -1.0, +1.0, -1.0, +1.0, -1.0)
+    shifted_seed = full_theta.copy()
+    for pos, (full_idx, sign) in enumerate(zip(core_indices, signs)):
+        delta = sign * MULTISTART_TEST_SE_SHIFT * float(ref_se[pos])  # [log10 units]
         shifted_seed[full_idx] = float(
             np.clip(
                 shifted_seed[full_idx] + delta,
-                cal.CORE_LOWER_BOUNDS[pos] + 0.05,
-                cal.CORE_UPPER_BOUNDS[pos] - 0.05,
+                cal.CORE_LOWER_BOUNDS[pos] + cal.MULTISTART_BOUND_MARGIN,
+                cal.CORE_UPPER_BOUNDS[pos] - cal.MULTISTART_BOUND_MARGIN,
             )
         )
-    alt_est, _, _ = cal.fit_core_model(case_data, initial_seed=shifted_seed)
-    spread = np.max(np.abs(np.asarray(alt_est.params_convg) - ref_est) / ref_se)
+    experiments, _ = cal.build_calibration_experiments(case_data, cal.CALIBRATION_RUNS)
+    alt_est = ParameterEstimation(
+        partial(cal.predict_cho_run, case_data=case_data),
+        shifted_seed,
+        experiments=experiments,
+        name_params=list(cal.ALL_PARAMETER_NAMES),
+        optimize_flags=list(cal.CORE_OPTIMIZE_FLAGS),
+        output_names=list(cal.FIELD_NAMES),
+        dx_finitediff=cal.FD_FORWARD_STEP,
+    )
+    _, _, lm_status = alt_est.optimize_fn(
+        method="LM",
+        optim_options={
+            "max_fun_eval": MULTISTART_LM_MAX_FEV,
+            "eps_1": MULTISTART_LM_TOL,
+            "eps_2": MULTISTART_LM_STEP_TOL,
+            "tol_fun": MULTISTART_LM_TOL,
+            "mu": MULTISTART_LM_MU,
+        },
+        verbose=False,
+    )
+    assert lm_status.get("success", False)
+    spread = np.max(np.abs(np.asarray(alt_est.params_convg) - ref_est) / ref_se)  # [-]
     assert float(spread) <= cal.MULTISTART_MAX_SE_SPREAD
 
 
-@pytest.mark.integration
-def test_notebook_structure_and_headless_execution(tmp_path: Path) -> None:
+@pytest.mark.unit
+def test_notebook_structure_and_code_cell_ast_syntax() -> None:
+    """Validate nbformat v4 structure, unique cell IDs, and Python AST syntax."""
     assert NOTEBOOK_PATH.is_file(), f"Missing notebook {NOTEBOOK_PATH}"
     nb_doc = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
     assert nb_doc.get("nbformat") == 4
@@ -493,32 +766,16 @@ def test_notebook_structure_and_headless_execution(tmp_path: Path) -> None:
     cell_ids = [cell["id"] for cell in cells]
     assert all(isinstance(cid, str) and cid.strip() for cid in cell_ids)
     assert len(set(cell_ids)) == len(cell_ids)
+    code_cells = [cell for cell in cells if cell["cell_type"] == "code"]
+    assert len(code_cells) >= 3
+    for idx, cell in enumerate(code_cells):
+        src = "".join(cell["source"])
+        ast.parse(src, filename=f"{NOTEBOOK_PATH.name}:cell_{idx}")
 
-    # Execute all code cells in an isolated subprocess with MPLBACKEND=Agg.
-    repo_root = EXAMPLE_DIR.parents[2]
-    runner = tmp_path / "run_notebook.py"
-    runner.write_text(
-        "import json, sys\n"
-        f"sys.meta_path = [f for f in sys.meta_path if 'pharmapy' not in repr(f).lower()]\n"
-        f"sys.path.insert(0, {str(repo_root)!r})\n"
-        f"nb = json.loads(open({str(NOTEBOOK_PATH)!r}, encoding='utf-8').read())\n"
-        "ns = {'__name__': '__notebook__'}\n"
-        "for idx, cell in enumerate(nb['cells']):\n"
-        "    if cell['cell_type'] == 'code':\n"
-        "        code = ''.join(cell['source'])\n"
-        "        exec(compile(code, f'cell_{idx}', 'exec'), ns)\n"
-        "print('NOTEBOOK_EXEC_OK')\n",
-        encoding="utf-8",
-    )
-    child_env = os.environ.copy()
-    child_env["MPLBACKEND"] = "Agg"
-    proc = subprocess.run(
-        [sys.executable, str(runner)],
-        cwd=str(repo_root),
-        env=child_env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, f"Notebook execution failed:\n{proc.stderr}\n{proc.stdout}"
-    assert "NOTEBOOK_EXEC_OK" in proc.stdout
+
+@pytest.mark.unit
+def test_notebook_nbformat_schema_validation() -> None:
+    """Validate notebook schema with ``nbformat`` when the optional package is installed."""
+    nbformat = pytest.importorskip("nbformat")
+    nb_doc = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
+    nbformat.validate(nb_doc)

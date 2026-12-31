@@ -1,6 +1,6 @@
 {
   "schema_version": 3,
-  "$comment": "Unstructured CHO-K1 fed-batch kinetic template (Xing et al., Biotechnol. Bioeng. 2010, 106(1), 62-72; Jang & Barford, Biochem. Eng. J. 2000, 4(2), 153-168). Viable and dead cells use formal bookkeeping units where 1 formal g/L = 10^6 cells/mL (10^9 cells/L) with mw = 1.0 g/mol in thermo.json. Rule-graph concentrations arrive in mmol/L and are converted to native assay units via explicit molecular weights; volumetric species mass rates exit in g/(L h).",
+  "$comment": "Unstructured CHO-K1 fed-batch kinetic template informed structurally by Xing et al. (Biotechnology Progress, 2010, 26(1), 208-219, DOI 10.1002/btpr.284, PubMed 19834967) and the hybridoma unstructured kinetic-structure precedent of Jang & Barford (Biochemical Engineering Journal, 2000, 4(2), 153-168, DOI 10.1016/S1369-703X(99)00041-8; not a CHO-K1 numerical parameter source). Fixed template parameters (K_S, K_iA, k_d0, K_dS, m_S, m_A, alpha_T) are explicitly documented modeling/design assumptions in cho_calibration.py and cho_design.py. Viable and dead cells use formal bookkeeping units where 1 formal g/L = 10^6 cells/mL (10^9 cells/L) with mw = 1.0 g/mol in thermo.json. Rule-graph concentrations arrive in mmol/L and are converted to native assay units via explicit molecular weights; volumetric species mass rates exit in g/(L h).",
   "mechanism": "configured-kinetics",
   "parameters": {
     "rates": {
@@ -120,77 +120,6 @@
           }
         },
         {
-          "identifier": "inh_L",
-          "expression": {
-            "op": "divide",
-            "args": [
-              1.0,
-              {
-                "op": "add",
-                "args": [
-                  1.0,
-                  {
-                    "op": "divide",
-                    "args": [
-                      {
-                        "ref": "L"
-                      },
-                      {
-                        "parameter": "affinities.K_iL"
-                      }
-                    ]
-                  }
-                ]
-              }
-            ]
-          }
-        },
-        {
-          "identifier": "inh_A",
-          "expression": {
-            "op": "divide",
-            "args": [
-              1.0,
-              {
-                "op": "add",
-                "args": [
-                  1.0,
-                  {
-                    "op": "divide",
-                    "args": [
-                      {
-                        "ref": "A"
-                      },
-                      {
-                        "parameter": "affinities.K_iA"
-                      }
-                    ]
-                  }
-                ]
-              }
-            ]
-          }
-        },
-        {
-          "identifier": "temp_factor",
-          "expression": {
-            "op": "exp",
-            "args": [
-              {
-                "op": "multiply",
-                "args": [
-                  {
-                    "parameter": "responses.alpha_T"
-                  },
-                  {
-                    "condition": "delta_T_K"
-                  }
-                ]
-              }
-            ]
-          }
-        },
-        {
           "identifier": "mu",
           "expression": {
             "op": "multiply",
@@ -199,36 +128,59 @@
                 "parameter": "rates.mu_max"
               },
               {
-                "ref": "temp_factor"
+                "op": "exp",
+                "args": [
+                  {
+                    "op": "multiply",
+                    "args": [
+                      {
+                        "parameter": "responses.alpha_T"
+                      },
+                      {
+                        "condition": "delta_T_K"
+                      }
+                    ]
+                  }
+                ]
               },
               {
                 "ref": "monod_S"
               },
               {
-                "ref": "inh_L"
-              },
-              {
-                "ref": "inh_A"
-              }
-            ]
-          }
-        },
-        {
-          "identifier": "starv_frac",
-          "expression": {
-            "op": "divide",
-            "args": [
-              {
-                "parameter": "affinities.K_dS"
-              },
-              {
-                "op": "add",
+                "op": "divide",
                 "args": [
                   {
-                    "parameter": "affinities.K_dS"
+                    "parameter": "affinities.K_iL"
                   },
                   {
-                    "ref": "S"
+                    "op": "add",
+                    "args": [
+                      {
+                        "parameter": "affinities.K_iL"
+                      },
+                      {
+                        "ref": "L"
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "op": "divide",
+                "args": [
+                  {
+                    "parameter": "affinities.K_iA"
+                  },
+                  {
+                    "op": "add",
+                    "args": [
+                      {
+                        "parameter": "affinities.K_iA"
+                      },
+                      {
+                        "ref": "A"
+                      }
+                    ]
                   }
                 ]
               }
@@ -250,7 +202,23 @@
                     "parameter": "rates.k_dS"
                   },
                   {
-                    "ref": "starv_frac"
+                    "op": "divide",
+                    "args": [
+                      {
+                        "parameter": "affinities.K_dS"
+                      },
+                      {
+                        "op": "add",
+                        "args": [
+                          {
+                            "parameter": "affinities.K_dS"
+                          },
+                          {
+                            "ref": "S"
+                          }
+                        ]
+                      }
+                    ]
                   }
                 ]
               }
@@ -258,31 +226,39 @@
           }
         },
         {
-          "identifier": "q_S",
+          "identifier": "q_S_Xv",
           "expression": {
-            "op": "add",
+            "op": "multiply",
             "args": [
               {
-                "op": "divide",
+                "op": "add",
                 "args": [
                   {
-                    "ref": "mu"
+                    "op": "divide",
+                    "args": [
+                      {
+                        "ref": "mu"
+                      },
+                      {
+                        "parameter": "yields.Y_XS"
+                      }
+                    ]
                   },
                   {
-                    "parameter": "yields.Y_XS"
+                    "op": "multiply",
+                    "args": [
+                      {
+                        "parameter": "maintenance.m_S"
+                      },
+                      {
+                        "ref": "monod_S"
+                      }
+                    ]
                   }
                 ]
               },
               {
-                "op": "multiply",
-                "args": [
-                  {
-                    "parameter": "maintenance.m_S"
-                  },
-                  {
-                    "ref": "monod_S"
-                  }
-                ]
+                "ref": "Xv"
               }
             ]
           }
@@ -329,15 +305,7 @@
             "op": "negate",
             "args": [
               {
-                "op": "multiply",
-                "args": [
-                  {
-                    "ref": "q_S"
-                  },
-                  {
-                    "ref": "Xv"
-                  }
-                ]
+                "ref": "q_S_Xv"
               }
             ]
           }
@@ -351,16 +319,13 @@
                 "parameter": "yields.Y_LS"
               },
               {
-                "ref": "q_S"
-              },
-              {
-                "ref": "Xv"
+                "ref": "q_S_Xv"
               }
             ]
           }
         },
         {
-          "identifier": "r_A_mmol",
+          "identifier": "r_A_g",
           "expression": {
             "op": "multiply",
             "args": [
@@ -385,17 +350,6 @@
               },
               {
                 "ref": "Xv"
-              }
-            ]
-          }
-        },
-        {
-          "identifier": "r_A_g",
-          "expression": {
-            "op": "multiply",
-            "args": [
-              {
-                "ref": "r_A_mmol"
               },
               {
                 "constant": "mw_ammonium_g_per_mmol"

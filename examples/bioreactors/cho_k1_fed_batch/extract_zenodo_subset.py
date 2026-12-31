@@ -7,19 +7,23 @@ PharmaPy environments without extra spreadsheet dependencies.
 
 The extractor:
 - verifies the archive's upstream MD5 and SHA-256 checksums before reading;
-- extracts offline cell counts, Cedex technical SEMs, and metabolite assays
-  directly from the raw ``.xlsx`` worksheets (``offline_CellAnalysis`` and
-  ``offline_MediumAnalysis``), cross-checking every numeric entry against the
-  time-axis aligned ``.csv`` files while preserving genuine ``None``/BLOD cells
-  as empty (``NaN``) instead of zero-filled ``0.0`` entries;
+- extracts offline cell counts, Countstar BioTech technical SEMs, and offline
+  metabolite assays directly from the raw ``.xlsx`` worksheets
+  (``offline_CellAnalysis`` and ``offline_MediumAnalysis``), verifying expected
+  worksheet headers (including OOXML ``inlineStr`` cells) and cross-checking
+  every numeric entry against the time-axis aligned ``.csv`` files while
+  preserving genuine ``None``/BLOD cells as empty (``NaN``) instead of
+  zero-filled ``0.0`` entries;
 - audits ``EXP012_R01``'s 19.35 h aligned-CSV gap against the continuous raw
   ``.xlsx`` feed/NaOH/volume worksheets so zero feed mass is lost;
 - aggregates cumulative feed and NaOH weights into piecewise-constant ``flow``
-  events and discrete ``sample``/bleed events with verified working-volume
-  closure against logged inline ``Liquid volume (L)``;
-- records contamination and basal-medium compatibility audits plus LF-normalized
-  SHA-256 digests in ``data/provenance.json`` and refuses to overwrite modified
-  files unless ``--write-provenance`` is explicitly requested.
+  events and discrete ``sample``/bleed events with both checkpoint-boundary and
+  full-resolution inline working-volume closure audits plus simulation-window
+  feed/NaOH mass-closure checks against logged inline ``Liquid volume (L)``;
+- records contamination, precautionary antibiotic / lower-impeller holdout
+  context, and basal-medium compatibility audits plus LF-normalized SHA-256
+  digests in ``data/provenance.json`` and refuses to overwrite modified files
+  unless ``--write-provenance`` is explicitly requested.
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ import io
 import json
 import math
 from pathlib import Path
+import statistics
 from typing import Any
 import xml.etree.ElementTree as ET
 import zipfile
@@ -58,25 +63,87 @@ UPSTREAM_ZIP_SHA256 = (
 CELLS_PER_MILLION_ML = 1.0e6  # [(cells/mL) / (10^6 cells/mL)], exact definition
 GRAMS_PER_KILOGRAM = 1000.0  # [g/kg], exact SI conversion
 MILLILITERS_PER_LITER = 1000.0  # [mL/L], exact SI conversion
+PERCENT_FACTOR = 100.0  # [%], exact fraction-to-percent conversion
 ZERO_CELSIUS_K = 273.15  # [K], exact Celsius-to-kelvin offset
+# Equipment maximum working volume [L] documented in Uhlendorff et al. (2026)
+# companion descriptor (10.20944/preprints202611.0377.v1); historical fed-batch
+# runs operate around ~0.55-0.8 L (EXP012_R02 reaches 0.80263 L at 219 h,
+# inline peak 0.80761 L; EXP010_R01 peaks at 0.86676 L prior to bleeds).
+EQUIPMENT_MAX_VESSEL_VOLUME_L = 1.0  # [L]
+# Conservative MBDoE design working-volume ceiling [L] (design assumption
+# leaving 0.20 L headspace below the 1.0 L equipment limit).
+CONSERVATIVE_DESIGN_VOLUME_L = 0.80  # [L]
 # Sartorius / Xell 4Cell Basic Feed product datasheet specifies 20.0 g/L D-glucose.
 FEED_GLUCOSE_G_L = 20.0  # [g/L]
-# Gravimetric-to-volume conversion used by the bioreactor control software when
-# integrating cumulative feed/NaOH weights into logged Liquid volume (L);
-# independently verified by <1% volume closure across all five fed-batch runs.
+# Gravimetric-to-volume conversion assumed by the bioreactor control software
+# when integrating cumulative feed/NaOH weights into logged Liquid volume (L);
+# audited by checkpoint (<1%) and full-resolution inline (<3%) volume closure.
 STOCK_DENSITY_KG_L = 1.0  # [kg/L]
 # Threshold [L] separating discrete offline samples (~5 mL) and bleeds (87-300 mL)
-# from sub-milliliter 1-min balance noise in inline Liquid volume (L).
+# from sub-milliliter 1-min balance noise in inline Liquid volume (L) (design assumption).
 VOLUME_DROP_THRESHOLD_L = 0.002  # [L]
-# Threshold [L] distinguishing large well-mixed bleed withdrawals from ~5 mL samples.
+# Threshold [L] distinguishing large well-mixed bleed withdrawals from ~5 mL samples
+# (design assumption separating ~5 mL offline draws from 87-300 mL bleeds).
 BLEED_DROP_THRESHOLD_L = 0.020  # [L]
-# Threshold [L/h] below which tiny scale-noise increments are treated as zero flow.
+# Snap window [h] (2 min, design assumption) aligning detected volume drops to
+# their corresponding offline sample timestamp for pre-event sampling alignment.
+SAMPLE_SNAP_WINDOW_H = 2.0 / 60.0  # [h]
+# Threshold [L/h] below which tiny scale-noise increments are treated as zero flow
+# (design assumption, ~0.001 mL/h).
 MIN_FLOW_RATE_L_H = 1.0e-6  # [L/h]
-# Numeric agreement tolerance for cross-checking raw .xlsx non-empty cells
-# against the time-axis aligned .csv files.
+# Numeric agreement tolerance for cross-checking raw .xlsx non-empty metabolite
+# cells against the time-axis aligned .csv files.
 XLSX_CSV_CROSSCHECK_ATOL = 1.0e-9  # [assay unit]
+# Numeric agreement tolerance [cells/mL] for raw .xlsx vs aligned .csv cell counts.
+CELL_CROSSCHECK_ATOL = 1.0e-3  # [cells/mL]
+# Floating-point tolerance [h] for comparing aligned offline/event timestamps.
+TIMESTAMP_MATCH_ATOL_H = 1.0e-9  # [h]
+# Runtime endpoint slack [h] so discrete drops occurring at runtime_h are captured.
+RUNTIME_EVENT_SLACK_H = 1.0e-6  # [h]
 # Time gap threshold [h] for auditing discontinuities in aligned inline CSVs.
 INLINE_GAP_THRESHOLD_H = 0.5  # [h]
+# Working-volume closure acceptance thresholds [%] (design assumptions):
+# checkpoint-boundary closure (< 2.0%) and full-resolution 1-min inline closure (< 3.5%).
+MAX_CHECKPOINT_VOLUME_CLOSURE_PCT = 2.0  # [%]
+MAX_FULLRES_VOLUME_CLOSURE_PCT = 3.5  # [%]
+# Simulation-window integrated vs raw cumulative balance mass-closure tolerance [g]
+# (design assumption covering sub-MIN_FLOW_RATE_L_H balance noise truncation).
+MASS_CLOSURE_ATOL_G = 0.1  # [g]
+# Maximum number of raw .xlsx vs aligned .csv discrepancy examples retained per run.
+MAX_AUDIT_DISCREPANCY_EXAMPLES = 12  # [-]
+
+# Expected worksheet column headers in the pinned Uhlendorff et al. (2026) .xlsx files.
+EXPECTED_CELL_HEADERS: tuple[str, ...] = (
+    "Time (h)",
+    "VCD Mean (cells/mL)",
+    "VCD SEM (cells/mL)",
+    "TCD Mean (cells/mL)",
+    "TCD SEM (cells/mL)",
+    "Viability Mean (%)",
+    "Viability SEM (%)",
+)
+EXPECTED_MEDIUM_HEADERS: tuple[str, ...] = (
+    "Time (h)",
+    "Glucose (g/L)",
+    "Lactate (g/L)",
+    "Ammonium (mM)",
+    "Osmolality (mOsmol/kg)",
+)
+EXPECTED_PP_HEADERS: dict[int, str] = {
+    0: "Time (h)",
+    1: "pH",
+    2: "Dissolved O2 (% air sat)",
+    3: "Temperature (°C)",
+    11: "Liquid volume (L)",
+}
+EXPECTED_FEED_HEADERS: tuple[str, ...] = (
+    "Time (h)",
+    "Cumulative feed weight (g)",
+)
+EXPECTED_NAOH_HEADERS: tuple[str, ...] = (
+    "Time (h)",
+    "Cumulative NaOH weight (g)",
+)
 
 # Clean fed-batch runs extracted into data/.
 EXTRACTED_RUNS: tuple[tuple[str, str, str], ...] = (
@@ -282,17 +349,28 @@ def _read_xlsx_sheets(
                         col_idx = _column_index_from_cell_ref(cell.attrib.get("r", "A1"))
                         max_col = max(max_col, col_idx)
                         cell_type = cell.attrib.get("t")
-                        val_elem = cell.find(f"{_MAIN_NS}v")
-                        if val_elem is None or val_elem.text is None:
-                            cell_value: Any = None
-                        elif cell_type == "s":
-                            cell_value = shared_strings[int(val_elem.text)]
-                        elif cell_type in ("str", "inlineStr"):
-                            cell_value = val_elem.text
-                        elif cell_type == "b":
-                            cell_value = bool(int(val_elem.text))
+                        if cell_type == "inlineStr":
+                            is_elem = cell.find(f"{_MAIN_NS}is")
+                            if is_elem is None:
+                                cell_value: Any = None
+                            else:
+                                text = "".join(
+                                    t_elem.text or ""
+                                    for t_elem in is_elem.iter(f"{_MAIN_NS}t")
+                                )
+                                cell_value = text if text != "" else None
                         else:
-                            cell_value = float(val_elem.text)
+                            val_elem = cell.find(f"{_MAIN_NS}v")
+                            if val_elem is None or val_elem.text is None:
+                                cell_value = None
+                            elif cell_type == "s":
+                                cell_value = shared_strings[int(val_elem.text)]
+                            elif cell_type == "str":
+                                cell_value = val_elem.text
+                            elif cell_type == "b":
+                                cell_value = bool(int(val_elem.text))
+                            else:
+                                cell_value = float(val_elem.text)
                         row_cells[col_idx] = cell_value
                     if max_col >= 0:
                         parsed_rows.append(
@@ -474,13 +552,16 @@ def _extract_single_run(
         and discrete ``sample``/bleed events, and volume-closure audit metrics.
     run_audit : dict
         Detailed audit of ``.xlsx`` vs ``.csv`` discrepancies, aligned-CSV gaps,
-        basal-medium signature, and Cedex technical SEMs.
+        basal-medium signature, Countstar BioTech technical SEMs, and both
+        checkpoint and full-resolution volume closures.
 
     Raises
     ------
     ValueError
-        If raw ``.xlsx`` non-empty offline values disagree with the aligned
-        ``.csv`` file, or if volume closure exceeds 2%.
+        If worksheet headers disagree with expected columns, raw ``.xlsx``
+        non-empty offline values disagree with the aligned ``.csv`` file,
+        working-volume closure fails, or integrated mass deviates from
+        simulation-window balance totals.
     """
     run_id = f"{exp_id}_{reactor}"
     xlsx_member = f"Individual raw data tables/{exp_id}_{mode}.xlsx"
@@ -509,6 +590,44 @@ def _extract_single_run(
     sheets = workbook_cache[xlsx_member]
     if not needed_sheets <= set(sheets):
         raise ValueError(f"{run_id}: missing worksheets {sorted(needed_sheets - set(sheets))}")
+
+    def _validate_header_prefix(
+        sheet_name: str, expected: tuple[str, ...]
+    ) -> None:
+        """Verify leading worksheet header labels match the expected schema.
+
+        Parameters
+        ----------
+        sheet_name : str
+            Worksheet name inside the workbook.
+        expected : tuple of str
+            Required leading column titles in exact positional order.
+
+        Raises
+        ------
+        ValueError
+            If the worksheet is empty or its leading headers differ from ``expected``.
+        """
+        rows = sheets[sheet_name]
+        if not rows or len(rows[0]) < len(expected):
+            raise ValueError(f"{run_id}/{sheet_name}: missing expected header row.")
+        actual = tuple(rows[0][: len(expected)])
+        if actual != expected:
+            raise ValueError(
+                f"{run_id}/{sheet_name}: unexpected headers {actual!r}; expected {expected!r}."
+            )
+
+    _validate_header_prefix(f"{reactor}_offline_CellAnalysis", EXPECTED_CELL_HEADERS)
+    _validate_header_prefix(f"{reactor}_offline_MediumAnalysis", EXPECTED_MEDIUM_HEADERS)
+    _validate_header_prefix(f"{reactor}_online_Feed", EXPECTED_FEED_HEADERS)
+    _validate_header_prefix(f"{reactor}_online_NaOH", EXPECTED_NAOH_HEADERS)
+    pp_header = sheets[f"{reactor}_inline_ProcessParameters"][0]
+    for col_idx, expected_label in EXPECTED_PP_HEADERS.items():
+        if len(pp_header) <= col_idx or pp_header[col_idx] != expected_label:
+            raise ValueError(
+                f"{run_id}/{reactor}_inline_ProcessParameters: column {col_idx} header "
+                f"{pp_header[col_idx] if len(pp_header) > col_idx else None!r} != {expected_label!r}."
+            )
 
     cell_rows = [
         row for row in sheets[f"{reactor}_offline_CellAnalysis"][1:]
@@ -542,7 +661,10 @@ def _extract_single_run(
         time_h = float(cell_row[0])  # [h]
         med_time_h = float(med_row[0])  # [h]
         aligned_time_h = float(aligned_row["Time (h)"])  # [h]
-        if abs(time_h - med_time_h) > 1.0e-9 or abs(time_h - aligned_time_h) > 1.0e-9:
+        if (
+            abs(time_h - med_time_h) > TIMESTAMP_MATCH_ATOL_H
+            or abs(time_h - aligned_time_h) > TIMESTAMP_MATCH_ATOL_H
+        ):
             raise ValueError(
                 f"{run_id}: offline timestamps disagree ({time_h}, {med_time_h}, {aligned_time_h})."
             )
@@ -556,9 +678,9 @@ def _extract_single_run(
         viab_sem_pct = float(cell_row[6])  # [%]
 
         # Cross-check cell counts against aligned CSV.
-        if abs(vcd_cells_ml - float(aligned_row["VCD Mean (cells/mL)"])) > 1.0e-3:
+        if abs(vcd_cells_ml - float(aligned_row["VCD Mean (cells/mL)"])) > CELL_CROSSCHECK_ATOL:
             raise ValueError(f"{run_id} t={time_h} h: VCD mismatch between .xlsx and .csv.")
-        if abs(tcd_cells_ml - float(aligned_row["TCD Mean (cells/mL)"])) > 1.0e-3:
+        if abs(tcd_cells_ml - float(aligned_row["TCD Mean (cells/mL)"])) > CELL_CROSSCHECK_ATOL:
             raise ValueError(f"{run_id} t={time_h} h: TCD mismatch between .xlsx and .csv.")
 
         # Extract metabolite readings from raw .xlsx, preserving empty cells as None.
@@ -657,12 +779,14 @@ def _extract_single_run(
     for idx in range(len(vol_pp) - 1):
         drop_l = vol_pp[idx] - vol_pp[idx + 1]  # [L]
         drop_time_h = t_pp[idx + 1]  # [h]
-        if drop_l > VOLUME_DROP_THRESHOLD_L and drop_time_h <= runtime_h + 1.0e-6:
-            # Snap drops within 2 minutes of an offline sample time to that exact
+        if drop_l > VOLUME_DROP_THRESHOLD_L and drop_time_h <= runtime_h + RUNTIME_EVENT_SLACK_H:
+            # Snap drops within SAMPLE_SNAP_WINDOW_H of an offline sample time to that exact
             # timestamp so pre-event sampling aligns cleanly with offline assays.
             nearest_off = min(offline_times_h, key=lambda t_ref: abs(t_ref - drop_time_h))
             snapped_time_h = (
-                nearest_off if abs(nearest_off - drop_time_h) <= (2.0 / 60.0) else drop_time_h
+                nearest_off
+                if abs(nearest_off - drop_time_h) <= SAMPLE_SNAP_WINDOW_H
+                else drop_time_h
             )  # [h]
             raw_drops.append((snapped_time_h, drop_l))
 
@@ -771,11 +895,15 @@ def _extract_single_run(
             )
             active_inlets[inlet_name] = False
 
-    # Independent working-volume closure check across all offline checkpoints.
+    # Independent working-volume closure check across both event/offline
+    # checkpoints and every logged inline Liquid volume (L) timestamp inside [0, runtime_h],
+    # plus integrated inlet mass closure against simulation-window balance totals.
     v_sim_l = vol_pp[0]  # [L]
     active_flows = {"feed": 0.0, "base": 0.0}  # [L/h]
     max_abs_err_l = 0.0  # [L]
     max_rel_err_pct = 0.0  # [%]
+    integrated_feed_l = 0.0  # [L]
+    integrated_naoh_l = 0.0  # [L]
     prev_t_h = 0.0  # [h]
     volume_checkpoints: list[dict[str, float]] = []
     # Group events by time in declared order.
@@ -783,18 +911,28 @@ def _extract_single_run(
     for ev in events:
         events_by_time.setdefault(float(ev["time"]), []).append(ev)
 
-    for ev_time_h in sorted(set(events_by_time) | {0.0, runtime_h}):
+    sorted_event_times = sorted(set(events_by_time) | {0.0, runtime_h})  # [h]
+    # Apply any t=0 flow events before building piecewise-linear volume segments.
+    post_volumes_by_time: dict[float, float] = {}  # [L]
+    volume_segments: list[tuple[float, float, float, float]] = []  # (t_a [h], t_b [h], v_start [L], rate [L/h])
+
+    for ev_time_h in sorted_event_times:
         dt_h = ev_time_h - prev_t_h  # [h]
         if dt_h > 0.0:
-            v_sim_l += (active_flows["feed"] + active_flows["base"]) * dt_h  # [L]
+            total_rate_l_h = active_flows["feed"] + active_flows["base"]  # [L/h]
+            volume_segments.append((prev_t_h, ev_time_h, v_sim_l, total_rate_l_h))
+            v_sim_l += total_rate_l_h * dt_h  # [L]
+            integrated_feed_l += active_flows["feed"] * dt_h  # [L]
+            integrated_naoh_l += active_flows["base"] * dt_h  # [L]
         for ev in events_by_time.get(ev_time_h, []):
             if ev["event_type"] == "sample":
                 v_sim_l -= float(ev["volume"]["value"])  # [L]
             elif ev["event_type"] == "flow":
                 active_flows[ev["inlet"]] = float(ev["volume_flow"]["value"])  # [L/h]
+        post_volumes_by_time[ev_time_h] = v_sim_l
         v_logged_l = _interp_scalar(ev_time_h, t_pp, vol_pp)  # [L]
         abs_err_l = abs(v_sim_l - v_logged_l)  # [L]
-        rel_err_pct = 100.0 * abs_err_l / v_logged_l  # [%]
+        rel_err_pct = PERCENT_FACTOR * abs_err_l / v_logged_l  # [%]
         max_abs_err_l = max(max_abs_err_l, abs_err_l)
         max_rel_err_pct = max(max_rel_err_pct, rel_err_pct)
         volume_checkpoints.append(
@@ -807,15 +945,73 @@ def _extract_single_run(
         )
         prev_t_h = ev_time_h
 
-    if max_rel_err_pct >= 2.0:
+    # Full-resolution inline volume closure across every logged Liquid volume (L)
+    # timestamp within [0, runtime_h].
+    fullres_points = 0  # [-]
+    fullres_max_abs_err_l = 0.0  # [L]
+    fullres_max_rel_err_pct = 0.0  # [%]
+    fullres_max_err_time_h = 0.0  # [h]
+    peak_logged_inline_l = vol_pp[0]  # [L]
+    seg_idx = 0
+    for tp_h, vp_l in zip(t_pp, vol_pp):
+        if tp_h > runtime_h + TIMESTAMP_MATCH_ATOL_H:
+            break
+        fullres_points += 1
+        peak_logged_inline_l = max(peak_logged_inline_l, vp_l)
+        while (
+            seg_idx + 1 < len(volume_segments)
+            and tp_h > volume_segments[seg_idx][1] + TIMESTAMP_MATCH_ATOL_H
+        ):
+            seg_idx += 1
+        t_start_seg, t_end_seg, v_start_seg, rate_seg = volume_segments[seg_idx]
+        if abs(tp_h - t_end_seg) <= TIMESTAMP_MATCH_ATOL_H:
+            v_eval_l = post_volumes_by_time[t_end_seg]  # [L]
+        elif abs(tp_h - t_start_seg) <= TIMESTAMP_MATCH_ATOL_H:
+            v_eval_l = post_volumes_by_time[t_start_seg]  # [L]
+        else:
+            v_eval_l = v_start_seg + rate_seg * (tp_h - t_start_seg)  # [L]
+        abs_err_l = abs(v_eval_l - vp_l)  # [L]
+        rel_err_pct = PERCENT_FACTOR * abs_err_l / vp_l  # [%]
+        if rel_err_pct > fullres_max_rel_err_pct:
+            fullres_max_rel_err_pct = rel_err_pct
+            fullres_max_abs_err_l = abs_err_l
+            fullres_max_err_time_h = tp_h
+
+    if max_rel_err_pct >= MAX_CHECKPOINT_VOLUME_CLOSURE_PCT:
         raise ValueError(
-            f"{run_id}: piecewise volume closure failed ({max_rel_err_pct:.3f}% >= 2.0%)."
+            f"{run_id}: checkpoint volume closure failed "
+            f"({max_rel_err_pct:.3f}% >= {MAX_CHECKPOINT_VOLUME_CLOSURE_PCT:.1f}%)."
+        )
+    if fullres_max_rel_err_pct >= MAX_FULLRES_VOLUME_CLOSURE_PCT:
+        raise ValueError(
+            f"{run_id}: full-resolution inline volume closure failed "
+            f"({fullres_max_rel_err_pct:.3f}% >= {MAX_FULLRES_VOLUME_CLOSURE_PCT:.1f}%)."
         )
 
-    temp_sorted = sorted(temp_pp)
-    ph_sorted = sorted(ph_pp)
-    median_temp_c = temp_sorted[len(temp_sorted) // 2]  # [degC]
-    median_ph = ph_sorted[len(ph_sorted) // 2]  # [-]
+    # Separate archive-end balance totals from simulation-window [0, runtime_h] totals
+    # and verify integrated piecewise inlet mass matches simulation-window balance mass.
+    mass_scale_g_per_l = GRAMS_PER_KILOGRAM * STOCK_DENSITY_KG_L  # [g/L]
+    archive_total_feed_g = feed_l[-1] * mass_scale_g_per_l  # [g]
+    archive_total_naoh_g = naoh_l[-1] * mass_scale_g_per_l  # [g]
+    window_total_feed_g = _interp_scalar(runtime_h, t_feed, feed_l) * mass_scale_g_per_l  # [g]
+    window_total_naoh_g = _interp_scalar(runtime_h, t_naoh, naoh_l) * mass_scale_g_per_l  # [g]
+    integrated_feed_g = integrated_feed_l * mass_scale_g_per_l  # [g]
+    integrated_naoh_g = integrated_naoh_l * mass_scale_g_per_l  # [g]
+    feed_mass_err_g = abs(integrated_feed_g - window_total_feed_g)  # [g]
+    naoh_mass_err_g = abs(integrated_naoh_g - window_total_naoh_g)  # [g]
+    if feed_mass_err_g > MASS_CLOSURE_ATOL_G:
+        raise ValueError(
+            f"{run_id}: integrated feed ({integrated_feed_g:.3f} g) deviates from "
+            f"simulation-window balance ({window_total_feed_g:.3f} g) by {feed_mass_err_g:.3f} g."
+        )
+    if naoh_mass_err_g > MASS_CLOSURE_ATOL_G:
+        raise ValueError(
+            f"{run_id}: integrated NaOH ({integrated_naoh_g:.3f} g) deviates from "
+            f"simulation-window balance ({window_total_naoh_g:.3f} g) by {naoh_mass_err_g:.3f} g."
+        )
+
+    median_temp_c = float(statistics.median(temp_pp))  # [degC]
+    median_ph = float(statistics.median(ph_pp))  # [-]
     initial_rec = curated_records[0]
 
     recipe_entry = {
@@ -843,12 +1039,27 @@ def _extract_single_run(
                 else round(float(initial_rec["ammonium_mmol_l"]), 8)
             ),
         },
-        "total_feed_g": round(feed_l[-1] * GRAMS_PER_KILOGRAM * STOCK_DENSITY_KG_L, 4),
-        "total_naoh_g": round(naoh_l[-1] * GRAMS_PER_KILOGRAM * STOCK_DENSITY_KG_L, 4),
+        "archive_total_feed_g": round(archive_total_feed_g, 4),
+        "window_total_feed_g": round(window_total_feed_g, 4),
+        "integrated_feed_g": round(integrated_feed_g, 4),
+        "feed_mass_closure_err_g": round(feed_mass_err_g, 5),
+        "archive_total_naoh_g": round(archive_total_naoh_g, 4),
+        "window_total_naoh_g": round(window_total_naoh_g, 4),
+        "integrated_naoh_g": round(integrated_naoh_g, 4),
+        "naoh_mass_closure_err_g": round(naoh_mass_err_g, 5),
         "bleed_events": bleed_events_audit,
         "volume_closure_audit": {
             "max_abs_err_ml": round(max_abs_err_l * MILLILITERS_PER_LITER, 3),
             "max_rel_err_pct": round(max_rel_err_pct, 4),
+            "checkpoint_max_abs_err_ml": round(max_abs_err_l * MILLILITERS_PER_LITER, 3),
+            "checkpoint_max_rel_err_pct": round(max_rel_err_pct, 4),
+            "full_resolution_inline_points": fullres_points,
+            "full_resolution_max_abs_err_ml": round(
+                fullres_max_abs_err_l * MILLILITERS_PER_LITER, 3
+            ),
+            "full_resolution_max_rel_err_pct": round(fullres_max_rel_err_pct, 4),
+            "full_resolution_max_err_time_h": round(fullres_max_err_time_h, 4),
+            "peak_logged_inline_volume_l": round(peak_logged_inline_l, 6),
             "final_simulated_l": round(v_sim_l, 6),
             "final_logged_l": round(
                 _interp_scalar(runtime_h, t_pp, vol_pp), 6
@@ -859,24 +1070,32 @@ def _extract_single_run(
     }
 
     inline_csv_gaps = _audit_inline_csv_gaps(archive, exp_id, mode, reactor)
-    vcd_sems = sorted(rec["vcd_sem_million_per_ml"] for rec in curated_records)
-    tcd_sems = sorted(rec["tcd_sem_million_per_ml"] for rec in curated_records)
+    vcd_sems = [rec["vcd_sem_million_per_ml"] for rec in curated_records]  # [10^6 cells/mL]
+    tcd_sems = [rec["tcd_sem_million_per_ml"] for rec in curated_records]  # [10^6 cells/mL]
     run_audit = {
         "n_offline_rows": len(curated_records),
         "runtime_h": runtime_h,
         "initial_osmolality_mosmol_kg": initial_rec["osmolality_mosmol_kg"],
         "xlsx_none_vs_csv_zero_count": len(zero_fill_discrepancies),
-        "xlsx_none_vs_csv_zero_examples": zero_fill_discrepancies[:12],
+        "xlsx_none_vs_csv_zero_examples": zero_fill_discrepancies[:MAX_AUDIT_DISCREPANCY_EXAMPLES],
         "raw_xlsx_online_feed_max_dt_h": round(feed_max_dt_h, 5),
         "raw_xlsx_online_naoh_max_dt_h": round(naoh_max_dt_h, 5),
         "aligned_inline_csv_gaps_gt_0p5h": inline_csv_gaps,
-        "cedex_vcd_sem_median_million_per_ml": round(
-            vcd_sems[len(vcd_sems) // 2], 6
+        "countstar_vcd_sem_median_million_per_ml": round(
+            float(statistics.median(vcd_sems)), 6
         ),
-        "cedex_tcd_sem_median_million_per_ml": round(
-            tcd_sems[len(tcd_sems) // 2], 6
+        "countstar_tcd_sem_median_million_per_ml": round(
+            float(statistics.median(tcd_sems)), 6
         ),
-        "volume_closure_max_rel_err_pct": round(max_rel_err_pct, 4),
+        "archive_total_feed_g": round(archive_total_feed_g, 4),
+        "window_total_feed_g": round(window_total_feed_g, 4),
+        "integrated_feed_g": round(integrated_feed_g, 4),
+        "window_total_naoh_g": round(window_total_naoh_g, 4),
+        "integrated_naoh_g": round(integrated_naoh_g, 4),
+        "peak_logged_inline_volume_l": round(peak_logged_inline_l, 6),
+        "volume_closure_checkpoint_max_rel_err_pct": round(max_rel_err_pct, 4),
+        "volume_closure_fullres_max_rel_err_pct": round(fullres_max_rel_err_pct, 4),
+        "volume_closure_fullres_inline_points": fullres_points,
         "bleed_count": len(bleed_events_audit),
     }
     return csv_bytes, recipe_entry, run_audit
@@ -1000,10 +1219,17 @@ def extract_from_archive(
             "Feed glucose concentration is 20.0 g/L per Sartorius/Xell 4Cell "
             "Basic Feed documentation. Feed and NaOH gravimetric balance logs "
             "are converted to volume at 1.000 kg/L, matching the bioreactor's "
-            "logged inline Liquid volume (L) within < 1.0% across all five runs. "
-            "NaOH is modeled as a nutrient-free dilution inlet (ionic chemistry "
-            "omitted). Offline withdrawals and EXP010 bleeds are modeled as "
-            "well-mixed discrete sample events."
+            "logged inline Liquid volume (L) within 0.05%-0.91% at offline/event "
+            "checkpoints and 1.09%-2.88% across all 1-min inline timestamps inside "
+            "[0, runtime_h]. NaOH is modeled as a nutrient-free dilution inlet "
+            "(ionic chemistry omitted). Offline withdrawals and EXP010 bleeds are "
+            "modeled as well-mixed discrete sample events. Piecewise-interval "
+            "averaging over offline sample intervals smears EXP012_R01's 1.51 g "
+            "feed step at 48.0000 h (0.00 g through 47.9917 h; 0.55% of total "
+            "feed) backward across [40.0, 48.0] h (~0.189 mL/h). Raw .xlsx "
+            "leaves t = 0 h lactate and ammonium blank (below detection/"
+            "quantification limit); ODE initial conditions assume L(0) = 0 g/L "
+            "and A(0) = 0 mmol/L."
         ),
         "runs": {},
     }
@@ -1066,6 +1292,23 @@ def extract_from_archive(
                 "mw = 1.0 g/mol in inputs/thermo.json so 1 formal g/L equals "
                 "10^6 cells/mL (10^9 cells/L)."
             ),
+            "offline_cell_counter": (
+                "Countstar BioTech automated image-based cell analyzer "
+                "(per companion descriptor 10.20944/preprints202611.0377.v1)."
+            ),
+            "vessel_volume_envelope": {
+                "equipment_max_working_volume_l": EQUIPMENT_MAX_VESSEL_VOLUME_L,
+                "historical_fed_batch_operating_envelope_l": (
+                    "~0.55-0.8 L nominal (EXP012_R02 reaches 0.80263 L logged at "
+                    "219.0 h, inline peak 0.80761 L; EXP010_R01 peaks at 0.86676 L "
+                    "prior to bleed withdrawals)."
+                ),
+                "conservative_mbdoe_design_limit_l": CONSERVATIVE_DESIGN_VOLUME_L,
+                "design_limit_note": (
+                    "0.80 L is a conservative MBDoE design assumption leaving "
+                    "0.20 L headspace below the 1.0 L equipment limit."
+                ),
+            },
             "feed_glucose_g_l": FEED_GLUCOSE_G_L,
             "feed_glucose_source": (
                 "Sartorius / Xell 4Cell Basic Feed product specification (20 g/L D-glucose)."
@@ -1074,14 +1317,28 @@ def extract_from_archive(
             "stock_density_justification": (
                 "Assumed 1.000 kg/L gravimetric-to-volume conversion matching "
                 "the bioreactor control system's inline Liquid volume (L) "
-                "integration within < 1.0% across all five fed-batch runs."
+                "integration within 0.05%-0.91% at offline/event checkpoints "
+                "and 1.09%-2.88% across all full-resolution 1-min inline "
+                "timestamps inside [0, runtime_h]."
+            ),
+            "piecewise_feed_onset_approximation": (
+                "In EXP012_R01, raw R01_online_Feed reads 0.00 g through 47.9917 h "
+                "and jumps to 1.51 g at 48.0000 h. Averaging cumulative balance "
+                "increments over the [40.0, 48.0] h offline sampling interval "
+                "distributes that 1.51 g step (0.55% of total feed) across "
+                "40.0-48.0 h (~0.189 mL/h), smearing feed onset backward by 8 h."
             ),
             "left_censoring_policy": (
-                "Raw .xlsx offline_MediumAnalysis leaves below-limit-of-detection "
-                "(BLOD) readings blank (None), whereas aligned .csv files zero-fill "
-                "those cells to 0.0. Curated CSVs preserve raw .xlsx blanks as NaN "
-                "to avoid fabricating zero-valued early Lactate/Ammonium or "
-                "left-censored post-depletion Glucose observations."
+                "Raw .xlsx offline_MediumAnalysis leaves metabolite concentrations "
+                "below the analyzer's detection/quantification limit blank (None) "
+                "without an explicitly published numeric LOD in the companion "
+                "descriptor (10.20944/preprints202611.0377.v1), whereas aligned "
+                ".csv files zero-fill those cells to 0.0. Curated CSVs preserve "
+                "raw .xlsx blanks as NaN to avoid fabricating zero-valued early "
+                "Lactate/Ammonium or left-censored post-depletion Glucose "
+                "observations. For ODE initialization at t = 0 h, blank initial "
+                "Lactate and Ammonium are explicitly assumed to be 0.0 g/L and "
+                "0.0 mmol/L."
             ),
             "unmeasured_l_glutamine": (
                 "L-glutamine is not measured in the Zenodo offline assays; "
@@ -1092,6 +1349,13 @@ def extract_from_archive(
         "run_selection": {
             "calibration_runs": ["EXP012_R01", "EXP012_R02"],
             "holdout_runs": ["EXP011_R01"],
+            "holdout_context": (
+                "EXP011_R01 is an independent, intervened out-of-campaign TCX6D "
+                "holdout: following bacterial contamination in parallel reactor "
+                "EXP011_R02, antibiotics were administered to both EXP011 reactors "
+                "as a precaution, and EXP011 also used a modified lower impeller "
+                "configuration (companion descriptor 10.20944/preprints202611.0377.v1)."
+            ),
             "extracted_non_calibration_fed_batch_runs": ["EXP010_R01", "EXP010_R02"],
             "excluded_runs": [contaminated_audit],
             "basal_medium_compatibility_audit": {
@@ -1100,7 +1364,9 @@ def extract_from_archive(
                     "initial osmolality (320-323 mOsmol/kg), early exponential "
                     "growth rate (mu_0_48 = 0.030-0.034 1/h), glycolytic lactate "
                     "yield (~0.70 g/g), and bleed-free fed-batch operation without "
-                    "post-depletion lactate re-consumption."
+                    "post-depletion lactate re-consumption. EXP011_R01 additionally "
+                    "received precautionary antibiotics after EXP011_R02 contaminated "
+                    "and used a modified lower impeller configuration."
                 ),
                 "tc42_exp010_incompatibility": (
                     "EXP010_R01 and EXP010_R02 exhibit lower initial osmolality "

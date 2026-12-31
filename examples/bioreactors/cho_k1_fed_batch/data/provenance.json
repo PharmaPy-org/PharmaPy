@@ -23,11 +23,19 @@
   },
   "unit_and_physical_assumptions": {
     "cell_bookkeeping_basis": "viable_cells and dead_cells use formal molecular weight mw = 1.0 g/mol in inputs/thermo.json so 1 formal g/L equals 10^6 cells/mL (10^9 cells/L).",
+    "offline_cell_counter": "Countstar BioTech automated image-based cell analyzer (per companion descriptor 10.20944/preprints202611.0377.v1).",
+    "vessel_volume_envelope": {
+      "equipment_max_working_volume_l": 1.0,
+      "historical_fed_batch_operating_envelope_l": "~0.55-0.8 L nominal (EXP012_R02 reaches 0.80263 L logged at 219.0 h, inline peak 0.80761 L; EXP010_R01 peaks at 0.86676 L prior to bleed withdrawals).",
+      "conservative_mbdoe_design_limit_l": 0.8,
+      "design_limit_note": "0.80 L is a conservative MBDoE design assumption leaving 0.20 L headspace below the 1.0 L equipment limit."
+    },
     "feed_glucose_g_l": 20.0,
     "feed_glucose_source": "Sartorius / Xell 4Cell Basic Feed product specification (20 g/L D-glucose).",
     "stock_density_kg_l": 1.0,
-    "stock_density_justification": "Assumed 1.000 kg/L gravimetric-to-volume conversion matching the bioreactor control system's inline Liquid volume (L) integration within < 1.0% across all five fed-batch runs.",
-    "left_censoring_policy": "Raw .xlsx offline_MediumAnalysis leaves below-limit-of-detection (BLOD) readings blank (None), whereas aligned .csv files zero-fill those cells to 0.0. Curated CSVs preserve raw .xlsx blanks as NaN to avoid fabricating zero-valued early Lactate/Ammonium or left-censored post-depletion Glucose observations.",
+    "stock_density_justification": "Assumed 1.000 kg/L gravimetric-to-volume conversion matching the bioreactor control system's inline Liquid volume (L) integration within 0.05%-0.91% at offline/event checkpoints and 1.09%-2.88% across all full-resolution 1-min inline timestamps inside [0, runtime_h].",
+    "piecewise_feed_onset_approximation": "In EXP012_R01, raw R01_online_Feed reads 0.00 g through 47.9917 h and jumps to 1.51 g at 48.0000 h. Averaging cumulative balance increments over the [40.0, 48.0] h offline sampling interval distributes that 1.51 g step (0.55% of total feed) across 40.0-48.0 h (~0.189 mL/h), smearing feed onset backward by 8 h.",
+    "left_censoring_policy": "Raw .xlsx offline_MediumAnalysis leaves metabolite concentrations below the analyzer's detection/quantification limit blank (None) without an explicitly published numeric LOD in the companion descriptor (10.20944/preprints202611.0377.v1), whereas aligned .csv files zero-fill those cells to 0.0. Curated CSVs preserve raw .xlsx blanks as NaN to avoid fabricating zero-valued early Lactate/Ammonium or left-censored post-depletion Glucose observations. For ODE initialization at t = 0 h, blank initial Lactate and Ammonium are explicitly assumed to be 0.0 g/L and 0.0 mmol/L.",
     "unmeasured_l_glutamine": "L-glutamine is not measured in the Zenodo offline assays; ammonium generation is modeled via lumped growth- and maintenance-associated kinetics."
   },
   "run_selection": {
@@ -38,6 +46,7 @@
     "holdout_runs": [
       "EXP011_R01"
     ],
+    "holdout_context": "EXP011_R01 is an independent, intervened out-of-campaign TCX6D holdout: following bacterial contamination in parallel reactor EXP011_R02, antibiotics were administered to both EXP011 reactors as a precaution, and EXP011 also used a modified lower impeller configuration (companion descriptor 10.20944/preprints202611.0377.v1).",
     "extracted_non_calibration_fed_batch_runs": [
       "EXP010_R01",
       "EXP010_R02"
@@ -54,7 +63,7 @@
       }
     ],
     "basal_medium_compatibility_audit": {
-      "tcx6d_homogeneous_fed_batch_set": "EXP011_R01, EXP012_R01, and EXP012_R02 share identical initial osmolality (320-323 mOsmol/kg), early exponential growth rate (mu_0_48 = 0.030-0.034 1/h), glycolytic lactate yield (~0.70 g/g), and bleed-free fed-batch operation without post-depletion lactate re-consumption.",
+      "tcx6d_homogeneous_fed_batch_set": "EXP011_R01, EXP012_R01, and EXP012_R02 share identical initial osmolality (320-323 mOsmol/kg), early exponential growth rate (mu_0_48 = 0.030-0.034 1/h), glycolytic lactate yield (~0.70 g/g), and bleed-free fed-batch operation without post-depletion lactate re-consumption. EXP011_R01 additionally received precautionary antibiotics after EXP011_R02 contaminated and used a modified lower impeller configuration.",
       "tc42_exp010_incompatibility": "EXP010_R01 and EXP010_R02 exhibit lower initial osmolality (298-299 mOsmol/kg, matching TC-42 batch runs EXP001-EXP007), an ~18 h initial lag (mu_0_48 = 0.013-0.017 1/h), ~2x higher biomass yield on glucose, lower lactate yield (~0.48 g/g), 817-857 g total feed, and four large bleed withdrawals (87-300 mL). Pooling EXP010 with EXP012 inflates reduced chi-square s^2 by >20x (59.3 vs 2.7). EXP010_R01/R02 are retained in data/ for recipe and bleed volume-closure verification but excluded from TCX6D kinetic calibration.",
       "batch_runs_exp001_to_exp009": "Batch runs EXP001-EXP009 exhibit post-glucose-depletion lactate re-consumption at low osmolality (~260-280 mOsmol/kg), outside the high-lactate fed-batch kinetic regime modeled here."
     }
@@ -130,9 +139,17 @@
       "raw_xlsx_online_feed_max_dt_h": 0.01667,
       "raw_xlsx_online_naoh_max_dt_h": 0.05833,
       "aligned_inline_csv_gaps_gt_0p5h": [],
-      "cedex_vcd_sem_median_million_per_ml": 0.141696,
-      "cedex_tcd_sem_median_million_per_ml": 0.173205,
-      "volume_closure_max_rel_err_pct": 0.2248,
+      "countstar_vcd_sem_median_million_per_ml": 0.141696,
+      "countstar_tcd_sem_median_million_per_ml": 0.173205,
+      "archive_total_feed_g": 857.3,
+      "window_total_feed_g": 857.27,
+      "integrated_feed_g": 857.2701,
+      "window_total_naoh_g": 65.53,
+      "integrated_naoh_g": 65.5098,
+      "peak_logged_inline_volume_l": 0.86676,
+      "volume_closure_checkpoint_max_rel_err_pct": 0.2248,
+      "volume_closure_fullres_max_rel_err_pct": 2.3079,
+      "volume_closure_fullres_inline_points": 19711,
       "bleed_count": 4
     },
     "EXP010_R02": {
@@ -199,9 +216,17 @@
       "raw_xlsx_online_feed_max_dt_h": 0.00889,
       "raw_xlsx_online_naoh_max_dt_h": 0.00861,
       "aligned_inline_csv_gaps_gt_0p5h": [],
-      "cedex_vcd_sem_median_million_per_ml": 0.145297,
-      "cedex_tcd_sem_median_million_per_ml": 0.088192,
-      "volume_closure_max_rel_err_pct": 0.2225,
+      "countstar_vcd_sem_median_million_per_ml": 0.145297,
+      "countstar_tcd_sem_median_million_per_ml": 0.088192,
+      "archive_total_feed_g": 817.44,
+      "window_total_feed_g": 817.44,
+      "integrated_feed_g": 817.44,
+      "window_total_naoh_g": 92.93,
+      "integrated_naoh_g": 92.9303,
+      "peak_logged_inline_volume_l": 0.84453,
+      "volume_closure_checkpoint_max_rel_err_pct": 0.2225,
+      "volume_closure_fullres_max_rel_err_pct": 2.8836,
+      "volume_closure_fullres_inline_points": 19711,
       "bleed_count": 4
     },
     "EXP011_R01": {
@@ -262,9 +287,17 @@
       "raw_xlsx_online_feed_max_dt_h": 0.00861,
       "raw_xlsx_online_naoh_max_dt_h": 0.05,
       "aligned_inline_csv_gaps_gt_0p5h": [],
-      "cedex_vcd_sem_median_million_per_ml": 0.040552,
-      "cedex_tcd_sem_median_million_per_ml": 0.053333,
-      "volume_closure_max_rel_err_pct": 0.91,
+      "countstar_vcd_sem_median_million_per_ml": 0.040552,
+      "countstar_tcd_sem_median_million_per_ml": 0.053333,
+      "archive_total_feed_g": 228.53,
+      "window_total_feed_g": 228.5,
+      "integrated_feed_g": 228.4997,
+      "window_total_naoh_g": 55.79,
+      "integrated_naoh_g": 55.7897,
+      "peak_logged_inline_volume_l": 0.76419,
+      "volume_closure_checkpoint_max_rel_err_pct": 0.91,
+      "volume_closure_fullres_max_rel_err_pct": 1.0919,
+      "volume_closure_fullres_inline_points": 11701,
       "bleed_count": 0
     },
     "EXP012_R01": {
@@ -404,9 +437,17 @@
           "volume_after_l": 0.79343
         }
       ],
-      "cedex_vcd_sem_median_million_per_ml": 0.071259,
-      "cedex_tcd_sem_median_million_per_ml": 0.086859,
-      "volume_closure_max_rel_err_pct": 0.2866,
+      "countstar_vcd_sem_median_million_per_ml": 0.068459,
+      "countstar_tcd_sem_median_million_per_ml": 0.082481,
+      "archive_total_feed_g": 274.4,
+      "window_total_feed_g": 274.34,
+      "integrated_feed_g": 274.3399,
+      "window_total_naoh_g": 49.06,
+      "integrated_naoh_g": 49.0502,
+      "peak_logged_inline_volume_l": 0.79868,
+      "volume_closure_checkpoint_max_rel_err_pct": 0.2866,
+      "volume_closure_fullres_max_rel_err_pct": 1.6103,
+      "volume_closure_fullres_inline_points": 13141,
       "bleed_count": 0
     },
     "EXP012_R02": {
@@ -497,9 +538,17 @@
           "volume_after_l": 0.78053
         }
       ],
-      "cedex_vcd_sem_median_million_per_ml": 0.080898,
-      "cedex_tcd_sem_median_million_per_ml": 0.121244,
-      "volume_closure_max_rel_err_pct": 0.0503,
+      "countstar_vcd_sem_median_million_per_ml": 0.075726,
+      "countstar_tcd_sem_median_million_per_ml": 0.111965,
+      "archive_total_feed_g": 281.94,
+      "window_total_feed_g": 281.88,
+      "integrated_feed_g": 281.8799,
+      "window_total_naoh_g": 50.77,
+      "integrated_naoh_g": 50.7501,
+      "peak_logged_inline_volume_l": 0.80761,
+      "volume_closure_checkpoint_max_rel_err_pct": 0.0503,
+      "volume_closure_fullres_max_rel_err_pct": 1.297,
+      "volume_closure_fullres_inline_points": 13141,
       "bleed_count": 0
     }
   },
@@ -509,8 +558,8 @@
     "EXP011_R01_offline.csv": "ccd1b1d2ec699bb28c041b83fa9ac55c0172aaaedbdeb4ae0bb8093304a44c3e",
     "EXP012_R01_offline.csv": "c3c714a89824305963c9045c22355553467cdc12850ce755abdd1fac49d06031",
     "EXP012_R02_offline.csv": "cea8a8ceb6d6cd1e8060c20baa9a2fdc34351b8d3c8c6a1aae450f4cb156c23d",
-    "recipes_extracted.json": "9d353303f959fefae95581253ed3ca346912c34a09488b137066a42c72e3e97b",
+    "recipes_extracted.json": "7907da753e3e59a276c5bd1be3173247521a2203354b53bc6a87eebfdfbea47c",
     "observations_declaration.json": "0bfbbd8668d16f01d5c52381eaa60a5c8bdb36f02fa6581d8b068836213b32f5",
-    "ATTRIBUTION.md": "dd331fb126a456874a9d9fa1ab157f6935fe24dbd5524b7a459ac782bd7eb97f"
+    "ATTRIBUTION.md": "f791b758db3462a3fa610e4c214232a1ebf6e5afb3a0e9da69c1441044b6c486"
   }
 }
