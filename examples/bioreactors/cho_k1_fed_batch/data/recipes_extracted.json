@@ -1,0 +1,4172 @@
+{
+  "schema_version": 1,
+  "feed_glucose_g_l": 20.0,
+  "stock_density_kg_l": 1.0,
+  "assumptions": "Feed glucose concentration is 20.0 g/L per Sartorius/Xell 4Cell Basic Feed documentation. Feed and NaOH gravimetric balance logs are converted to volume at 1.000 kg/L, matching the bioreactor's logged inline Liquid volume (L) within < 1.0% across all five runs. NaOH is modeled as a nutrient-free dilution inlet (ionic chemistry omitted). Offline withdrawals and EXP010 bleeds are modeled as well-mixed discrete sample events.",
+  "runs": {
+    "EXP010_R01": {
+      "run_id": "EXP010_R01",
+      "experiment": "EXP010",
+      "reactor": "R01",
+      "mode": "fed-batch",
+      "initial_volume_l": 0.545,
+      "runtime_h": 328.5,
+      "median_temperature_k": 310.138,
+      "median_ph": 6.98,
+      "initial_osmolality_mosmol_kg": 299.0,
+      "initial_concentrations": {
+        "viable_cells_million_per_ml": 0.408,
+        "dead_cells_million_per_ml": 0.098,
+        "glucose_g_l": 7.1035,
+        "lactate_g_l": 0.0,
+        "ammonium_mmol_l": 0.0
+      },
+      "total_feed_g": 857.3,
+      "total_naoh_g": 65.53,
+      "bleed_events": [
+        {
+          "time_h": 140.0,
+          "volume_ml": 299.73
+        },
+        {
+          "time_h": 169.0,
+          "volume_ml": 185.85
+        },
+        {
+          "time_h": 193.5,
+          "volume_ml": 157.91
+        },
+        {
+          "time_h": 242.0,
+          "volume_ml": 86.92
+        }
+      ],
+      "volume_closure_audit": {
+        "max_abs_err_ml": 1.38,
+        "max_rel_err_pct": 0.2248,
+        "final_simulated_l": 0.64816,
+        "final_logged_l": 0.64678,
+        "checkpoints": [
+          {
+            "time_h": 0.0,
+            "simulated_post_l": 0.545,
+            "logged_inline_l": 0.545,
+            "rel_err_pct": 0.0
+          },
+          {
+            "time_h": 17.5,
+            "simulated_post_l": 0.54,
+            "logged_inline_l": 0.53993,
+            "rel_err_pct": 0.013
+          },
+          {
+            "time_h": 25.0,
+            "simulated_post_l": 0.535,
+            "logged_inline_l": 0.53458,
+            "rel_err_pct": 0.0786
+          },
+          {
+            "time_h": 41.0,
+            "simulated_post_l": 0.53,
+            "logged_inline_l": 0.52961,
+            "rel_err_pct": 0.0736
+          },
+          {
+            "time_h": 48.0,
+            "simulated_post_l": 0.525,
+            "logged_inline_l": 0.52464,
+            "rel_err_pct": 0.0686
+          },
+          {
+            "time_h": 65.5,
+            "simulated_post_l": 0.52122,
+            "logged_inline_l": 0.52064,
+            "rel_err_pct": 0.1114
+          },
+          {
+            "time_h": 73.0,
+            "simulated_post_l": 0.524739,
+            "logged_inline_l": 0.52417,
+            "rel_err_pct": 0.1086
+          },
+          {
+            "time_h": 88.5,
+            "simulated_post_l": 0.550083,
+            "logged_inline_l": 0.54998,
+            "rel_err_pct": 0.0188
+          },
+          {
+            "time_h": 95.0,
+            "simulated_post_l": 0.564086,
+            "logged_inline_l": 0.56393,
+            "rel_err_pct": 0.0277
+          },
+          {
+            "time_h": 117.0,
+            "simulated_post_l": 0.665698,
+            "logged_inline_l": 0.6654,
+            "rel_err_pct": 0.0448
+          },
+          {
+            "time_h": 140.0,
+            "simulated_post_l": 0.567617,
+            "logged_inline_l": 0.56703,
+            "rel_err_pct": 0.1034
+          },
+          {
+            "time_h": 160.5,
+            "simulated_post_l": 0.686221,
+            "logged_inline_l": 0.68549,
+            "rel_err_pct": 0.1066
+          },
+          {
+            "time_h": 169.0,
+            "simulated_post_l": 0.569574,
+            "logged_inline_l": 0.56872,
+            "rel_err_pct": 0.1501
+          },
+          {
+            "time_h": 185.5,
+            "simulated_post_l": 0.684063,
+            "logged_inline_l": 0.68305,
+            "rel_err_pct": 0.1484
+          },
+          {
+            "time_h": 193.5,
+            "simulated_post_l": 0.56972,
+            "logged_inline_l": 0.56864,
+            "rel_err_pct": 0.1899
+          },
+          {
+            "time_h": 209.0,
+            "simulated_post_l": 0.599917,
+            "logged_inline_l": 0.5988,
+            "rel_err_pct": 0.1866
+          },
+          {
+            "time_h": 217.5,
+            "simulated_post_l": 0.615911,
+            "logged_inline_l": 0.61478,
+            "rel_err_pct": 0.1839
+          },
+          {
+            "time_h": 233.5,
+            "simulated_post_l": 0.640403,
+            "logged_inline_l": 0.63921,
+            "rel_err_pct": 0.1867
+          },
+          {
+            "time_h": 242.0,
+            "simulated_post_l": 0.57074,
+            "logged_inline_l": 0.56946,
+            "rel_err_pct": 0.2248
+          },
+          {
+            "time_h": 257.5,
+            "simulated_post_l": 0.589536,
+            "logged_inline_l": 0.58824,
+            "rel_err_pct": 0.2203
+          },
+          {
+            "time_h": 285.5,
+            "simulated_post_l": 0.624146,
+            "logged_inline_l": 0.62284,
+            "rel_err_pct": 0.2097
+          },
+          {
+            "time_h": 312.5,
+            "simulated_post_l": 0.64417,
+            "logged_inline_l": 0.64281,
+            "rel_err_pct": 0.2115
+          },
+          {
+            "time_h": 328.5,
+            "simulated_post_l": 0.64816,
+            "logged_inline_l": 0.64678,
+            "rel_err_pct": 0.2133
+          }
+        ]
+      },
+      "events": [
+        {
+          "time": 17.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.005
+          }
+        },
+        {
+          "time": 25.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.005
+          }
+        },
+        {
+          "time": 41.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.005
+          }
+        },
+        {
+          "time": 48.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.005
+          }
+        },
+        {
+          "time": 48.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 6.857e-05
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 65.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00498
+          }
+        },
+        {
+          "time": 65.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00113458
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 73.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00499
+          }
+        },
+        {
+          "time": 73.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00193768
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 73.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 1.548e-05
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 88.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00493
+          }
+        },
+        {
+          "time": 88.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00269805
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 88.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00021626
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 95.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00494
+          }
+        },
+        {
+          "time": 95.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00448215
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 95.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00035747
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 117.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00486
+          }
+        },
+        {
+          "time": 117.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0081569
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 117.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00061043
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 140.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.29973
+          }
+        },
+        {
+          "time": 140.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0055268
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 140.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00049585
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 160.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00486
+          }
+        },
+        {
+          "time": 160.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00753388
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 160.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00060765
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 169.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.18585
+          }
+        },
+        {
+          "time": 169.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00673572
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 169.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00049758
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 185.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00486
+          }
+        },
+        {
+          "time": 185.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00502708
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 185.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00041875
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 193.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.15791
+          }
+        },
+        {
+          "time": 193.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00182951
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 193.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00043935
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 209.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00497
+          }
+        },
+        {
+          "time": 209.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00204031
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 209.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00042714
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 217.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00498
+          }
+        },
+        {
+          "time": 217.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00175021
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 217.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 8.996e-05
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 233.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00495
+          }
+        },
+        {
+          "time": 233.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00202784
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 233.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 2.35e-06
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 242.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.08692
+          }
+        },
+        {
+          "time": 242.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00153458
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 242.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0
+          }
+        },
+        {
+          "time": 257.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00499
+          }
+        },
+        {
+          "time": 257.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00134893
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 257.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 6.464e-05
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 285.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00497
+          }
+        },
+        {
+          "time": 285.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00088533
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 285.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 3.926e-05
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 312.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00494
+          }
+        },
+        {
+          "time": 312.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0005425
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 312.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 1.875e-05
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 328.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00499
+          }
+        },
+        {
+          "time": 328.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0
+          }
+        },
+        {
+          "time": 328.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0
+          }
+        }
+      ]
+    },
+    "EXP010_R02": {
+      "run_id": "EXP010_R02",
+      "experiment": "EXP010",
+      "reactor": "R02",
+      "mode": "fed-batch",
+      "initial_volume_l": 0.545,
+      "runtime_h": 328.5,
+      "median_temperature_k": 310.142,
+      "median_ph": 6.98,
+      "initial_osmolality_mosmol_kg": 298.0,
+      "initial_concentrations": {
+        "viable_cells_million_per_ml": 0.483,
+        "dead_cells_million_per_ml": 0.09266667,
+        "glucose_g_l": 6.8375,
+        "lactate_g_l": 0.0,
+        "ammonium_mmol_l": 0.0
+      },
+      "total_feed_g": 817.44,
+      "total_naoh_g": 92.93,
+      "bleed_events": [
+        {
+          "time_h": 140.0,
+          "volume_ml": 288.78
+        },
+        {
+          "time_h": 169.0,
+          "volume_ml": 181.83
+        },
+        {
+          "time_h": 193.5,
+          "volume_ml": 162.9
+        },
+        {
+          "time_h": 242.0,
+          "volume_ml": 95.96
+        }
+      ],
+      "volume_closure_audit": {
+        "max_abs_err_ml": 1.207,
+        "max_rel_err_pct": 0.2225,
+        "final_simulated_l": 0.63655,
+        "final_logged_l": 0.63536,
+        "checkpoints": [
+          {
+            "time_h": 0.0,
+            "simulated_post_l": 0.545,
+            "logged_inline_l": 0.545,
+            "rel_err_pct": 0.0
+          },
+          {
+            "time_h": 17.5,
+            "simulated_post_l": 0.5407,
+            "logged_inline_l": 0.5407,
+            "rel_err_pct": 0.0
+          },
+          {
+            "time_h": 25.0,
+            "simulated_post_l": 0.53911,
+            "logged_inline_l": 0.53803,
+            "rel_err_pct": 0.2007
+          },
+          {
+            "time_h": 41.0,
+            "simulated_post_l": 0.5341,
+            "logged_inline_l": 0.53305,
+            "rel_err_pct": 0.197
+          },
+          {
+            "time_h": 48.0,
+            "simulated_post_l": 0.5291,
+            "logged_inline_l": 0.52808,
+            "rel_err_pct": 0.1932
+          },
+          {
+            "time_h": 65.5,
+            "simulated_post_l": 0.52411,
+            "logged_inline_l": 0.52305,
+            "rel_err_pct": 0.2027
+          },
+          {
+            "time_h": 73.0,
+            "simulated_post_l": 0.5226,
+            "logged_inline_l": 0.52149,
+            "rel_err_pct": 0.2129
+          },
+          {
+            "time_h": 88.5,
+            "simulated_post_l": 0.543557,
+            "logged_inline_l": 0.54235,
+            "rel_err_pct": 0.2225
+          },
+          {
+            "time_h": 95.0,
+            "simulated_post_l": 0.553551,
+            "logged_inline_l": 0.5532,
+            "rel_err_pct": 0.0635
+          },
+          {
+            "time_h": 117.0,
+            "simulated_post_l": 0.637738,
+            "logged_inline_l": 0.63752,
+            "rel_err_pct": 0.0342
+          },
+          {
+            "time_h": 140.0,
+            "simulated_post_l": 0.556209,
+            "logged_inline_l": 0.55575,
+            "rel_err_pct": 0.0826
+          },
+          {
+            "time_h": 160.5,
+            "simulated_post_l": 0.672815,
+            "logged_inline_l": 0.67223,
+            "rel_err_pct": 0.0871
+          },
+          {
+            "time_h": 169.0,
+            "simulated_post_l": 0.556918,
+            "logged_inline_l": 0.5562,
+            "rel_err_pct": 0.1291
+          },
+          {
+            "time_h": 185.5,
+            "simulated_post_l": 0.672706,
+            "logged_inline_l": 0.67183,
+            "rel_err_pct": 0.1304
+          },
+          {
+            "time_h": 193.5,
+            "simulated_post_l": 0.5577,
+            "logged_inline_l": 0.55676,
+            "rel_err_pct": 0.1688
+          },
+          {
+            "time_h": 209.0,
+            "simulated_post_l": 0.590934,
+            "logged_inline_l": 0.58994,
+            "rel_err_pct": 0.1684
+          },
+          {
+            "time_h": 217.5,
+            "simulated_post_l": 0.60848,
+            "logged_inline_l": 0.60745,
+            "rel_err_pct": 0.1695
+          },
+          {
+            "time_h": 233.5,
+            "simulated_post_l": 0.640277,
+            "logged_inline_l": 0.6392,
+            "rel_err_pct": 0.1684
+          },
+          {
+            "time_h": 242.0,
+            "simulated_post_l": 0.55936,
+            "logged_inline_l": 0.55823,
+            "rel_err_pct": 0.2024
+          },
+          {
+            "time_h": 257.5,
+            "simulated_post_l": 0.57889,
+            "logged_inline_l": 0.57776,
+            "rel_err_pct": 0.1956
+          },
+          {
+            "time_h": 285.5,
+            "simulated_post_l": 0.613984,
+            "logged_inline_l": 0.61283,
+            "rel_err_pct": 0.1883
+          },
+          {
+            "time_h": 312.5,
+            "simulated_post_l": 0.63359,
+            "logged_inline_l": 0.63241,
+            "rel_err_pct": 0.1866
+          },
+          {
+            "time_h": 328.5,
+            "simulated_post_l": 0.63655,
+            "logged_inline_l": 0.63536,
+            "rel_err_pct": 0.1873
+          }
+        ]
+      },
+      "events": [
+        {
+          "time": 0.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 4e-05
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 17.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.005
+          }
+        },
+        {
+          "time": 17.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00045467
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 25.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.005
+          }
+        },
+        {
+          "time": 25.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0
+          }
+        },
+        {
+          "time": 41.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00501
+          }
+        },
+        {
+          "time": 48.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.005
+          }
+        },
+        {
+          "time": 65.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00499
+          }
+        },
+        {
+          "time": 65.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.000464
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 73.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00499
+          }
+        },
+        {
+          "time": 73.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00167204
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 88.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00496
+          }
+        },
+        {
+          "time": 88.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00229764
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 95.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00494
+          }
+        },
+        {
+          "time": 95.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00374621
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 95.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00030318
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 117.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.0049
+          }
+        },
+        {
+          "time": 117.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00818197
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 117.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00082896
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 140.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.28878
+          }
+        },
+        {
+          "time": 140.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00544647
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 140.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00048016
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 160.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00489
+          }
+        },
+        {
+          "time": 160.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00684941
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 160.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00090737
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 169.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.18183
+          }
+        },
+        {
+          "time": 169.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00656246
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 169.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00075018
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 185.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00487
+          }
+        },
+        {
+          "time": 185.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00488917
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 185.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0010975
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 193.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.1629
+          }
+        },
+        {
+          "time": 193.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00202153
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 193.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00044194
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 209.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00495
+          }
+        },
+        {
+          "time": 209.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00207486
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 209.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00057412
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 217.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00497
+          }
+        },
+        {
+          "time": 217.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00186917
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 217.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00042875
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 233.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00497
+          }
+        },
+        {
+          "time": 233.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0017651
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 233.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 4.71e-06
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 242.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.09596
+          }
+        },
+        {
+          "time": 242.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0015271
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 242.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 5.355e-05
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 257.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00497
+          }
+        },
+        {
+          "time": 257.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00133264
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 257.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 9.857e-05
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 285.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00498
+          }
+        },
+        {
+          "time": 285.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00084541
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 285.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 6.519e-05
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 312.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00498
+          }
+        },
+        {
+          "time": 312.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00047188
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 312.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 2.438e-05
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 328.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00498
+          }
+        },
+        {
+          "time": 328.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0
+          }
+        },
+        {
+          "time": 328.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0
+          }
+        }
+      ]
+    },
+    "EXP011_R01": {
+      "run_id": "EXP011_R01",
+      "experiment": "EXP011",
+      "reactor": "R01",
+      "mode": "fed-batch",
+      "initial_volume_l": 0.545,
+      "runtime_h": 195.0,
+      "median_temperature_k": 310.144,
+      "median_ph": 6.978,
+      "initial_osmolality_mosmol_kg": 320.0,
+      "initial_concentrations": {
+        "viable_cells_million_per_ml": 0.36233333,
+        "dead_cells_million_per_ml": 0.07966667,
+        "glucose_g_l": 7.383,
+        "lactate_g_l": 0.0,
+        "ammonium_mmol_l": 0.0
+      },
+      "total_feed_g": 228.53,
+      "total_naoh_g": 55.79,
+      "bleed_events": [],
+      "volume_closure_audit": {
+        "max_abs_err_ml": 4.925,
+        "max_rel_err_pct": 0.91,
+        "final_simulated_l": 0.749589,
+        "final_logged_l": 0.75425,
+        "checkpoints": [
+          {
+            "time_h": 0.0,
+            "simulated_post_l": 0.545,
+            "logged_inline_l": 0.545,
+            "rel_err_pct": 0.0
+          },
+          {
+            "time_h": 3.0,
+            "simulated_post_l": 0.54001,
+            "logged_inline_l": 0.53998,
+            "rel_err_pct": 0.0056
+          },
+          {
+            "time_h": 18.5,
+            "simulated_post_l": 0.53502,
+            "logged_inline_l": 0.53497,
+            "rel_err_pct": 0.0093
+          },
+          {
+            "time_h": 27.0,
+            "simulated_post_l": 0.53002,
+            "logged_inline_l": 0.52999,
+            "rel_err_pct": 0.0057
+          },
+          {
+            "time_h": 42.5,
+            "simulated_post_l": 0.52502,
+            "logged_inline_l": 0.52497,
+            "rel_err_pct": 0.0095
+          },
+          {
+            "time_h": 48.0,
+            "simulated_post_l": 0.52002,
+            "logged_inline_l": 0.51999,
+            "rel_err_pct": 0.0058
+          },
+          {
+            "time_h": 51.0,
+            "simulated_post_l": 0.51543,
+            "logged_inline_l": 0.51537,
+            "rel_err_pct": 0.0116
+          },
+          {
+            "time_h": 67.0,
+            "simulated_post_l": 0.536275,
+            "logged_inline_l": 0.5412,
+            "rel_err_pct": 0.91
+          },
+          {
+            "time_h": 73.5,
+            "simulated_post_l": 0.548078,
+            "logged_inline_l": 0.55296,
+            "rel_err_pct": 0.8829
+          },
+          {
+            "time_h": 90.5,
+            "simulated_post_l": 0.606361,
+            "logged_inline_l": 0.61118,
+            "rel_err_pct": 0.7885
+          },
+          {
+            "time_h": 95.0,
+            "simulated_post_l": 0.615941,
+            "logged_inline_l": 0.62073,
+            "rel_err_pct": 0.7715
+          },
+          {
+            "time_h": 125.0,
+            "simulated_post_l": 0.72946,
+            "logged_inline_l": 0.73413,
+            "rel_err_pct": 0.6361
+          },
+          {
+            "time_h": 148.5,
+            "simulated_post_l": 0.750769,
+            "logged_inline_l": 0.75545,
+            "rel_err_pct": 0.6196
+          },
+          {
+            "time_h": 162.5,
+            "simulated_post_l": 0.754555,
+            "logged_inline_l": 0.75921,
+            "rel_err_pct": 0.6132
+          },
+          {
+            "time_h": 171.0,
+            "simulated_post_l": 0.753213,
+            "logged_inline_l": 0.75787,
+            "rel_err_pct": 0.6144
+          },
+          {
+            "time_h": 186.0,
+            "simulated_post_l": 0.752969,
+            "logged_inline_l": 0.75761,
+            "rel_err_pct": 0.6125
+          },
+          {
+            "time_h": 195.0,
+            "simulated_post_l": 0.749589,
+            "logged_inline_l": 0.75425,
+            "rel_err_pct": 0.6179
+          }
+        ]
+      },
+      "events": [
+        {
+          "time": 0.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 3.33e-06
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 3.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.005
+          }
+        },
+        {
+          "time": 3.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0
+          }
+        },
+        {
+          "time": 18.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00499
+          }
+        },
+        {
+          "time": 27.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.005
+          }
+        },
+        {
+          "time": 42.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.005
+          }
+        },
+        {
+          "time": 48.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.005
+          }
+        },
+        {
+          "time": 48.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00012667
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 48.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 6.67e-06
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 51.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00499
+          }
+        },
+        {
+          "time": 51.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00140094
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 51.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00021062
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 67.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00494
+          }
+        },
+        {
+          "time": 67.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00208815
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 67.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00049231
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 73.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00497
+          }
+        },
+        {
+          "time": 73.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00304647
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 73.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00067194
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 90.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00493
+          }
+        },
+        {
+          "time": 90.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00236067
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 90.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00087044
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 95.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00496
+          }
+        },
+        {
+          "time": 95.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00317432
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 95.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00077333
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 125.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00491
+          }
+        },
+        {
+          "time": 125.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00081018
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 125.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00030891
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 148.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00499
+          }
+        },
+        {
+          "time": 148.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00053395
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 148.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 9.218e-05
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 162.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00498
+          }
+        },
+        {
+          "time": 162.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00035102
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 162.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 7.939e-05
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 171.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.005
+          }
+        },
+        {
+          "time": 171.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00025273
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 171.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 6.501e-05
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 186.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00501
+          }
+        },
+        {
+          "time": 186.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00013333
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 186.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 5e-05
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 195.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00503
+          }
+        },
+        {
+          "time": 195.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0
+          }
+        },
+        {
+          "time": 195.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0
+          }
+        }
+      ]
+    },
+    "EXP012_R01": {
+      "run_id": "EXP012_R01",
+      "experiment": "EXP012",
+      "reactor": "R01",
+      "mode": "fed-batch",
+      "initial_volume_l": 0.545,
+      "runtime_h": 219.0,
+      "median_temperature_k": 310.133,
+      "median_ph": 7.012,
+      "initial_osmolality_mosmol_kg": 323.0,
+      "initial_concentrations": {
+        "viable_cells_million_per_ml": 0.40566667,
+        "dead_cells_million_per_ml": 0.05433333,
+        "glucose_g_l": 6.9665,
+        "lactate_g_l": 0.0,
+        "ammonium_mmol_l": 0.0
+      },
+      "total_feed_g": 274.4,
+      "total_naoh_g": 49.06,
+      "bleed_events": [],
+      "volume_closure_audit": {
+        "max_abs_err_ml": 2.01,
+        "max_rel_err_pct": 0.2866,
+        "final_simulated_l": 0.79534,
+        "final_logged_l": 0.79338,
+        "checkpoints": [
+          {
+            "time_h": 0.0,
+            "simulated_post_l": 0.545,
+            "logged_inline_l": 0.545,
+            "rel_err_pct": 0.0
+          },
+          {
+            "time_h": 16.0,
+            "simulated_post_l": 0.54008,
+            "logged_inline_l": 0.54008,
+            "rel_err_pct": 0.0
+          },
+          {
+            "time_h": 24.5,
+            "simulated_post_l": 0.53512,
+            "logged_inline_l": 0.53509,
+            "rel_err_pct": 0.0056
+          },
+          {
+            "time_h": 40.0,
+            "simulated_post_l": 0.53012,
+            "logged_inline_l": 0.53007,
+            "rel_err_pct": 0.0094
+          },
+          {
+            "time_h": 48.0,
+            "simulated_post_l": 0.52845,
+            "logged_inline_l": 0.52694,
+            "rel_err_pct": 0.2866
+          },
+          {
+            "time_h": 73.0,
+            "simulated_post_l": 0.586188,
+            "logged_inline_l": 0.58458,
+            "rel_err_pct": 0.2751
+          },
+          {
+            "time_h": 91.0,
+            "simulated_post_l": 0.66573,
+            "logged_inline_l": 0.664,
+            "rel_err_pct": 0.2605
+          },
+          {
+            "time_h": 111.5,
+            "simulated_post_l": 0.758666,
+            "logged_inline_l": 0.75681,
+            "rel_err_pct": 0.2452
+          },
+          {
+            "time_h": 120.0,
+            "simulated_post_l": 0.76983,
+            "logged_inline_l": 0.76797,
+            "rel_err_pct": 0.2422
+          },
+          {
+            "time_h": 136.0,
+            "simulated_post_l": 0.7813,
+            "logged_inline_l": 0.77942,
+            "rel_err_pct": 0.2412
+          },
+          {
+            "time_h": 144.0,
+            "simulated_post_l": 0.78366,
+            "logged_inline_l": 0.78174,
+            "rel_err_pct": 0.2456
+          },
+          {
+            "time_h": 160.0,
+            "simulated_post_l": 0.791727,
+            "logged_inline_l": 0.78979,
+            "rel_err_pct": 0.2452
+          },
+          {
+            "time_h": 167.0,
+            "simulated_post_l": 0.79124,
+            "logged_inline_l": 0.78933,
+            "rel_err_pct": 0.242
+          },
+          {
+            "time_h": 184.0,
+            "simulated_post_l": 0.79569,
+            "logged_inline_l": 0.79368,
+            "rel_err_pct": 0.2532
+          },
+          {
+            "time_h": 192.0,
+            "simulated_post_l": 0.79389,
+            "logged_inline_l": 0.7919,
+            "rel_err_pct": 0.2513
+          },
+          {
+            "time_h": 219.0,
+            "simulated_post_l": 0.79534,
+            "logged_inline_l": 0.79338,
+            "rel_err_pct": 0.247
+          }
+        ]
+      },
+      "events": [
+        {
+          "time": 0.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 5e-06
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 16.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.005
+          }
+        },
+        {
+          "time": 16.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 4.71e-06
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 24.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.005
+          }
+        },
+        {
+          "time": 24.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0
+          }
+        },
+        {
+          "time": 40.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.005
+          }
+        },
+        {
+          "time": 40.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00018875
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 40.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 3.75e-05
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 48.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00348
+          }
+        },
+        {
+          "time": 48.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00202192
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 48.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0004848
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 73.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00493
+          }
+        },
+        {
+          "time": 73.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00394344
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 73.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00074556
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 91.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00486
+          }
+        },
+        {
+          "time": 91.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.003864
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 91.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00090798
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 111.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00489
+          }
+        },
+        {
+          "time": 111.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00139275
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 111.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00050663
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 120.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00498
+          }
+        },
+        {
+          "time": 120.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0010281
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 120.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0
+          }
+        },
+        {
+          "time": 136.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00498
+          }
+        },
+        {
+          "time": 136.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0009175
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 144.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00498
+          }
+        },
+        {
+          "time": 144.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00081542
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 160.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00498
+          }
+        },
+        {
+          "time": 160.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00064481
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 167.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.005
+          }
+        },
+        {
+          "time": 167.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00055586
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 184.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.005
+          }
+        },
+        {
+          "time": 184.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00039875
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 192.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00499
+          }
+        },
+        {
+          "time": 192.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00023185
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 192.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 6.3e-06
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 219.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00498
+          }
+        },
+        {
+          "time": 219.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0
+          }
+        },
+        {
+          "time": 219.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0
+          }
+        }
+      ]
+    },
+    "EXP012_R02": {
+      "run_id": "EXP012_R02",
+      "experiment": "EXP012",
+      "reactor": "R02",
+      "mode": "fed-batch",
+      "initial_volume_l": 0.545,
+      "runtime_h": 219.0,
+      "median_temperature_k": 310.137,
+      "median_ph": 6.982,
+      "initial_osmolality_mosmol_kg": 322.0,
+      "initial_concentrations": {
+        "viable_cells_million_per_ml": 0.376,
+        "dead_cells_million_per_ml": 0.049,
+        "glucose_g_l": 6.6085,
+        "lactate_g_l": 0.0,
+        "ammonium_mmol_l": 0.0
+      },
+      "total_feed_g": 281.94,
+      "total_naoh_g": 50.78,
+      "bleed_events": [],
+      "volume_closure_audit": {
+        "max_abs_err_ml": 0.4,
+        "max_rel_err_pct": 0.0503,
+        "final_simulated_l": 0.80302,
+        "final_logged_l": 0.80263,
+        "checkpoints": [
+          {
+            "time_h": 0.0,
+            "simulated_post_l": 0.545,
+            "logged_inline_l": 0.545,
+            "rel_err_pct": 0.0
+          },
+          {
+            "time_h": 16.0,
+            "simulated_post_l": 0.54008,
+            "logged_inline_l": 0.54007,
+            "rel_err_pct": 0.0019
+          },
+          {
+            "time_h": 24.5,
+            "simulated_post_l": 0.53512,
+            "logged_inline_l": 0.53508,
+            "rel_err_pct": 0.0075
+          },
+          {
+            "time_h": 40.0,
+            "simulated_post_l": 0.53012,
+            "logged_inline_l": 0.53004,
+            "rel_err_pct": 0.0151
+          },
+          {
+            "time_h": 48.0,
+            "simulated_post_l": 0.5254,
+            "logged_inline_l": 0.5254,
+            "rel_err_pct": 0.0
+          },
+          {
+            "time_h": 73.0,
+            "simulated_post_l": 0.57734,
+            "logged_inline_l": 0.57729,
+            "rel_err_pct": 0.0086
+          },
+          {
+            "time_h": 91.0,
+            "simulated_post_l": 0.662165,
+            "logged_inline_l": 0.662,
+            "rel_err_pct": 0.0249
+          },
+          {
+            "time_h": 111.5,
+            "simulated_post_l": 0.747458,
+            "logged_inline_l": 0.7472,
+            "rel_err_pct": 0.0345
+          },
+          {
+            "time_h": 120.0,
+            "simulated_post_l": 0.766872,
+            "logged_inline_l": 0.76657,
+            "rel_err_pct": 0.0394
+          },
+          {
+            "time_h": 136.0,
+            "simulated_post_l": 0.78071,
+            "logged_inline_l": 0.78034,
+            "rel_err_pct": 0.0474
+          },
+          {
+            "time_h": 144.0,
+            "simulated_post_l": 0.783331,
+            "logged_inline_l": 0.78295,
+            "rel_err_pct": 0.0486
+          },
+          {
+            "time_h": 160.0,
+            "simulated_post_l": 0.79171,
+            "logged_inline_l": 0.79132,
+            "rel_err_pct": 0.0493
+          },
+          {
+            "time_h": 167.0,
+            "simulated_post_l": 0.791492,
+            "logged_inline_l": 0.7911,
+            "rel_err_pct": 0.0495
+          },
+          {
+            "time_h": 184.0,
+            "simulated_post_l": 0.797794,
+            "logged_inline_l": 0.7974,
+            "rel_err_pct": 0.0495
+          },
+          {
+            "time_h": 192.0,
+            "simulated_post_l": 0.79629,
+            "logged_inline_l": 0.79589,
+            "rel_err_pct": 0.0503
+          },
+          {
+            "time_h": 219.0,
+            "simulated_post_l": 0.80302,
+            "logged_inline_l": 0.80263,
+            "rel_err_pct": 0.0486
+          }
+        ]
+      },
+      "events": [
+        {
+          "time": 0.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 5.63e-06
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 16.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00501
+          }
+        },
+        {
+          "time": 16.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 3.53e-06
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 24.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00499
+          }
+        },
+        {
+          "time": 24.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0
+          }
+        },
+        {
+          "time": 40.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.005
+          }
+        },
+        {
+          "time": 40.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 3.5e-05
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 48.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.005
+          }
+        },
+        {
+          "time": 48.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0017776
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 48.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00049839
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 73.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00496
+          }
+        },
+        {
+          "time": 73.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00417361
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 73.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00081057
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 91.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00489
+          }
+        },
+        {
+          "time": 91.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0035019
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 91.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00089823
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 111.5,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00491
+          }
+        },
+        {
+          "time": 111.5,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00251506
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 111.5,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00035016
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 120.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00494
+          }
+        },
+        {
+          "time": 120.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00116863
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 120.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 6.25e-06
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 136.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00496
+          }
+        },
+        {
+          "time": 136.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00094883
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 136.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 2.5e-06
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 144.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00499
+          }
+        },
+        {
+          "time": 144.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00083496
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 144.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0
+          }
+        },
+        {
+          "time": 160.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00498
+          }
+        },
+        {
+          "time": 160.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00068019
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 160.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 2.86e-06
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 167.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.005
+          }
+        },
+        {
+          "time": 167.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00063841
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 167.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 2.588e-05
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 184.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00499
+          }
+        },
+        {
+          "time": 184.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00041071
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 184.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 2.75e-05
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 192.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00501
+          }
+        },
+        {
+          "time": 192.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.00039259
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {
+              "glucose": 20.0
+            }
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "supplied"
+        },
+        {
+          "time": 192.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 4.111e-05
+          },
+          "concentrations": {
+            "unit": "g/L",
+            "values": {}
+          },
+          "density": {
+            "unit": "kg/L",
+            "value": 1.0
+          },
+          "composition": "nutrient-free"
+        },
+        {
+          "time": 219.0,
+          "event_type": "sample",
+          "volume": {
+            "unit": "L",
+            "value": 0.00498
+          }
+        },
+        {
+          "time": 219.0,
+          "event_type": "flow",
+          "inlet": "feed",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0
+          }
+        },
+        {
+          "time": 219.0,
+          "event_type": "flow",
+          "inlet": "base",
+          "volume_flow": {
+            "unit": "L/h",
+            "value": 0.0
+          }
+        }
+      ]
+    }
+  }
+}

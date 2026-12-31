@@ -1,0 +1,2421 @@
+{
+  "schema": "pharmapy.calibration-record",
+  "schema_version": 1,
+  "case": "cho_k1_tcx6d_fed_batch_uhlendorff_2026",
+  "description": null,
+  "model": {
+    "name": "examples.bioreactors.cho_k1_fed_batch.cho_calibration:predict_cho_run",
+    "revision": "f68e5e255f68d7c27cc6b052471eca66331ecc85",
+    "pharmapy_version": "0.0.1",
+    "description": "Schema-3 configured-kinetics + working-volume unstructured CHO-K1 fed-batch model (Xing et al. 2010; Jang & Barford 2000) fitted in log10 parameter space to homogeneous TCX6D runs EXP012_R01 and EXP012_R02."
+  },
+  "sources": [
+    {
+      "name": "ATTRIBUTION.md",
+      "origin": "experimental",
+      "sharing": "CC BY 4.0 (Uhlendorff et al., 2026, Zenodo DOI 10.5281/zenodo.20829178, https://creativecommons.org/licenses/by/4.0/)",
+      "description": "Curated artifact ATTRIBUTION.md extracted deterministically from Uhlendorff et al. (2026) Dataset.zip (MD5=71b2a35b7df2ed11644ec9f177453772).",
+      "citation": null,
+      "uri": "https://doi.org/10.5281/zenodo.20829178",
+      "revision": null,
+      "sha256": "dd331fb126a456874a9d9fa1ab157f6935fe24dbd5524b7a459ac782bd7eb97f",
+      "role": "Dataset declaration and CC BY 4.0 attribution metadata"
+    },
+    {
+      "name": "EXP010_R01_offline.csv",
+      "origin": "experimental",
+      "sharing": "CC BY 4.0 (Uhlendorff et al., 2026, Zenodo DOI 10.5281/zenodo.20829178, https://creativecommons.org/licenses/by/4.0/)",
+      "description": "Curated artifact EXP010_R01_offline.csv extracted deterministically from Uhlendorff et al. (2026) Dataset.zip (MD5=71b2a35b7df2ed11644ec9f177453772).",
+      "citation": null,
+      "uri": "https://doi.org/10.5281/zenodo.20829178",
+      "revision": null,
+      "sha256": "69399375dbb23f44e63d465de3063ef808197407916d2d866c6a62acb063bed6",
+      "role": "TC-42 fed-batch compatibility and bleed audit (excluded from TCX6D fit)"
+    },
+    {
+      "name": "EXP010_R02_offline.csv",
+      "origin": "experimental",
+      "sharing": "CC BY 4.0 (Uhlendorff et al., 2026, Zenodo DOI 10.5281/zenodo.20829178, https://creativecommons.org/licenses/by/4.0/)",
+      "description": "Curated artifact EXP010_R02_offline.csv extracted deterministically from Uhlendorff et al. (2026) Dataset.zip (MD5=71b2a35b7df2ed11644ec9f177453772).",
+      "citation": null,
+      "uri": "https://doi.org/10.5281/zenodo.20829178",
+      "revision": null,
+      "sha256": "6506518f010b53194161ebce4b4971945b07b3edd3613ab17fb50e333ce3514d",
+      "role": "TC-42 fed-batch compatibility and bleed audit (excluded from TCX6D fit)"
+    },
+    {
+      "name": "EXP011_R01_offline.csv",
+      "origin": "experimental",
+      "sharing": "CC BY 4.0 (Uhlendorff et al., 2026, Zenodo DOI 10.5281/zenodo.20829178, https://creativecommons.org/licenses/by/4.0/)",
+      "description": "Curated artifact EXP011_R01_offline.csv extracted deterministically from Uhlendorff et al. (2026) Dataset.zip (MD5=71b2a35b7df2ed11644ec9f177453772).",
+      "citation": null,
+      "uri": "https://doi.org/10.5281/zenodo.20829178",
+      "revision": null,
+      "sha256": "ccd1b1d2ec699bb28c041b83fa9ac55c0172aaaedbdeb4ae0bb8093304a44c3e",
+      "role": "TCX6D fed-batch independent out-of-campaign holdout"
+    },
+    {
+      "name": "EXP012_R01_offline.csv",
+      "origin": "experimental",
+      "sharing": "CC BY 4.0 (Uhlendorff et al., 2026, Zenodo DOI 10.5281/zenodo.20829178, https://creativecommons.org/licenses/by/4.0/)",
+      "description": "Curated artifact EXP012_R01_offline.csv extracted deterministically from Uhlendorff et al. (2026) Dataset.zip (MD5=71b2a35b7df2ed11644ec9f177453772).",
+      "citation": null,
+      "uri": "https://doi.org/10.5281/zenodo.20829178",
+      "revision": null,
+      "sha256": "c3c714a89824305963c9045c22355553467cdc12850ce755abdd1fac49d06031",
+      "role": "TCX6D fed-batch calibration observations"
+    },
+    {
+      "name": "EXP012_R02_offline.csv",
+      "origin": "experimental",
+      "sharing": "CC BY 4.0 (Uhlendorff et al., 2026, Zenodo DOI 10.5281/zenodo.20829178, https://creativecommons.org/licenses/by/4.0/)",
+      "description": "Curated artifact EXP012_R02_offline.csv extracted deterministically from Uhlendorff et al. (2026) Dataset.zip (MD5=71b2a35b7df2ed11644ec9f177453772).",
+      "citation": null,
+      "uri": "https://doi.org/10.5281/zenodo.20829178",
+      "revision": null,
+      "sha256": "cea8a8ceb6d6cd1e8060c20baa9a2fdc34351b8d3c8c6a1aae450f4cb156c23d",
+      "role": "TCX6D fed-batch calibration observations"
+    },
+    {
+      "name": "observations_declaration.json",
+      "origin": "experimental",
+      "sharing": "CC BY 4.0 (Uhlendorff et al., 2026, Zenodo DOI 10.5281/zenodo.20829178, https://creativecommons.org/licenses/by/4.0/)",
+      "description": "Curated artifact observations_declaration.json extracted deterministically from Uhlendorff et al. (2026) Dataset.zip (MD5=71b2a35b7df2ed11644ec9f177453772).",
+      "citation": null,
+      "uri": "https://doi.org/10.5281/zenodo.20829178",
+      "revision": null,
+      "sha256": "0bfbbd8668d16f01d5c52381eaa60a5c8bdb36f02fa6581d8b068836213b32f5",
+      "role": "Dataset declaration and CC BY 4.0 attribution metadata"
+    },
+    {
+      "name": "recipes_extracted.json",
+      "origin": "experimental",
+      "sharing": "CC BY 4.0 (Uhlendorff et al., 2026, Zenodo DOI 10.5281/zenodo.20829178, https://creativecommons.org/licenses/by/4.0/)",
+      "description": "Curated artifact recipes_extracted.json extracted deterministically from Uhlendorff et al. (2026) Dataset.zip (MD5=71b2a35b7df2ed11644ec9f177453772).",
+      "citation": null,
+      "uri": "https://doi.org/10.5281/zenodo.20829178",
+      "revision": null,
+      "sha256": "9d353303f959fefae95581253ed3ca346912c34a09488b137066a42c72e3e97b",
+      "role": "Piecewise-constant feed/NaOH flows and sample/bleed events"
+    }
+  ],
+  "transformations": [
+    {
+      "description": "Extract offline cell counts and metabolite assays from raw .xlsx worksheets preserving BLOD cells as NaN (no aligned-CSV zero-fill); map viable_cells and dead_cells onto formal g/L (1 formal g/L = 10^6 cells/mL, mw = 1.0 g/mol in thermo.json); exclude t = 0 h initial-condition rows from least-squares residuals; drop per-channel NaN timestamps explicitly; apply read_observations stable paired time sort and exact hour-to-second conversion (3600 s/h); attach fixed pooled biological replicate SDs from EXP012_R01 vs EXP012_R02.",
+      "fields": [
+        "viable_cells",
+        "dead_cells",
+        "glucose",
+        "lactate",
+        "ammonium"
+      ],
+      "source": "EXP012_R01_offline.csv",
+      "parameters": {
+        "time_factor_s_per_h": 3600.0,
+        "cell_bookkeeping_basis": "1 formal g/L = 10^6 cells/mL (10^9 cells/L)",
+        "exclude_initial_time": true,
+        "empirical_sigma_bio": {
+          "viable_cells": 0.19913401057330704,
+          "dead_cells": 0.36466898993807306,
+          "glucose": 0.22721776056084553,
+          "lactate": 0.3365888565198399,
+          "ammonium": 0.2714212214146012
+        },
+        "empirical_pair_counts": {
+          "viable_cells": 16,
+          "dead_cells": 16,
+          "glucose": 7,
+          "lactate": 15,
+          "ammonium": 15
+        },
+        "dropped_nan_times_h": {
+          "EXP012_R01": {
+            "viable_cells": [],
+            "dead_cells": [],
+            "glucose": [
+              120.0,
+              136.0,
+              144.0,
+              160.0,
+              167.0,
+              184.0,
+              192.0,
+              219.0
+            ],
+            "lactate": [],
+            "ammonium": []
+          },
+          "EXP012_R02": {
+            "viable_cells": [],
+            "dead_cells": [],
+            "glucose": [
+              111.5,
+              120.0,
+              136.0,
+              144.0,
+              160.0,
+              167.0,
+              184.0,
+              192.0,
+              219.0
+            ],
+            "lactate": [],
+            "ammonium": []
+          }
+        },
+        "input_sha256_lf": {
+          "inputs/thermo.json": "215544d249db2f5bf4362b14a3a0e32e519ad951593197812fbae0e9d105e378",
+          "inputs/mechanism_template.json": "8a8c9abfe09813c48cbe52ff6938757fbc5a413b2ad3971d7fd162c3d4e5c3a8"
+        }
+      }
+    }
+  ],
+  "output_names": [
+    "viable_cells",
+    "dead_cells",
+    "glucose",
+    "lactate",
+    "ammonium"
+  ],
+  "parameters": [
+    {
+      "name": "log10_mu_max",
+      "units": "log10(1/h)",
+      "seed": -1.3467874862246563,
+      "lower": -2.0,
+      "upper": -0.8239087409443188,
+      "optimized": true,
+      "fitted": -1.3525082443520233,
+      "description": null
+    },
+    {
+      "name": "log10_K_S",
+      "units": "log10(g/L)",
+      "seed": -0.744727494896694,
+      "lower": null,
+      "upper": null,
+      "optimized": false,
+      "fitted": null,
+      "description": null
+    },
+    {
+      "name": "log10_K_iL",
+      "units": "log10(g/L)",
+      "seed": 1.0,
+      "lower": 0.0,
+      "upper": 1.9030899869919435,
+      "optimized": true,
+      "fitted": 1.0778435763390666,
+      "description": null
+    },
+    {
+      "name": "log10_K_iA",
+      "units": "log10(mmol/L)",
+      "seed": 1.1760912590556813,
+      "lower": null,
+      "upper": null,
+      "optimized": false,
+      "fitted": null,
+      "description": null
+    },
+    {
+      "name": "log10_k_d0",
+      "units": "log10(1/h)",
+      "seed": -3.0969100130080562,
+      "lower": null,
+      "upper": null,
+      "optimized": false,
+      "fitted": null,
+      "description": null
+    },
+    {
+      "name": "log10_k_dS",
+      "units": "log10(1/h)",
+      "seed": -1.6989700043360187,
+      "lower": -2.6989700043360187,
+      "upper": -0.8239087409443188,
+      "optimized": true,
+      "fitted": -1.7554350689614544,
+      "description": null
+    },
+    {
+      "name": "log10_Y_XS",
+      "units": "log10((10^6 cells/mL)/(g/L))",
+      "seed": 0.13033376849500614,
+      "lower": -0.6020599913279624,
+      "upper": 0.6989700043360189,
+      "optimized": true,
+      "fitted": 0.12875377675726865,
+      "description": null
+    },
+    {
+      "name": "log10_m_S",
+      "units": "log10(g/(10^9 cells h))",
+      "seed": -1.8239087409443189,
+      "lower": null,
+      "upper": null,
+      "optimized": false,
+      "fitted": null,
+      "description": null
+    },
+    {
+      "name": "log10_Y_LS",
+      "units": "log10(g/g)",
+      "seed": -0.1549019599857432,
+      "lower": -0.8239087409443188,
+      "upper": 0.07918124604762482,
+      "optimized": true,
+      "fitted": -0.15893435863761016,
+      "description": null
+    },
+    {
+      "name": "log10_Y_AX",
+      "units": "log10(mmol/10^9 cells)",
+      "seed": -0.14266750356873156,
+      "lower": -1.0,
+      "upper": 0.6020599913279624,
+      "optimized": true,
+      "fitted": -0.13961490706594543,
+      "description": null
+    },
+    {
+      "name": "log10_m_A",
+      "units": "log10(mmol/(10^9 cells h))",
+      "seed": -2.0,
+      "lower": null,
+      "upper": null,
+      "optimized": false,
+      "fitted": null,
+      "description": null
+    }
+  ],
+  "experiments": [
+    {
+      "name": "EXP012_R01",
+      "args": [
+        "EXP012_R01"
+      ],
+      "kwargs": {
+        "declaration": {
+          "schema_version": 1,
+          "time_unit": "h",
+          "fields": {
+            "viable_cells": {
+              "species": "viable_cells",
+              "quantity": "concentration",
+              "unit": "g/L",
+              "event_side": "pre",
+              "time_key": "time_h",
+              "value_key": "value"
+            },
+            "dead_cells": {
+              "species": "dead_cells",
+              "quantity": "concentration",
+              "unit": "g/L",
+              "event_side": "pre",
+              "time_key": "time_h",
+              "value_key": "value"
+            },
+            "glucose": {
+              "species": "glucose",
+              "quantity": "concentration",
+              "unit": "g/L",
+              "event_side": "pre",
+              "time_key": "time_h",
+              "value_key": "value"
+            },
+            "lactate": {
+              "species": "lactate",
+              "quantity": "concentration",
+              "unit": "g/L",
+              "event_side": "pre",
+              "time_key": "time_h",
+              "value_key": "value"
+            },
+            "ammonium": {
+              "species": "ammonium",
+              "quantity": "concentration",
+              "unit": "mmol/L",
+              "event_side": "pre",
+              "time_key": "time_h",
+              "value_key": "value"
+            }
+          },
+          "$comment": "Measurement declaration for CHO-K1 fed-batch runs (Uhlendorff et al., 2026, Zenodo 10.5281/zenodo.20829178, CC BY 4.0). viable_cells and dead_cells use formal bookkeeping unit g/L with mw=1.0 g/mol in inputs/thermo.json so 1 formal g/L equals 10^6 cells/mL (10^9 cells/L). Samples represent pre-withdrawal vessel states (event_side='pre')."
+        },
+        "source_data": {
+          "viable_cells": {
+            "time_h": [
+              16.0,
+              24.5,
+              40.0,
+              48.0,
+              73.0,
+              91.0,
+              111.5,
+              120.0,
+              136.0,
+              144.0,
+              160.0,
+              167.0,
+              184.0,
+              192.0,
+              219.0
+            ],
+            "value": [
+              0.496,
+              0.689333333333,
+              1.44,
+              2.00666666667,
+              4.42333333333,
+              6.56666666667,
+              7.00333333333,
+              6.40333333333,
+              5.55333333333,
+              4.91,
+              3.85666666667,
+              3.34666666667,
+              2.35666666667,
+              1.32333333333,
+              0.627
+            ]
+          },
+          "dead_cells": {
+            "time_h": [
+              16.0,
+              24.5,
+              40.0,
+              48.0,
+              73.0,
+              91.0,
+              111.5,
+              120.0,
+              136.0,
+              144.0,
+              160.0,
+              167.0,
+              184.0,
+              192.0,
+              219.0
+            ],
+            "value": [
+              0.0496666666667,
+              0.0553333333333,
+              0.0733333333333,
+              0.0766666666667,
+              0.163333333333,
+              0.293333333333,
+              0.56,
+              0.753333333333,
+              1.64333333333,
+              2.20666666667,
+              3.06333333333,
+              3.5,
+              4.46666666667,
+              3.70333333333,
+              5.99633333333
+            ]
+          },
+          "glucose": {
+            "time_h": [
+              16.0,
+              24.5,
+              40.0,
+              48.0,
+              73.0,
+              91.0,
+              111.5
+            ],
+            "value": [
+              6.6205,
+              6.357,
+              5.0375,
+              4.38,
+              3.023,
+              2.265,
+              0.752
+            ]
+          },
+          "lactate": {
+            "time_h": [
+              16.0,
+              24.5,
+              40.0,
+              48.0,
+              73.0,
+              91.0,
+              111.5,
+              120.0,
+              136.0,
+              144.0,
+              160.0,
+              167.0,
+              184.0,
+              192.0,
+              219.0
+            ],
+            "value": [
+              0.448,
+              0.7865,
+              1.398,
+              1.831,
+              3.2375,
+              4.685,
+              6.79,
+              7.615,
+              7.61,
+              7.375,
+              7.115,
+              6.86,
+              7.6,
+              6.44,
+              6.935
+            ]
+          },
+          "ammonium": {
+            "time_h": [
+              16.0,
+              24.5,
+              40.0,
+              48.0,
+              73.0,
+              91.0,
+              111.5,
+              120.0,
+              136.0,
+              144.0,
+              160.0,
+              167.0,
+              184.0,
+              192.0,
+              219.0
+            ],
+            "value": [
+              0.187,
+              0.5305,
+              1.4155,
+              2.0685,
+              4.484,
+              5.6905,
+              7.7055,
+              8.2505,
+              9.908,
+              10.424,
+              11.111,
+              10.9388088431,
+              11.4540175338,
+              11.4979855155,
+              12.9933509496
+            ]
+          }
+        }
+      },
+      "measurements": [
+        {
+          "name": "viable_cells",
+          "field": "viable_cells",
+          "units": "g/L",
+          "basis": "concentration (1 formal g/L = 10^6 cells/mL (10^9 cells/L); viable cells)",
+          "x_units": "s",
+          "x": [
+            57600.0,
+            88200.0,
+            144000.0,
+            172800.0,
+            262800.0,
+            327600.0,
+            401400.0,
+            432000.0,
+            489600.0,
+            518400.0,
+            576000.0,
+            601200.0,
+            662400.0,
+            691200.0,
+            788400.0
+          ],
+          "values": [
+            0.496,
+            0.689333333333,
+            1.44,
+            2.00666666667,
+            4.42333333333,
+            6.56666666667,
+            7.00333333333,
+            6.40333333333,
+            5.55333333333,
+            4.91,
+            3.85666666667,
+            3.34666666667,
+            2.35666666667,
+            1.32333333333,
+            0.627
+          ],
+          "uncertainty": [
+            0.19913401057330704,
+            0.19913401057330704,
+            0.19913401057330704,
+            0.19913401057330704,
+            0.19913401057330704,
+            0.19913401057330704,
+            0.19913401057330704,
+            0.19913401057330704,
+            0.19913401057330704,
+            0.19913401057330704,
+            0.19913401057330704,
+            0.19913401057330704,
+            0.19913401057330704,
+            0.19913401057330704,
+            0.19913401057330704
+          ],
+          "event_side": "pre"
+        },
+        {
+          "name": "dead_cells",
+          "field": "dead_cells",
+          "units": "g/L",
+          "basis": "concentration (1 formal g/L = 10^6 cells/mL (10^9 cells/L); dead cells)",
+          "x_units": "s",
+          "x": [
+            57600.0,
+            88200.0,
+            144000.0,
+            172800.0,
+            262800.0,
+            327600.0,
+            401400.0,
+            432000.0,
+            489600.0,
+            518400.0,
+            576000.0,
+            601200.0,
+            662400.0,
+            691200.0,
+            788400.0
+          ],
+          "values": [
+            0.0496666666667,
+            0.0553333333333,
+            0.0733333333333,
+            0.0766666666667,
+            0.163333333333,
+            0.293333333333,
+            0.56,
+            0.753333333333,
+            1.64333333333,
+            2.20666666667,
+            3.06333333333,
+            3.5,
+            4.46666666667,
+            3.70333333333,
+            5.99633333333
+          ],
+          "uncertainty": [
+            0.36466898993807306,
+            0.36466898993807306,
+            0.36466898993807306,
+            0.36466898993807306,
+            0.36466898993807306,
+            0.36466898993807306,
+            0.36466898993807306,
+            0.36466898993807306,
+            0.36466898993807306,
+            0.36466898993807306,
+            0.36466898993807306,
+            0.36466898993807306,
+            0.36466898993807306,
+            0.36466898993807306,
+            0.36466898993807306
+          ],
+          "event_side": "pre"
+        },
+        {
+          "name": "glucose",
+          "field": "glucose",
+          "units": "g/L",
+          "basis": "concentration (D-glucose)",
+          "x_units": "s",
+          "x": [
+            57600.0,
+            88200.0,
+            144000.0,
+            172800.0,
+            262800.0,
+            327600.0,
+            401400.0
+          ],
+          "values": [
+            6.6205,
+            6.357,
+            5.0375,
+            4.38,
+            3.023,
+            2.265,
+            0.752
+          ],
+          "uncertainty": [
+            0.22721776056084553,
+            0.22721776056084553,
+            0.22721776056084553,
+            0.22721776056084553,
+            0.22721776056084553,
+            0.22721776056084553,
+            0.22721776056084553
+          ],
+          "event_side": "pre"
+        },
+        {
+          "name": "lactate",
+          "field": "lactate",
+          "units": "g/L",
+          "basis": "concentration (L-lactate)",
+          "x_units": "s",
+          "x": [
+            57600.0,
+            88200.0,
+            144000.0,
+            172800.0,
+            262800.0,
+            327600.0,
+            401400.0,
+            432000.0,
+            489600.0,
+            518400.0,
+            576000.0,
+            601200.0,
+            662400.0,
+            691200.0,
+            788400.0
+          ],
+          "values": [
+            0.448,
+            0.7865,
+            1.398,
+            1.831,
+            3.2375,
+            4.685,
+            6.79,
+            7.615,
+            7.61,
+            7.375,
+            7.115,
+            6.86,
+            7.6,
+            6.44,
+            6.935
+          ],
+          "uncertainty": [
+            0.3365888565198399,
+            0.3365888565198399,
+            0.3365888565198399,
+            0.3365888565198399,
+            0.3365888565198399,
+            0.3365888565198399,
+            0.3365888565198399,
+            0.3365888565198399,
+            0.3365888565198399,
+            0.3365888565198399,
+            0.3365888565198399,
+            0.3365888565198399,
+            0.3365888565198399,
+            0.3365888565198399,
+            0.3365888565198399
+          ],
+          "event_side": "pre"
+        },
+        {
+          "name": "ammonium",
+          "field": "ammonium",
+          "units": "mmol/L",
+          "basis": "concentration (ammonium ion)",
+          "x_units": "s",
+          "x": [
+            57600.0,
+            88200.0,
+            144000.0,
+            172800.0,
+            262800.0,
+            327600.0,
+            401400.0,
+            432000.0,
+            489600.0,
+            518400.0,
+            576000.0,
+            601200.0,
+            662400.0,
+            691200.0,
+            788400.0
+          ],
+          "values": [
+            0.187,
+            0.5305,
+            1.4155,
+            2.0685,
+            4.484,
+            5.6905,
+            7.7055,
+            8.2505,
+            9.908,
+            10.424,
+            11.111,
+            10.9388088431,
+            11.4540175338,
+            11.4979855155,
+            12.9933509496
+          ],
+          "uncertainty": [
+            0.2714212214146012,
+            0.2714212214146012,
+            0.2714212214146012,
+            0.2714212214146012,
+            0.2714212214146012,
+            0.2714212214146012,
+            0.2714212214146012,
+            0.2714212214146012,
+            0.2714212214146012,
+            0.2714212214146012,
+            0.2714212214146012,
+            0.2714212214146012,
+            0.2714212214146012,
+            0.2714212214146012,
+            0.2714212214146012
+          ],
+          "event_side": "pre"
+        }
+      ]
+    },
+    {
+      "name": "EXP012_R02",
+      "args": [
+        "EXP012_R02"
+      ],
+      "kwargs": {
+        "declaration": {
+          "schema_version": 1,
+          "time_unit": "h",
+          "fields": {
+            "viable_cells": {
+              "species": "viable_cells",
+              "quantity": "concentration",
+              "unit": "g/L",
+              "event_side": "pre",
+              "time_key": "time_h",
+              "value_key": "value"
+            },
+            "dead_cells": {
+              "species": "dead_cells",
+              "quantity": "concentration",
+              "unit": "g/L",
+              "event_side": "pre",
+              "time_key": "time_h",
+              "value_key": "value"
+            },
+            "glucose": {
+              "species": "glucose",
+              "quantity": "concentration",
+              "unit": "g/L",
+              "event_side": "pre",
+              "time_key": "time_h",
+              "value_key": "value"
+            },
+            "lactate": {
+              "species": "lactate",
+              "quantity": "concentration",
+              "unit": "g/L",
+              "event_side": "pre",
+              "time_key": "time_h",
+              "value_key": "value"
+            },
+            "ammonium": {
+              "species": "ammonium",
+              "quantity": "concentration",
+              "unit": "mmol/L",
+              "event_side": "pre",
+              "time_key": "time_h",
+              "value_key": "value"
+            }
+          },
+          "$comment": "Measurement declaration for CHO-K1 fed-batch runs (Uhlendorff et al., 2026, Zenodo 10.5281/zenodo.20829178, CC BY 4.0). viable_cells and dead_cells use formal bookkeeping unit g/L with mw=1.0 g/mol in inputs/thermo.json so 1 formal g/L equals 10^6 cells/mL (10^9 cells/L). Samples represent pre-withdrawal vessel states (event_side='pre')."
+        },
+        "source_data": {
+          "viable_cells": {
+            "time_h": [
+              16.0,
+              24.5,
+              40.0,
+              48.0,
+              73.0,
+              91.0,
+              111.5,
+              120.0,
+              136.0,
+              144.0,
+              160.0,
+              167.0,
+              184.0,
+              192.0,
+              219.0
+            ],
+            "value": [
+              0.503333333333,
+              0.701,
+              1.36333333333,
+              1.87666666667,
+              4.54,
+              6.13666666667,
+              7.02333333333,
+              6.79,
+              5.49666666667,
+              4.78666666667,
+              3.87,
+              3.57333333333,
+              2.21666666667,
+              2.19666666667,
+              0.837666666667
+            ]
+          },
+          "dead_cells": {
+            "time_h": [
+              16.0,
+              24.5,
+              40.0,
+              48.0,
+              73.0,
+              91.0,
+              111.5,
+              120.0,
+              136.0,
+              144.0,
+              160.0,
+              167.0,
+              184.0,
+              192.0,
+              219.0
+            ],
+            "value": [
+              0.0456666666667,
+              0.054,
+              0.08,
+              0.0933333333333,
+              0.13,
+              0.306666666667,
+              0.73,
+              0.91,
+              1.87666666667,
+              2.31,
+              3.15,
+              3.86333333333,
+              4.84333333333,
+              5.47,
+              6.85233333333
+            ]
+          },
+          "glucose": {
+            "time_h": [
+              16.0,
+              24.5,
+              40.0,
+              48.0,
+              73.0,
+              91.0
+            ],
+            "value": [
+              6.1915,
+              5.7945,
+              4.9495,
+              4.3935,
+              2.904,
+              1.9965
+            ]
+          },
+          "lactate": {
+            "time_h": [
+              16.0,
+              24.5,
+              40.0,
+              48.0,
+              73.0,
+              91.0,
+              111.5,
+              120.0,
+              136.0,
+              144.0,
+              160.0,
+              167.0,
+              184.0,
+              192.0,
+              219.0
+            ],
+            "value": [
+              0.417,
+              0.716,
+              1.359,
+              1.3145,
+              3.334,
+              5.035,
+              6.765,
+              6.815,
+              6.56,
+              6.94,
+              7.16,
+              7.44,
+              7.445,
+              7.27,
+              7.03
+            ]
+          },
+          "ammonium": {
+            "time_h": [
+              16.0,
+              24.5,
+              40.0,
+              48.0,
+              73.0,
+              91.0,
+              111.5,
+              120.0,
+              136.0,
+              144.0,
+              160.0,
+              167.0,
+              184.0,
+              192.0,
+              219.0
+            ],
+            "value": [
+              0.142574331872,
+              0.444304266564,
+              1.4065024276,
+              2.05182016413,
+              4.38475196993,
+              5.54426850883,
+              7.83480535566,
+              8.58705289457,
+              9.82124538214,
+              9.37551730765,
+              10.4149159709,
+              10.7842383993,
+              11.4801746781,
+              11.7362339576,
+              12.3880522753
+            ]
+          }
+        }
+      },
+      "measurements": [
+        {
+          "name": "viable_cells",
+          "field": "viable_cells",
+          "units": "g/L",
+          "basis": "concentration (1 formal g/L = 10^6 cells/mL (10^9 cells/L); viable cells)",
+          "x_units": "s",
+          "x": [
+            57600.0,
+            88200.0,
+            144000.0,
+            172800.0,
+            262800.0,
+            327600.0,
+            401400.0,
+            432000.0,
+            489600.0,
+            518400.0,
+            576000.0,
+            601200.0,
+            662400.0,
+            691200.0,
+            788400.0
+          ],
+          "values": [
+            0.503333333333,
+            0.701,
+            1.36333333333,
+            1.87666666667,
+            4.54,
+            6.13666666667,
+            7.02333333333,
+            6.79,
+            5.49666666667,
+            4.78666666667,
+            3.87,
+            3.57333333333,
+            2.21666666667,
+            2.19666666667,
+            0.837666666667
+          ],
+          "uncertainty": [
+            0.19913401057330704,
+            0.19913401057330704,
+            0.19913401057330704,
+            0.19913401057330704,
+            0.19913401057330704,
+            0.19913401057330704,
+            0.19913401057330704,
+            0.19913401057330704,
+            0.19913401057330704,
+            0.19913401057330704,
+            0.19913401057330704,
+            0.19913401057330704,
+            0.19913401057330704,
+            0.19913401057330704,
+            0.19913401057330704
+          ],
+          "event_side": "pre"
+        },
+        {
+          "name": "dead_cells",
+          "field": "dead_cells",
+          "units": "g/L",
+          "basis": "concentration (1 formal g/L = 10^6 cells/mL (10^9 cells/L); dead cells)",
+          "x_units": "s",
+          "x": [
+            57600.0,
+            88200.0,
+            144000.0,
+            172800.0,
+            262800.0,
+            327600.0,
+            401400.0,
+            432000.0,
+            489600.0,
+            518400.0,
+            576000.0,
+            601200.0,
+            662400.0,
+            691200.0,
+            788400.0
+          ],
+          "values": [
+            0.0456666666667,
+            0.054,
+            0.08,
+            0.0933333333333,
+            0.13,
+            0.306666666667,
+            0.73,
+            0.91,
+            1.87666666667,
+            2.31,
+            3.15,
+            3.86333333333,
+            4.84333333333,
+            5.47,
+            6.85233333333
+          ],
+          "uncertainty": [
+            0.36466898993807306,
+            0.36466898993807306,
+            0.36466898993807306,
+            0.36466898993807306,
+            0.36466898993807306,
+            0.36466898993807306,
+            0.36466898993807306,
+            0.36466898993807306,
+            0.36466898993807306,
+            0.36466898993807306,
+            0.36466898993807306,
+            0.36466898993807306,
+            0.36466898993807306,
+            0.36466898993807306,
+            0.36466898993807306
+          ],
+          "event_side": "pre"
+        },
+        {
+          "name": "glucose",
+          "field": "glucose",
+          "units": "g/L",
+          "basis": "concentration (D-glucose)",
+          "x_units": "s",
+          "x": [
+            57600.0,
+            88200.0,
+            144000.0,
+            172800.0,
+            262800.0,
+            327600.0
+          ],
+          "values": [
+            6.1915,
+            5.7945,
+            4.9495,
+            4.3935,
+            2.904,
+            1.9965
+          ],
+          "uncertainty": [
+            0.22721776056084553,
+            0.22721776056084553,
+            0.22721776056084553,
+            0.22721776056084553,
+            0.22721776056084553,
+            0.22721776056084553
+          ],
+          "event_side": "pre"
+        },
+        {
+          "name": "lactate",
+          "field": "lactate",
+          "units": "g/L",
+          "basis": "concentration (L-lactate)",
+          "x_units": "s",
+          "x": [
+            57600.0,
+            88200.0,
+            144000.0,
+            172800.0,
+            262800.0,
+            327600.0,
+            401400.0,
+            432000.0,
+            489600.0,
+            518400.0,
+            576000.0,
+            601200.0,
+            662400.0,
+            691200.0,
+            788400.0
+          ],
+          "values": [
+            0.417,
+            0.716,
+            1.359,
+            1.3145,
+            3.334,
+            5.035,
+            6.765,
+            6.815,
+            6.56,
+            6.94,
+            7.16,
+            7.44,
+            7.445,
+            7.27,
+            7.03
+          ],
+          "uncertainty": [
+            0.3365888565198399,
+            0.3365888565198399,
+            0.3365888565198399,
+            0.3365888565198399,
+            0.3365888565198399,
+            0.3365888565198399,
+            0.3365888565198399,
+            0.3365888565198399,
+            0.3365888565198399,
+            0.3365888565198399,
+            0.3365888565198399,
+            0.3365888565198399,
+            0.3365888565198399,
+            0.3365888565198399,
+            0.3365888565198399
+          ],
+          "event_side": "pre"
+        },
+        {
+          "name": "ammonium",
+          "field": "ammonium",
+          "units": "mmol/L",
+          "basis": "concentration (ammonium ion)",
+          "x_units": "s",
+          "x": [
+            57600.0,
+            88200.0,
+            144000.0,
+            172800.0,
+            262800.0,
+            327600.0,
+            401400.0,
+            432000.0,
+            489600.0,
+            518400.0,
+            576000.0,
+            601200.0,
+            662400.0,
+            691200.0,
+            788400.0
+          ],
+          "values": [
+            0.142574331872,
+            0.444304266564,
+            1.4065024276,
+            2.05182016413,
+            4.38475196993,
+            5.54426850883,
+            7.83480535566,
+            8.58705289457,
+            9.82124538214,
+            9.37551730765,
+            10.4149159709,
+            10.7842383993,
+            11.4801746781,
+            11.7362339576,
+            12.3880522753
+          ],
+          "uncertainty": [
+            0.2714212214146012,
+            0.2714212214146012,
+            0.2714212214146012,
+            0.2714212214146012,
+            0.2714212214146012,
+            0.2714212214146012,
+            0.2714212214146012,
+            0.2714212214146012,
+            0.2714212214146012,
+            0.2714212214146012,
+            0.2714212214146012,
+            0.2714212214146012,
+            0.2714212214146012,
+            0.2714212214146012,
+            0.2714212214146012
+          ],
+          "event_side": "pre"
+        }
+      ]
+    }
+  ],
+  "weight_matrix": null,
+  "solver": {
+    "method": "scipy",
+    "options": {
+      "x_scale": 1.0,
+      "max_nfev": 60,
+      "ftol": 1e-07,
+      "xtol": 1e-07,
+      "gtol": 1e-07
+    },
+    "default_options": null,
+    "model_solver": {
+      "name": "PharmaPy ScipyBackend LSODA (working-volume + configured-kinetics)",
+      "backend": "scipy",
+      "method": "LSODA",
+      "rtol": 1e-08,
+      "atol": 1e-12,
+      "maximum_step_h": 2.0,
+      "jacobian_relative_step": 1e-05,
+      "jacobian_state_scale": 1e-06,
+      "python": "3.11.15",
+      "numpy": "2.4.6",
+      "scipy": "1.17.1",
+      "diagnostics": {
+        "screening_11_param": {
+          "n_parameters": 11,
+          "parameter_names": [
+            "log10_mu_max",
+            "log10_K_S",
+            "log10_K_iL",
+            "log10_K_iA",
+            "log10_k_d0",
+            "log10_k_dS",
+            "log10_Y_XS",
+            "log10_m_S",
+            "log10_Y_LS",
+            "log10_Y_AX",
+            "log10_m_A"
+          ],
+          "estimates_log10": {
+            "log10_mu_max": -1.3431923584501053,
+            "log10_K_S": -0.5724674813093164,
+            "log10_K_iL": 1.0634689207400783,
+            "log10_K_iA": 1.1058761298508701,
+            "log10_k_d0": -3.9999611389318788,
+            "log10_k_dS": -1.71722855296088,
+            "log10_Y_XS": 0.4711226780676092,
+            "log10_m_S": -1.5850609125033144,
+            "log10_Y_LS": -0.15794602549029693,
+            "log10_Y_AX": -0.2240747443851775,
+            "log10_m_A": -1.9162654156124215
+          },
+          "residual_mean_square": 2.411465053948863,
+          "singular_values": [
+            2.2491608546906305,
+            1.6719766154106535,
+            0.9622889787402651,
+            0.8312397494486673,
+            0.6691489847616103,
+            0.2173217165319678,
+            0.15206696581715448,
+            0.09879883943999415,
+            0.030406754058202118,
+            0.0032881354913312805,
+            null
+          ],
+          "condition_number": null,
+          "collinearity_index": null,
+          "active_bounds": [
+            "log10_k_d0"
+          ],
+          "unresolved_parameters": [
+            "log10_k_d0"
+          ],
+          "unresolved_directions": [
+            {
+              "singular_value": 0.15206696581715448,
+              "collinearity": 6.576050193586432,
+              "loadings": {
+                "log10_mu_max": 0.6660852172162386,
+                "log10_K_S": 0.28614157404617796,
+                "log10_K_iL": -0.3155527797197374,
+                "log10_K_iA": -0.27170589570850745,
+                "log10_k_d0": -0.0,
+                "log10_k_dS": 0.2319333786784014,
+                "log10_Y_XS": -0.005688739408177803,
+                "log10_m_S": -0.17788648396661502,
+                "log10_Y_LS": 0.011625983941900382,
+                "log10_Y_AX": -0.3393286128476117,
+                "log10_m_A": 0.3167139188255175
+              }
+            },
+            {
+              "singular_value": 0.09879883943999415,
+              "collinearity": 10.121576383570313,
+              "loadings": {
+                "log10_mu_max": 0.007673016000756365,
+                "log10_K_S": -0.6476344728502879,
+                "log10_K_iL": -0.2751710618082165,
+                "log10_K_iA": -0.25770094115580594,
+                "log10_k_d0": -0.0,
+                "log10_k_dS": -0.3088645167160448,
+                "log10_Y_XS": 0.5272037230858779,
+                "log10_m_S": 0.07882553436618135,
+                "log10_Y_LS": -0.011139321541810262,
+                "log10_Y_AX": -0.16413657964088355,
+                "log10_m_A": 0.1782201016203052
+              }
+            },
+            {
+              "singular_value": 0.030406754058202118,
+              "collinearity": 32.887430144167375,
+              "loadings": {
+                "log10_mu_max": 0.06960226099831705,
+                "log10_K_S": 0.37136180524826673,
+                "log10_K_iL": 0.03585257546629732,
+                "log10_K_iA": 0.1496442971784446,
+                "log10_k_d0": -0.0,
+                "log10_k_dS": 0.13026605545872735,
+                "log10_Y_XS": 0.5067239737414414,
+                "log10_m_S": 0.7481029912635959,
+                "log10_Y_LS": 0.00734253253972845,
+                "log10_Y_AX": -0.008137931834505546,
+                "log10_m_A": 0.00710330879232299
+              }
+            },
+            {
+              "singular_value": 0.0032881354913312805,
+              "collinearity": 304.123720764051,
+              "loadings": {
+                "log10_mu_max": 0.037745505460609986,
+                "log10_K_S": 0.02786329075819098,
+                "log10_K_iL": 0.6967275783433043,
+                "log10_K_iA": -0.7118231818339039,
+                "log10_k_d0": -0.0,
+                "log10_k_dS": 0.00757459821076324,
+                "log10_Y_XS": 0.0417661140486424,
+                "log10_m_S": 0.061953057822586616,
+                "log10_Y_LS": 0.0003625225623964103,
+                "log10_Y_AX": -0.0042712539890574115,
+                "log10_m_A": 0.004360504303869107
+              }
+            },
+            {
+              "singular_value": null,
+              "collinearity": null,
+              "loadings": {
+                "log10_mu_max": 0.0,
+                "log10_K_S": 0.0,
+                "log10_K_iL": 0.0,
+                "log10_K_iA": 0.0,
+                "log10_k_d0": 1.0,
+                "log10_k_dS": 0.0,
+                "log10_Y_XS": 0.0,
+                "log10_m_S": 0.0,
+                "log10_Y_LS": 0.0,
+                "log10_Y_AX": 0.0,
+                "log10_m_A": 0.0
+              }
+            }
+          ],
+          "identifiable": false
+        },
+        "derivative_check": {
+          "rel_step": 0.0021544346900318843,
+          "formulas": [
+            "central",
+            "central",
+            "central",
+            "central",
+            "central",
+            "central"
+          ],
+          "steps": [
+            0.002154434690031959,
+            0.002154434690031959,
+            0.002154434690031959,
+            0.0021544346900318756,
+            0.0021544346900318756,
+            0.0021544346900318756
+          ],
+          "max_abs_error": [
+            0.41983274860780284,
+            0.005355879733585978,
+            0.001744660028890621,
+            0.006594657313275576,
+            0.005682635667866975,
+            0.004330193211536937
+          ],
+          "relative_error": [
+            0.001250740587428265,
+            0.0001712956609968482,
+            3.675629017852748e-05,
+            6.509275724944386e-05,
+            0.00010790459724329093,
+            9.522191636894596e-05
+          ],
+          "clamped_indices": {}
+        },
+        "tolerance_refinement": {
+          "working_rtol": 1e-08,
+          "working_atol": 1e-12,
+          "refined_rtol": 1e-10,
+          "refined_atol": 1e-14,
+          "n_stencil_points": 13,
+          "per_run_max_rel_drift": {
+            "EXP012_R01": 5.917773779812021e-08,
+            "EXP012_R02": 7.190509417973538e-08
+          },
+          "per_field_max_rel_drift": {
+            "viable_cells": 9.489691459929555e-09,
+            "dead_cells": 4.6488554318614266e-08,
+            "glucose": 7.190509417973538e-08,
+            "lactate": 8.294006296023212e-09,
+            "ammonium": 6.240028353570734e-09
+          },
+          "certified_output_rtol": 7.190509417973538e-08
+        },
+        "identifiability_abs": {
+          "identifiable": true,
+          "residual_mean_square": 2.72997824677731,
+          "degrees_of_freedom": 127,
+          "condition_number": 98.42444548978189,
+          "collinearity_index": 6.4608679125280695,
+          "singular_values": [
+            1.5355382037705854,
+            1.3952882398921873,
+            0.961872514210886,
+            0.7028286370523152,
+            0.5021654176488034,
+            0.15477796691384618
+          ],
+          "standard_errors_log10": {
+            "log10_mu_max": 0.008652876429865525,
+            "log10_K_iL": 0.06702205202042613,
+            "log10_k_dS": 0.012638215786296479,
+            "log10_Y_XS": 0.009188907143207312,
+            "log10_Y_LS": 0.004722334044227375,
+            "log10_Y_AX": 0.00844589513385848
+          },
+          "active_bounds": [],
+          "unresolved_parameters": []
+        },
+        "identifiability_mse": {
+          "identifiable": true,
+          "residual_mean_square": 2.72997824677731,
+          "degrees_of_freedom": 127,
+          "condition_number": 98.42444548978189,
+          "collinearity_index": 6.4608679125280695,
+          "singular_values": [
+            1.5355382037705854,
+            1.3952882398921873,
+            0.961872514210886,
+            0.7028286370523152,
+            0.5021654176488034,
+            0.15477796691384618
+          ],
+          "estimates_log10": {
+            "log10_mu_max": -1.3525082443520233,
+            "log10_K_iL": 1.0778435763390666,
+            "log10_k_dS": -1.7554350689614544,
+            "log10_Y_XS": 0.12875377675726865,
+            "log10_Y_LS": -0.15893435863761016,
+            "log10_Y_AX": -0.13961490706594543
+          },
+          "estimates_linear": {
+            "log10_mu_max": 0.044411123057904185,
+            "log10_K_iL": 11.963095683674187,
+            "log10_k_dS": 0.017561634372356742,
+            "log10_Y_XS": 1.3450975348315317,
+            "log10_Y_LS": 0.6935306216579233,
+            "log10_Y_AX": 0.7250786090206408
+          },
+          "standard_errors_log10": {
+            "log10_mu_max": 0.014296841251848337,
+            "log10_K_iL": 0.1107381627226179,
+            "log10_k_dS": 0.02088167631513171,
+            "log10_Y_XS": 0.01518250581401771,
+            "log10_Y_LS": 0.007802545282571078,
+            "log10_Y_AX": 0.013954853387454376
+          },
+          "active_bounds": [],
+          "unresolved_parameters": []
+        },
+        "multistart": {
+          "seeds": {
+            "nominal": {
+              "seed_core_log10": [
+                -1.3467874862246563,
+                1.0,
+                -1.6989700043360187,
+                0.13033376849500614,
+                -0.1549019599857432,
+                -0.14266750356873156
+              ],
+              "converged_core_log10": [
+                -1.3525082443520233,
+                1.0778435763390666,
+                -1.7554350689614544,
+                0.12875377675726865,
+                -0.15893435863761016,
+                -0.13961490706594543
+              ],
+              "max_abs_diff_log10": 0.0,
+              "max_se_ratio": 0.0,
+              "objective": 173.3536186703592
+            },
+            "low_shifted": {
+              "seed_core_log10": [
+                -1.4667874862246562,
+                0.75,
+                -1.8489700043360187,
+                0.01033376849500614,
+                -0.25490195998574317,
+                -0.29266750356873156
+              ],
+              "converged_core_log10": [
+                -1.3524997009429969,
+                1.0777889107916128,
+                -1.755432679118636,
+                0.12875671748540463,
+                -0.158934663527664,
+                -0.13961642314532738
+              ],
+              "max_abs_diff_log10": 5.46655474538138e-05,
+              "max_se_ratio": 0.0005975731894866515,
+              "objective": 173.3536125186058
+            },
+            "high_shifted": {
+              "seed_core_log10": [
+                -1.2267874862246564,
+                1.25,
+                -1.5489700043360188,
+                0.2503337684950061,
+                -0.07490195998574319,
+                0.0073324964312684315
+              ],
+              "converged_core_log10": [
+                -1.3524981363828497,
+                1.0777815273294096,
+                -1.7554305596787234,
+                0.12875753074069243,
+                -0.1589349049317167,
+                -0.1396171706281896
+              ],
+              "max_abs_diff_log10": 6.204900965700588e-05,
+              "max_se_ratio": 0.0007070071630235384,
+              "objective": 173.35361167398673
+            }
+          },
+          "max_se_ratio": 0.0007070071630235384,
+          "threshold_se_ratio": 0.01,
+          "within_threshold": true
+        },
+        "profile_likelihood": {
+          "parameter": "log10_K_iL",
+          "estimate_log10": 1.0778435763390666,
+          "estimate_linear": 11.963095683674187,
+          "grid_log10": [
+            0.7456290881712129,
+            0.8563672508938308,
+            0.9671054136164486,
+            1.0778435763390666,
+            1.1885817390616844,
+            1.2993199017843025,
+            1.4100580645069203
+          ],
+          "objective": [
+            194.77835837234417,
+            181.40739890415958,
+            175.05983921027698,
+            173.3536186655582,
+            174.60062771753934,
+            177.5179642742352,
+            181.15506249326774
+          ],
+          "rise": [
+            21.42473970678597,
+            8.053780238601377,
+            1.706220544718775,
+            0.0,
+            1.2470090519811379,
+            4.164345608676996,
+            7.801443827709534
+          ],
+          "all_converged": true,
+          "interval_95_abs_log10": [
+            0.9613447202187995,
+            1.2208461969940996
+          ],
+          "interval_95_abs_linear": [
+            9.148391047336888,
+            16.6282366621334
+          ],
+          "interval_95_mse_log10": [
+            0.8943965531919092,
+            1.339238668820133
+          ],
+          "interval_95_mse_linear": [
+            7.8414531708006665,
+            21.839297722279674
+          ]
+        },
+        "calibration_residuals": {
+          "EXP012_R01": {
+            "viable_cells": {
+              "count": 15,
+              "units": "g/L",
+              "bias": 0.16946128647685904,
+              "rmse": 0.5454065293565655,
+              "stated_sigma": 0.19913401057330704,
+              "variance_vs_stated": 7.501528861419458,
+              "lag1_autocorrelation": 0.6156266468933137,
+              "sign_changes": 4
+            },
+            "dead_cells": {
+              "count": 15,
+              "units": "g/L",
+              "bias": 0.5586616417930169,
+              "rmse": 0.78940714988608,
+              "stated_sigma": 0.36466898993807306,
+              "variance_vs_stated": 4.68602329204367,
+              "lag1_autocorrelation": 0.5961727584954813,
+              "sign_changes": 0
+            },
+            "glucose": {
+              "count": 7,
+              "units": "g/L",
+              "bias": -0.016344631686348476,
+              "rmse": 0.1443819427802646,
+              "stated_sigma": 0.22721776056084553,
+              "variance_vs_stated": 0.4037766609686831,
+              "lag1_autocorrelation": 0.09605559319187168,
+              "sign_changes": 3
+            },
+            "lactate": {
+              "count": 15,
+              "units": "g/L",
+              "bias": -0.007755379781562511,
+              "rmse": 0.42372676783246493,
+              "stated_sigma": 0.3365888565198399,
+              "variance_vs_stated": 1.5847922300915702,
+              "lag1_autocorrelation": 0.4174669194732476,
+              "sign_changes": 5
+            },
+            "ammonium": {
+              "count": 15,
+              "units": "mmol/L",
+              "bias": 0.05858096313894926,
+              "rmse": 0.30420676067329955,
+              "stated_sigma": 0.2714212214146012,
+              "variance_vs_stated": 1.2561749309224592,
+              "lag1_autocorrelation": 0.04335076812416223,
+              "sign_changes": 5
+            }
+          },
+          "EXP012_R02": {
+            "viable_cells": {
+              "count": 15,
+              "units": "g/L",
+              "bias": 0.051151342139558874,
+              "rmse": 0.45575807141368746,
+              "stated_sigma": 0.19913401057330704,
+              "variance_vs_stated": 5.238149101707742,
+              "lag1_autocorrelation": 0.6516468476237541,
+              "sign_changes": 2
+            },
+            "dead_cells": {
+              "count": 15,
+              "units": "g/L",
+              "bias": 0.1846184811475337,
+              "rmse": 0.39518589607131216,
+              "stated_sigma": 0.36466898993807306,
+              "variance_vs_stated": 1.1743706931673583,
+              "lag1_autocorrelation": 0.7351728627445812,
+              "sign_changes": 3
+            },
+            "glucose": {
+              "count": 6,
+              "units": "g/L",
+              "bias": -0.0034472161463440973,
+              "rmse": 0.10640127565493265,
+              "stated_sigma": 0.22721776056084553,
+              "variance_vs_stated": 0.21928509800928894,
+              "lag1_autocorrelation": -0.07183779197967295,
+              "sign_changes": 2
+            },
+            "lactate": {
+              "count": 15,
+              "units": "g/L",
+              "bias": -0.07136291877352477,
+              "rmse": 0.2742278109129214,
+              "stated_sigma": 0.3365888565198399,
+              "variance_vs_stated": 0.6637790272715612,
+              "lag1_autocorrelation": 0.3124389613761415,
+              "sign_changes": 5
+            },
+            "ammonium": {
+              "count": 15,
+              "units": "mmol/L",
+              "bias": -0.004288061082497071,
+              "rmse": 0.23235535790571163,
+              "stated_sigma": 0.2714212214146012,
+              "variance_vs_stated": 0.7328545384349783,
+              "lag1_autocorrelation": 0.08953159588074673,
+              "sign_changes": 5
+            }
+          }
+        },
+        "holdout_residuals": {
+          "EXP011_R01": {
+            "viable_cells": {
+              "count": 16,
+              "units": "g/L",
+              "bias": 0.7800469717118659,
+              "rmse": 1.0178743333918248,
+              "stated_sigma": 0.19913401057330704,
+              "variance_vs_stated": 26.127475288446337,
+              "lag1_autocorrelation": 0.8048646114450531,
+              "sign_changes": 2
+            },
+            "dead_cells": {
+              "count": 16,
+              "units": "g/L",
+              "bias": 0.508219133112864,
+              "rmse": 0.808121365180742,
+              "stated_sigma": 0.36466898993807306,
+              "variance_vs_stated": 4.910836887828802,
+              "lag1_autocorrelation": 0.9217014107734939,
+              "sign_changes": 2
+            },
+            "glucose": {
+              "count": 12,
+              "units": "g/L",
+              "bias": -0.4602794325827768,
+              "rmse": 0.5783579679306768,
+              "stated_sigma": 0.22721776056084553,
+              "variance_vs_stated": 6.479013666077802,
+              "lag1_autocorrelation": 0.7154099268759955,
+              "sign_changes": 0
+            },
+            "lactate": {
+              "count": 15,
+              "units": "g/L",
+              "bias": -0.2231805772798859,
+              "rmse": 0.5335075693709892,
+              "stated_sigma": 0.3365888565198399,
+              "variance_vs_stated": 2.51235903701818,
+              "lag1_autocorrelation": 0.7553924104679367,
+              "sign_changes": 4
+            },
+            "ammonium": {
+              "count": 15,
+              "units": "mmol/L",
+              "bias": 0.5924504868658669,
+              "rmse": 0.8239622217036525,
+              "stated_sigma": 0.2714212214146012,
+              "variance_vs_stated": 9.215671781708,
+              "lag1_autocorrelation": 0.7363554555863102,
+              "sign_changes": 2
+            }
+          }
+        },
+        "empirical_noise_tcx6d": {
+          "sigma_bio": {
+            "viable_cells": 0.19913401057330704,
+            "dead_cells": 0.36466898993807306,
+            "glucose": 0.22721776056084553,
+            "lactate": 0.3365888565198399,
+            "ammonium": 0.2714212214146012
+          },
+          "pair_counts": {
+            "viable_cells": 16,
+            "dead_cells": 16,
+            "glucose": 7,
+            "lactate": 15,
+            "ammonium": 15
+          },
+          "heteroscedasticity_corr": {
+            "viable_cells": 0.10701063986781964,
+            "dead_cells": 0.7208418898307647,
+            "glucose": 0.5437089671329707,
+            "lactate": 0.4100298043049888,
+            "ammonium": 0.5139768343145811
+          },
+          "cedex_vcd_sem_median": 0.07090594802495001,
+          "cedex_tcd_sem_median": 0.09457244589425
+        },
+        "empirical_noise_tc42": {
+          "sigma_bio": {
+            "viable_cells": 0.34418876477751814,
+            "dead_cells": 0.7966901169915863,
+            "glucose": 0.2945887758808879,
+            "lactate": 0.5322610219192698,
+            "ammonium": 0.36923836426539447
+          },
+          "pair_counts": {
+            "viable_cells": 23,
+            "dead_cells": 23,
+            "glucose": 16,
+            "lactate": 22,
+            "ammonium": 21
+          },
+          "cedex_vcd_sem_median": 0.143496353415,
+          "cedex_tcd_sem_median": 0.120185042515
+        }
+      }
+    },
+    "outcome": {
+      "status": 2,
+      "nfev": 7,
+      "njev": 6,
+      "success": true,
+      "message": "`ftol` termination condition is satisfied.",
+      "objective": 173.3536186703592
+    },
+    "derivatives": {
+      "jacobian": "finite_difference",
+      "dx_finitediff": 0.0001
+    }
+  },
+  "covariance": {
+    "parameters": [
+      "log10_mu_max",
+      "log10_K_iL",
+      "log10_k_dS",
+      "log10_Y_XS",
+      "log10_Y_LS",
+      "log10_Y_AX"
+    ],
+    "include_mse": true,
+    "values": [
+      [
+        0.00020439966978055233,
+        -0.0015295303292810075,
+        0.00011930950656840507,
+        0.00015212365592773392,
+        4.743813205486475e-06,
+        -5.5606565629743146e-05
+      ],
+      [
+        -0.001529530329281007,
+        0.012262940683181001,
+        -0.0010746912709282675,
+        -0.0011609338751094862,
+        -5.955926046566207e-06,
+        0.00029734408925941974
+      ],
+      [
+        0.00011930950656840499,
+        -0.0010746912709282672,
+        0.00043604440572993263,
+        0.00018387391664708062,
+        1.7568993460078883e-05,
+        -1.8161751049568428e-05
+      ],
+      [
+        0.0001521236559277341,
+        -0.001160933875109488,
+        0.0001838739166470808,
+        0.00023050848279268158,
+        1.0234089259158476e-05,
+        -0.00012831685907960773
+      ],
+      [
+        4.743813205486489e-06,
+        -5.955926046566312e-06,
+        1.7568993460078893e-05,
+        1.023408925915848e-05,
+        6.087971288657218e-05,
+        1.312077036745406e-06
+      ],
+      [
+        -5.560656562974338e-05,
+        0.00029734408925942164,
+        -1.8161751049568638e-05,
+        -0.0001283168590796079,
+        1.3120770367454032e-06,
+        0.00019473793306534686
+      ]
+    ]
+  },
+  "fields": [
+    {
+      "identity": {
+        "name": "viable_cells",
+        "kind": "measurement_prediction",
+        "units": "g/L",
+        "basis": "concentration (1 formal g/L = 10^6 cells/mL (10^9 cells/L); viable cells)",
+        "description": null
+      },
+      "experiment": "EXP012_R01",
+      "x_units": "s",
+      "x": [
+        57600.0,
+        88200.0,
+        144000.0,
+        172800.0,
+        262800.0,
+        327600.0,
+        401400.0,
+        432000.0,
+        489600.0,
+        518400.0,
+        576000.0,
+        601200.0,
+        662400.0,
+        691200.0,
+        788400.0
+      ],
+      "columns": null,
+      "values": [
+        0.7818908193973395,
+        1.089433685355543,
+        1.9085592115635432,
+        2.4695903300552575,
+        4.370154765986025,
+        5.555789346241267,
+        6.596022481338384,
+        6.620230847987367,
+        5.303740316600706,
+        4.742798834442082,
+        3.8102741326895453,
+        3.4645854913922816,
+        2.7430029799920614,
+        2.4553360998960487,
+        1.6328432875484333
+      ]
+    },
+    {
+      "identity": {
+        "name": "dead_cells",
+        "kind": "measurement_prediction",
+        "units": "g/L",
+        "basis": "concentration (1 formal g/L = 10^6 cells/mL (10^9 cells/L); dead cells)",
+        "description": null
+      },
+      "experiment": "EXP012_R01",
+      "x_units": "s",
+      "x": [
+        57600.0,
+        88200.0,
+        144000.0,
+        172800.0,
+        262800.0,
+        327600.0,
+        401400.0,
+        432000.0,
+        489600.0,
+        518400.0,
+        576000.0,
+        601200.0,
+        662400.0,
+        691200.0,
+        788400.0
+      ],
+      "columns": null,
+      "values": [
+        0.06633330548710759,
+        0.07686248843880894,
+        0.1086544038931778,
+        0.1342394282962362,
+        0.2569071700298728,
+        0.4009242041114532,
+        0.7207443072285076,
+        1.165801600853596,
+        2.605037023900499,
+        3.2054085884085297,
+        4.201139962267257,
+        4.572020590858419,
+        5.335475131441457,
+        5.641889696753268,
+        6.493153391586063
+      ]
+    },
+    {
+      "identity": {
+        "name": "glucose",
+        "kind": "measurement_prediction",
+        "units": "g/L",
+        "basis": "concentration (D-glucose)",
+        "description": null
+      },
+      "experiment": "EXP012_R01",
+      "x_units": "s",
+      "x": [
+        57600.0,
+        88200.0,
+        144000.0,
+        172800.0,
+        262800.0,
+        327600.0,
+        401400.0,
+        432000.0,
+        489600.0,
+        518400.0,
+        576000.0,
+        601200.0,
+        662400.0,
+        691200.0,
+        788400.0
+      ],
+      "columns": null,
+      "values": [
+        6.542398602704289,
+        6.190302461300919,
+        5.226657820905442,
+        4.572421531549056,
+        2.9368207144006653,
+        2.08713393576697,
+        0.7648525115682201,
+        0.08197073791642182,
+        0.038075371785518175,
+        0.038177306451556946,
+        0.042976561953555585,
+        0.03713391586526807,
+        0.04010727206788573,
+        0.03226518067919603,
+        0.02596114991357439
+      ]
+    },
+    {
+      "identity": {
+        "name": "lactate",
+        "kind": "measurement_prediction",
+        "units": "g/L",
+        "basis": "concentration (L-lactate)",
+        "description": null
+      },
+      "experiment": "EXP012_R01",
+      "x_units": "s",
+      "x": [
+        57600.0,
+        88200.0,
+        144000.0,
+        172800.0,
+        262800.0,
+        327600.0,
+        401400.0,
+        432000.0,
+        489600.0,
+        518400.0,
+        576000.0,
+        601200.0,
+        662400.0,
+        691200.0,
+        788400.0
+      ],
+      "columns": null,
+      "values": [
+        0.29341820156986614,
+        0.5372495889282317,
+        1.2055666554390319,
+        1.6822378650957814,
+        3.4881550711209264,
+        4.850262084938617,
+        6.39939688684116,
+        6.94052899656683,
+        7.114765285918494,
+        7.177326587501252,
+        7.283172573635533,
+        7.324398073274008,
+        7.3992894372875675,
+        7.430457675896434,
+        7.483444319262829
+      ]
+    },
+    {
+      "identity": {
+        "name": "ammonium",
+        "kind": "measurement_prediction",
+        "units": "mmol/L",
+        "basis": "concentration (ammonium ion)",
+        "description": null
+      },
+      "experiment": "EXP012_R01",
+      "x_units": "s",
+      "x": [
+        57600.0,
+        88200.0,
+        144000.0,
+        172800.0,
+        262800.0,
+        327600.0,
+        401400.0,
+        432000.0,
+        489600.0,
+        518400.0,
+        576000.0,
+        601200.0,
+        662400.0,
+        691200.0,
+        788400.0
+      ],
+      "columns": null,
+      "values": [
+        0.37353587657000237,
+        0.683082522464356,
+        1.527738865013848,
+        2.1270501117540457,
+        4.373865370591485,
+        6.049800667615068,
+        7.992329276322448,
+        8.840162238813932,
+        9.804528102240031,
+        10.194751815105118,
+        10.843064207128675,
+        11.08658003513198,
+        11.57649163363995,
+        11.774669581377434,
+        12.290226985315865
+      ]
+    },
+    {
+      "identity": {
+        "name": "viable_cells",
+        "kind": "measurement_prediction",
+        "units": "g/L",
+        "basis": "concentration (1 formal g/L = 10^6 cells/mL (10^9 cells/L); viable cells)",
+        "description": null
+      },
+      "experiment": "EXP012_R02",
+      "x_units": "s",
+      "x": [
+        57600.0,
+        88200.0,
+        144000.0,
+        172800.0,
+        262800.0,
+        327600.0,
+        401400.0,
+        432000.0,
+        489600.0,
+        518400.0,
+        576000.0,
+        601200.0,
+        662400.0,
+        691200.0,
+        788400.0
+      ],
+      "columns": null,
+      "values": [
+        0.7245000806810405,
+        1.0104437422196542,
+        1.7774536674165913,
+        2.3138181895054286,
+        4.1737555451637105,
+        5.297419622793333,
+        6.390960758332865,
+        6.482207886618543,
+        5.337002361495046,
+        4.782172573118371,
+        3.8466859394081614,
+        3.501116519070481,
+        2.79501605631149,
+        2.507337576452819,
+        1.7393796135158501
+      ]
+    },
+    {
+      "identity": {
+        "name": "dead_cells",
+        "kind": "measurement_prediction",
+        "units": "g/L",
+        "basis": "concentration (1 formal g/L = 10^6 cells/mL (10^9 cells/L); dead cells)",
+        "description": null
+      },
+      "experiment": "EXP012_R02",
+      "x_units": "s",
+      "x": [
+        57600.0,
+        88200.0,
+        144000.0,
+        172800.0,
+        262800.0,
+        327600.0,
+        401400.0,
+        432000.0,
+        489600.0,
+        518400.0,
+        576000.0,
+        601200.0,
+        662400.0,
+        691200.0,
+        788400.0
+      ],
+      "columns": null,
+      "values": [
+        0.060340587646663786,
+        0.07029916133184122,
+        0.1004460610991048,
+        0.125228614297858,
+        0.24788382408126705,
+        0.3858060681232115,
+        0.7083319764408279,
+        1.07011577437777,
+        2.4180626132211467,
+        3.019097825320511,
+        4.0240909372920886,
+        4.396705034505614,
+        5.147420162095707,
+        5.456183051838798,
+        6.254598858867595
+      ]
+    },
+    {
+      "identity": {
+        "name": "glucose",
+        "kind": "measurement_prediction",
+        "units": "g/L",
+        "basis": "concentration (D-glucose)",
+        "description": null
+      },
+      "experiment": "EXP012_R02",
+      "x_units": "s",
+      "x": [
+        57600.0,
+        88200.0,
+        144000.0,
+        172800.0,
+        262800.0,
+        327600.0,
+        401400.0,
+        432000.0,
+        489600.0,
+        518400.0,
+        576000.0,
+        601200.0,
+        662400.0,
+        691200.0,
+        788400.0
+      ],
+      "columns": null,
+      "values": [
+        6.215475356438877,
+        5.888567833759928,
+        4.988749916095812,
+        4.3328779831465845,
+        2.6930037291346585,
+        2.090141884546075,
+        0.6962222039207713,
+        0.1827008202057079,
+        0.04380116393405176,
+        0.03908470980434049,
+        0.04335770117764905,
+        0.03864803545859905,
+        0.04598758757309775,
+        0.032839716756781094,
+        0.04433282039732392
+      ]
+    },
+    {
+      "identity": {
+        "name": "lactate",
+        "kind": "measurement_prediction",
+        "units": "g/L",
+        "basis": "concentration (L-lactate)",
+        "description": null
+      },
+      "experiment": "EXP012_R02",
+      "x_units": "s",
+      "x": [
+        57600.0,
+        88200.0,
+        144000.0,
+        172800.0,
+        262800.0,
+        327600.0,
+        401400.0,
+        432000.0,
+        489600.0,
+        518400.0,
+        576000.0,
+        601200.0,
+        662400.0,
+        691200.0,
+        788400.0
+      ],
+      "columns": null,
+      "values": [
+        0.27181721956143556,
+        0.49828302647290323,
+        1.1223343062894366,
+        1.5747826246336143,
+        3.323149633950862,
+        4.605248767703632,
+        6.169548545772218,
+        6.699970918372702,
+        6.963070982828534,
+        7.032383890435634,
+        7.143633258649709,
+        7.186752556277727,
+        7.267706811790491,
+        7.301765143311593,
+        7.3696085323466365
+      ]
+    },
+    {
+      "identity": {
+        "name": "ammonium",
+        "kind": "measurement_prediction",
+        "units": "mmol/L",
+        "basis": "concentration (ammonium ion)",
+        "description": null
+      },
+      "experiment": "EXP012_R02",
+      "x_units": "s",
+      "x": [
+        57600.0,
+        88200.0,
+        144000.0,
+        172800.0,
+        262800.0,
+        327600.0,
+        401400.0,
+        432000.0,
+        489600.0,
+        518400.0,
+        576000.0,
+        601200.0,
+        662400.0,
+        691200.0,
+        788400.0
+      ],
+      "columns": null,
+      "values": [
+        0.346199009178438,
+        0.6339064972169243,
+        1.423493290313289,
+        1.9932896198428076,
+        4.174619124541832,
+        5.75664800251953,
+        7.726625896610747,
+        8.516683771468792,
+        9.530750266100533,
+        9.929000652714707,
+        10.588712119306356,
+        10.835289475296634,
+        11.324104303610536,
+        11.526665786483282,
+        12.026149158704136
+      ]
+    }
+  ]
+}

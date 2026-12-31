@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "time_unit": "h",
+  "fields": {
+    "viable_cells": {
+      "species": "viable_cells",
+      "quantity": "concentration",
+      "unit": "g/L",
+      "event_side": "pre",
+      "time_key": "time_h",
+      "value_key": "value"
+    },
+    "dead_cells": {
+      "species": "dead_cells",
+      "quantity": "concentration",
+      "unit": "g/L",
+      "event_side": "pre",
+      "time_key": "time_h",
+      "value_key": "value"
+    },
+    "glucose": {
+      "species": "glucose",
+      "quantity": "concentration",
+      "unit": "g/L",
+      "event_side": "pre",
+      "time_key": "time_h",
+      "value_key": "value"
+    },
+    "lactate": {
+      "species": "lactate",
+      "quantity": "concentration",
+      "unit": "g/L",
+      "event_side": "pre",
+      "time_key": "time_h",
+      "value_key": "value"
+    },
+    "ammonium": {
+      "species": "ammonium",
+      "quantity": "concentration",
+      "unit": "mmol/L",
+      "event_side": "pre",
+      "time_key": "time_h",
+      "value_key": "value"
+    }
+  },
+  "$comment": "Measurement declaration for CHO-K1 fed-batch runs (Uhlendorff et al., 2026, Zenodo 10.5281/zenodo.20829178, CC BY 4.0). viable_cells and dead_cells use formal bookkeeping unit g/L with mw=1.0 g/mol in inputs/thermo.json so 1 formal g/L equals 10^6 cells/mL (10^9 cells/L). Samples represent pre-withdrawal vessel states (event_side='pre')."
+}

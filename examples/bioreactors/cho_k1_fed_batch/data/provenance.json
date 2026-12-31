@@ -1,0 +1,516 @@
+{
+  "schema_version": 1,
+  "upstream": {
+    "title": "Dataset Based on Chinese Hamster Ovary (CHO) Cultivations including Turbidity, Permittivity, O2 and CO2 Measurements",
+    "creators": [
+      "Uhlendorff, Selina",
+      "Fulek, Ruwen",
+      "Eimler, Jonas",
+      "Pein-Hackelbusch, Miriam",
+      "Frahm, Björn"
+    ],
+    "doi": "10.5281/zenodo.20829178",
+    "concept_doi": "10.5281/zenodo.20829177",
+    "companion_preprint_doi": "10.20944/preprints202611.0377.v1",
+    "license": "CC BY 4.0",
+    "license_uri": "https://creativecommons.org/licenses/by/4.0/",
+    "archive": {
+      "filename": "Dataset.zip",
+      "size_bytes": 227627771,
+      "md5": "71b2a35b7df2ed11644ec9f177453772",
+      "sha256": "46a6b92b77883d56df3be015895d93c85b2b2547121af0b8bc0a92f3fbefd17b"
+    }
+  },
+  "unit_and_physical_assumptions": {
+    "cell_bookkeeping_basis": "viable_cells and dead_cells use formal molecular weight mw = 1.0 g/mol in inputs/thermo.json so 1 formal g/L equals 10^6 cells/mL (10^9 cells/L).",
+    "feed_glucose_g_l": 20.0,
+    "feed_glucose_source": "Sartorius / Xell 4Cell Basic Feed product specification (20 g/L D-glucose).",
+    "stock_density_kg_l": 1.0,
+    "stock_density_justification": "Assumed 1.000 kg/L gravimetric-to-volume conversion matching the bioreactor control system's inline Liquid volume (L) integration within < 1.0% across all five fed-batch runs.",
+    "left_censoring_policy": "Raw .xlsx offline_MediumAnalysis leaves below-limit-of-detection (BLOD) readings blank (None), whereas aligned .csv files zero-fill those cells to 0.0. Curated CSVs preserve raw .xlsx blanks as NaN to avoid fabricating zero-valued early Lactate/Ammonium or left-censored post-depletion Glucose observations.",
+    "unmeasured_l_glutamine": "L-glutamine is not measured in the Zenodo offline assays; ammonium generation is modeled via lumped growth- and maintenance-associated kinetics."
+  },
+  "run_selection": {
+    "calibration_runs": [
+      "EXP012_R01",
+      "EXP012_R02"
+    ],
+    "holdout_runs": [
+      "EXP011_R01"
+    ],
+    "extracted_non_calibration_fed_batch_runs": [
+      "EXP010_R01",
+      "EXP010_R02"
+    ],
+    "excluded_runs": [
+      {
+        "run_id": "EXP011_R02",
+        "status": "excluded_contaminated",
+        "reason": "Bacterial contamination after ~51 h documented in Uhlendorff et al. (2026): dissolved O2 drops to 3.1% air saturation, ammonium spikes to 48.93 mmol/L, VCD collapses from 1.83 to 0.00 x 10^6 cells/mL, and feeding was terminated at 11.4 g.",
+        "peak_vcd_million_per_ml": 1.8333,
+        "max_ammonium_mmol_l": 48.9336,
+        "min_dissolved_o2_pct_air_sat": 3.06,
+        "total_feed_g": 11.43
+      }
+    ],
+    "basal_medium_compatibility_audit": {
+      "tcx6d_homogeneous_fed_batch_set": "EXP011_R01, EXP012_R01, and EXP012_R02 share identical initial osmolality (320-323 mOsmol/kg), early exponential growth rate (mu_0_48 = 0.030-0.034 1/h), glycolytic lactate yield (~0.70 g/g), and bleed-free fed-batch operation without post-depletion lactate re-consumption.",
+      "tc42_exp010_incompatibility": "EXP010_R01 and EXP010_R02 exhibit lower initial osmolality (298-299 mOsmol/kg, matching TC-42 batch runs EXP001-EXP007), an ~18 h initial lag (mu_0_48 = 0.013-0.017 1/h), ~2x higher biomass yield on glucose, lower lactate yield (~0.48 g/g), 817-857 g total feed, and four large bleed withdrawals (87-300 mL). Pooling EXP010 with EXP012 inflates reduced chi-square s^2 by >20x (59.3 vs 2.7). EXP010_R01/R02 are retained in data/ for recipe and bleed volume-closure verification but excluded from TCX6D kinetic calibration.",
+      "batch_runs_exp001_to_exp009": "Batch runs EXP001-EXP009 exhibit post-glucose-depletion lactate re-consumption at low osmolality (~260-280 mOsmol/kg), outside the high-lactate fed-batch kinetic regime modeled here."
+    }
+  },
+  "run_audits": {
+    "EXP010_R01": {
+      "n_offline_rows": 23,
+      "runtime_h": 328.5,
+      "initial_osmolality_mosmol_kg": 299.0,
+      "xlsx_none_vs_csv_zero_count": 10,
+      "xlsx_none_vs_csv_zero_examples": [
+        {
+          "time_h": 0.0,
+          "column": "Lactate (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 0.0,
+          "column": "Ammonium (mM)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 17.5,
+          "column": "Ammonium (mM)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 217.5,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 233.5,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 242.0,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 257.5,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 285.5,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 312.5,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 328.5,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        }
+      ],
+      "raw_xlsx_online_feed_max_dt_h": 0.01667,
+      "raw_xlsx_online_naoh_max_dt_h": 0.05833,
+      "aligned_inline_csv_gaps_gt_0p5h": [],
+      "cedex_vcd_sem_median_million_per_ml": 0.141696,
+      "cedex_tcd_sem_median_million_per_ml": 0.173205,
+      "volume_closure_max_rel_err_pct": 0.2248,
+      "bleed_count": 4
+    },
+    "EXP010_R02": {
+      "n_offline_rows": 23,
+      "runtime_h": 328.5,
+      "initial_osmolality_mosmol_kg": 298.0,
+      "xlsx_none_vs_csv_zero_count": 9,
+      "xlsx_none_vs_csv_zero_examples": [
+        {
+          "time_h": 0.0,
+          "column": "Lactate (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 0.0,
+          "column": "Ammonium (mM)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 17.5,
+          "column": "Ammonium (mM)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 233.5,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 242.0,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 257.5,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 285.5,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 312.5,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 328.5,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        }
+      ],
+      "raw_xlsx_online_feed_max_dt_h": 0.00889,
+      "raw_xlsx_online_naoh_max_dt_h": 0.00861,
+      "aligned_inline_csv_gaps_gt_0p5h": [],
+      "cedex_vcd_sem_median_million_per_ml": 0.145297,
+      "cedex_tcd_sem_median_million_per_ml": 0.088192,
+      "volume_closure_max_rel_err_pct": 0.2225,
+      "bleed_count": 4
+    },
+    "EXP011_R01": {
+      "n_offline_rows": 17,
+      "runtime_h": 195.0,
+      "initial_osmolality_mosmol_kg": 320.0,
+      "xlsx_none_vs_csv_zero_count": 8,
+      "xlsx_none_vs_csv_zero_examples": [
+        {
+          "time_h": 0.0,
+          "column": "Lactate (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 0.0,
+          "column": "Ammonium (mM)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 3.0,
+          "column": "Lactate (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 3.0,
+          "column": "Ammonium (mM)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 162.5,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 171.0,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 186.0,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 195.0,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        }
+      ],
+      "raw_xlsx_online_feed_max_dt_h": 0.00861,
+      "raw_xlsx_online_naoh_max_dt_h": 0.05,
+      "aligned_inline_csv_gaps_gt_0p5h": [],
+      "cedex_vcd_sem_median_million_per_ml": 0.040552,
+      "cedex_tcd_sem_median_million_per_ml": 0.053333,
+      "volume_closure_max_rel_err_pct": 0.91,
+      "bleed_count": 0
+    },
+    "EXP012_R01": {
+      "n_offline_rows": 16,
+      "runtime_h": 219.0,
+      "initial_osmolality_mosmol_kg": 323.0,
+      "xlsx_none_vs_csv_zero_count": 10,
+      "xlsx_none_vs_csv_zero_examples": [
+        {
+          "time_h": 0.0,
+          "column": "Lactate (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 0.0,
+          "column": "Ammonium (mM)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 120.0,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 136.0,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 144.0,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 160.0,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 167.0,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 184.0,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 192.0,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 219.0,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        }
+      ],
+      "raw_xlsx_online_feed_max_dt_h": 0.00861,
+      "raw_xlsx_online_naoh_max_dt_h": 0.05833,
+      "aligned_inline_csv_gaps_gt_0p5h": [
+        {
+          "start_h": 53.916667,
+          "end_h": 73.266667,
+          "duration_h": 19.35,
+          "feed_before_g": 9.22,
+          "feed_after_g": 52.95,
+          "naoh_before_g": 2.5,
+          "naoh_after_g": 12.7,
+          "volume_before_l": 0.53673,
+          "volume_after_l": 0.58563
+        },
+        {
+          "start_h": 112.183333,
+          "end_h": 115.833333,
+          "duration_h": 3.65,
+          "feed_before_g": 205.02,
+          "feed_after_g": 209.2,
+          "naoh_before_g": 44.94,
+          "naoh_after_g": 47.89,
+          "volume_before_l": 0.75997,
+          "volume_after_l": 0.7671
+        },
+        {
+          "start_h": 120.866667,
+          "end_h": 136.283333,
+          "duration_h": 15.416667,
+          "feed_before_g": 215.0,
+          "feed_after_g": 230.84,
+          "naoh_before_g": 48.87,
+          "naoh_after_g": 48.82,
+          "volume_before_l": 0.76888,
+          "volume_after_l": 0.77967
+        },
+        {
+          "start_h": 151.283333,
+          "end_h": 159.966667,
+          "duration_h": 8.683333,
+          "feed_before_g": 243.82,
+          "feed_after_g": 250.88,
+          "naoh_before_g": 48.84,
+          "naoh_after_g": 48.86,
+          "volume_before_l": 0.78769,
+          "volume_after_l": 0.79475
+        },
+        {
+          "start_h": 191.433333,
+          "end_h": 192.5,
+          "duration_h": 1.066667,
+          "feed_before_g": 267.86,
+          "feed_after_g": 268.23,
+          "naoh_before_g": 48.81,
+          "naoh_after_g": 48.89,
+          "volume_before_l": 0.79668,
+          "volume_after_l": 0.79213
+        },
+        {
+          "start_h": 195.55,
+          "end_h": 219.166667,
+          "duration_h": 23.616667,
+          "feed_before_g": 268.91,
+          "feed_after_g": 274.39,
+          "naoh_before_g": 48.86,
+          "naoh_after_g": 49.03,
+          "volume_before_l": 0.79278,
+          "volume_after_l": 0.79343
+        }
+      ],
+      "cedex_vcd_sem_median_million_per_ml": 0.071259,
+      "cedex_tcd_sem_median_million_per_ml": 0.086859,
+      "volume_closure_max_rel_err_pct": 0.2866,
+      "bleed_count": 0
+    },
+    "EXP012_R02": {
+      "n_offline_rows": 16,
+      "runtime_h": 219.0,
+      "initial_osmolality_mosmol_kg": 322.0,
+      "xlsx_none_vs_csv_zero_count": 11,
+      "xlsx_none_vs_csv_zero_examples": [
+        {
+          "time_h": 0.0,
+          "column": "Lactate (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 0.0,
+          "column": "Ammonium (mM)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 111.5,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 120.0,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 136.0,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 144.0,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 160.0,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 167.0,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 184.0,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 192.0,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        },
+        {
+          "time_h": 219.0,
+          "column": "Glucose (g/L)",
+          "xlsx_value": null,
+          "aligned_csv_value": 0.0
+        }
+      ],
+      "raw_xlsx_online_feed_max_dt_h": 0.01667,
+      "raw_xlsx_online_naoh_max_dt_h": 0.01667,
+      "aligned_inline_csv_gaps_gt_0p5h": [
+        {
+          "start_h": 127.666667,
+          "end_h": 136.183333,
+          "duration_h": 8.516667,
+          "feed_before_g": 221.85,
+          "feed_after_g": 231.61,
+          "naoh_before_g": 48.92,
+          "naoh_after_g": 48.94,
+          "volume_before_l": 0.77575,
+          "volume_after_l": 0.78053
+        }
+      ],
+      "cedex_vcd_sem_median_million_per_ml": 0.080898,
+      "cedex_tcd_sem_median_million_per_ml": 0.121244,
+      "volume_closure_max_rel_err_pct": 0.0503,
+      "bleed_count": 0
+    }
+  },
+  "extracted_sha256_lf": {
+    "EXP010_R01_offline.csv": "69399375dbb23f44e63d465de3063ef808197407916d2d866c6a62acb063bed6",
+    "EXP010_R02_offline.csv": "6506518f010b53194161ebce4b4971945b07b3edd3613ab17fb50e333ce3514d",
+    "EXP011_R01_offline.csv": "ccd1b1d2ec699bb28c041b83fa9ac55c0172aaaedbdeb4ae0bb8093304a44c3e",
+    "EXP012_R01_offline.csv": "c3c714a89824305963c9045c22355553467cdc12850ce755abdd1fac49d06031",
+    "EXP012_R02_offline.csv": "cea8a8ceb6d6cd1e8060c20baa9a2fdc34351b8d3c8c6a1aae450f4cb156c23d",
+    "recipes_extracted.json": "9d353303f959fefae95581253ed3ca346912c34a09488b137066a42c72e3e97b",
+    "observations_declaration.json": "0bfbbd8668d16f01d5c52381eaa60a5c8bdb36f02fa6581d8b068836213b32f5",
+    "ATTRIBUTION.md": "dd331fb126a456874a9d9fa1ab157f6935fe24dbd5524b7a459ac782bd7eb97f"
+  }
+}
