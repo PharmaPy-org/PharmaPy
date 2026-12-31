@@ -899,7 +899,7 @@ class NativeBioreactorAssembly:
         return [(time, event) for time, event in _ordered_events(self.events, self.event_time_unit)
                 if self.time_grid[0] <= time <= self.time_grid[-1]]
 
-    def input_audit(self):
+    def input_audit(self) -> dict:
         """Report construction assumptions and missing feed composition.
 
         Returns
@@ -910,15 +910,59 @@ class NativeBioreactorAssembly:
             ``construction`` records initial model choices and qualification
             scopes; it is independent of subsequent solver state mutations.
         """
-        incomplete = [dict(time_s=time,
-                           composition=_feed_composition(event))
-                      for time, event in self._schedule()
-                      if event["event_type"] in {"feed", "stock_to_target", "flow"}
-                      and not (event['event_type'] == 'flow' and event['volume_l_h'] == 0.)
-                      and _feed_composition(event) in {"unknown", "unspecified"}]
+        return self._input_audit(self._schedule())
+
+    def _input_audit(self, scheduled) -> dict:
+        """Check the composition of additions in a selected schedule.
+
+        Parameters
+        ----------
+        scheduled : iterable
+            Pairs of time [s] and normalized operation.
+
+        Returns
+        -------
+        dict
+            Construction assumptions and incompletely specified additions.
+        """
+        incomplete = []
+        for time, event in scheduled:  # [s], operation
+            if event['event_type'] not in {'feed', 'stock_to_target', 'flow'}:
+                continue
+            if event.get('volume_l_h') == 0.:
+                continue
+            composition = _feed_composition(event)
+            if composition in {'unknown', 'unspecified'}:
+                incomplete.append(dict(time_s=time, composition=composition))
         return {"feed_composition": "INCOMPLETE" if incomplete else "COMPLETE",
                 "incomplete_additions": incomplete, 'construction': deepcopy(self.construction)}
 
+    def balance_report(self, histories, **evidence) -> dict:
+        """Apply the existing inventory ledger audit to this assembly.
+
+        Parameters
+        ----------
+        histories : sequence
+            Accepted native histories, masses [kg] and times [s].
+        **evidence : dict
+            Independently supplied ledger [kg/s], jumps [kg], integration-error
+            bounds [kg], budgets [kg], and optional invariant coefficients and
+            budgets in the units documented by ``diagnostics.inventory_report``.
+
+        Returns
+        -------
+        dict
+            Existing passed/failed/unresolved/not-assessable accounting report.
+            Missing sources or composition are never inferred from endpoints.
+
+        Raises
+        ------
+        ValueError
+            Ledger shapes, signs, units-by-contract, invariant definitions, or
+            budgets are invalid, as validated by ``diagnostics.inventory_report``.
+        """
+        from .diagnostics import inventory_report
+        return inventory_report(self, histories, **evidence)
 
     def _apply_event(self, event: Mapping) -> None:
         """Apply one operation in declared order using existing material tools.
@@ -939,14 +983,76 @@ class NativeBioreactorAssembly:
             _apply_material_event(self.phase, event, self.carrier_density_kg_l,
                                   self.carrier_species)
 
+    def diagnostics(self, histories: tuple, *, depletion_tolerance_mmol: float = 1e-9) -> dict:
+        """Inspect saved inventories; no additional reactor solves or rate changes.
 
-    def _snapshot(self, time: float):
+        Parameters
+        ----------
+        histories : tuple
+            Native results returned by ``solve``. The feed audit includes
+            operations whose post-event state appears in these histories.
+        depletion_tolerance_mmol : float, optional
+            Amount at or below which a previously positive species counts as
+            depleted [mmol]. Default 1e-9 mmol. This is a reporting threshold
+            only; it changes no rate or constraint, so set it below the
+            smallest inventory considered physically meaningful.
+
+        Returns
+        -------
+        dict
+            Input audit, conservation audit, volume basis and first depletion
+            of each species, plus optimization diagnostics when available.
+
+        Raises
+        ------
+        ValueError
+            The tolerance is invalid or a history contains nonfinite inventories.
+        """
+        from .diagnostics import _boundary_rows, _segments
+
+        if not _finite_number(depletion_tolerance_mmol) or depletion_tolerance_mmol < 0.:
+            raise ValueError("depletion tolerance must be finite and nonnegative")
+        names = tuple(self.phase.name_species)
+        segments = _segments(histories, 'mass_j_liquid0', names)
+        boundaries = _boundary_rows(histories, segments)
+        recipe = _ordered_events(self.events, self.event_time_unit)
+        report = self._input_audit((time, event) for time, event in recipe
+                                   if (time, 'post') in boundaries)
+        seen_positive, depleted = set(), {}
+        for times, masses in segments:
+            amounts = BioreactorUnitConverter.convert(  # [mmol]
+                masses, 'kg', 'mmol', molecular_weight_g_mol=self.phase.mw)
+            for time, row in zip(times, amounts):
+                for name, amount in zip(names, row):
+                    if name == self.carrier_species:
+                        continue
+                    if amount > depletion_tolerance_mmol:
+                        seen_positive.add(name)
+                    elif name in seen_positive and name not in depleted:
+                        depleted[name] = dict(species=name, first_depletion_time_s=float(time),
+                                              amount_mmol=float(amount))
+        report["conservation"] = self.mechanism.audit_conservation()
+        solution = getattr(self.mechanism, 'last_solution', None)
+        report['optimization'] = None if solution is None else solution.diagnostics()
+        report['optimization_scope'] = 'Last evaluated closure only; not a trajectory-wide feasibility audit.'
+        report['volume_basis'] = ('Working volume: declared inlet flows and scheduled material operations.'
+                                  if self.phase.get_mechanism(WorkingVolume) is not None else
+                                  'Native phase mass and density; biological state inventories are separate.')
+        report["depletions"] = list(depleted.values())
+        report["depletion_scope"] = (
+            "First recorded depletion after a positive inventory; times have output-grid resolution. "
+            "Reaction dependencies are structural possibilities, not proof of active flux limitation.")
+        return report
+
+    def _snapshot(self, time: float, side: str):
         """Record one event side through the native result pipeline.
 
         Parameters
         ----------
         time : float
             Endpoint time [s].
+        side : str
+            Position before (pre) or after (post) the operation.
 
         Returns
         -------
@@ -955,7 +1061,9 @@ class NativeBioreactorAssembly:
         """
         state = self.unit.complete_state({}, time)  # [native state units]
         packed = self.unit.solver_state_collection.pack(state)  # [native state units]
-        return self.unit.retrieve_results(np.array([time]), packed[None, :])
+        result = self.unit.retrieve_results(np.array([time]), packed[None, :])
+        result.event_side = side
+        return result
 
     def solve(self, *, verbose: bool = False, report_times=None) -> tuple:
         """Execute scheduled operations between native reactor solves.
@@ -1033,7 +1141,7 @@ class NativeBioreactorAssembly:
         self._applied_endpoint_time = None  # [s]
         histories = []
         if any(time == initial_time and event['event_type'] != 'flow' for time, event in scheduled):
-            histories.append(self._snapshot(initial_time))
+            histories.append(self._snapshot(initial_time, 'pre'))
         for start, end in zip(boundaries[:-1], boundaries[1:]):
             for time, event in scheduled:
                 if time == start:
@@ -1052,7 +1160,7 @@ class NativeBioreactorAssembly:
                 self._apply_event(event)
             if any(event['event_type'] == 'flow' for event in terminal):
                 self.unit._compile_stream_workspaces()
-            histories.append(self._snapshot(final_time))
+            histories.append(self._snapshot(final_time, 'post'))
         self._reset_required = False
         self._applied_endpoint_time = final_time  # [s]
         return tuple(histories)
