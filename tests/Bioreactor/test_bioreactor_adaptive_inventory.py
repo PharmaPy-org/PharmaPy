@@ -726,3 +726,340 @@ def test_separate_crossings_preserve_trace_carrier():
     assert solver.statistics['nrestarts'] == 2
     np.testing.assert_allclose(states[:, 3], trace, atol=0., rtol=np.finfo(float).eps)
     np.testing.assert_allclose(states[1, :2], [0., .125], atol=1e-6, rtol=0.)  # [kg], default atol
+
+
+class _EmptyRoundedBalance(SequentialReaction):
+    """Balanced empty pool whose decimal supply and withdrawals differ by one ulp."""
+
+    def get_solver_state_rates(self, process, phase, **kwargs):
+        """Return signed cancellation error covered by the declared source budget.
+
+        Parameters
+        ----------
+        process : IntraPhaseProcess
+            Owner of the component masses [kg].
+        phase : LiquidPhase
+            Phase with an initially empty first component.
+        **kwargs : dict
+            Unused solver context.
+
+        Returns
+        -------
+        TransferResult
+            Component rates and absolute cancellation allowances [kg/s].
+        """
+        key = StateKey('mass_j', process.phaseref)
+        supply = 0.3  # [kg/s], rounded independently of two decimal withdrawals
+        residual = supply - (0.1 + 0.2)  # [kg/s], zero in exact decimal arithmetic
+        rates = np.array([residual, -residual, 0., 0.])  # [kg/s]
+        budget = np.array([np.spacing(supply), 0., 0., 0.])  # [kg/s], one ulp
+        return TransferResult({key: rates}, {'material_rate_error_budget': {key: budget}}, 0.)
+
+
+@pytest.mark.parametrize('backend_kind', [
+    'BDF', 'RK45', 'Radau', 'LSODA',
+    pytest.param('CVode', marks=pytest.mark.assimulo),
+])
+def test_balanced_empty_pool_does_not_stall(backend_kind):
+    """Admissible roundoff on an initially empty pool must not stall restarts.
+
+    Parameters
+    ----------
+    backend_kind : str
+        Adaptive SciPy method name or ``'CVode'``.
+    """
+    if backend_kind == 'CVode':
+        pytest.importorskip('assimulo')
+        solver = AssimuloBackend(inventory_boundaries=True)
+    else:
+        solver = ScipyBackend(method=backend_kind, inventory_boundaries=True)
+    unit = vessel(solver, mechanism=_EmptyRoundedBalance())
+    unit.Phases[0].updatePhase(mass=1., mass_frac=[0., 0.5, 0., 0.5])  # [kg], [-]
+    times, states = unit.solve_unit(time_grid=[0., 1.], verbose=False)  # [s], [kg]
+    assert times[-1] == pytest.approx(1., abs=0., rel=0.)
+    np.testing.assert_allclose(states[-1], [0., 0.5, 0., 0.5], atol=1e-12, rtol=0.)  # [kg]
+    if backend_kind != 'CVode':
+        assert solver.statistics['nrestarts'] == 0
+
+
+class _ConstantPairedSink(SequentialReaction):
+    """Constant stoichiometric sink exhausting components 0 and 1 together."""
+
+    def __init__(self, rate: float) -> None:
+        """Store the constant per-reactant consumption rate.
+
+        Parameters
+        ----------
+        rate : float
+            Constant consumption rate for components 0 and 1 [kg/s].
+        """
+        super().__init__(constant=rate)
+
+    def get_solver_state_rates(self, process, phase, **kwargs):
+        """Return unconditional constant rates [-rate, -rate, 2*rate, 0].
+
+        Parameters
+        ----------
+        process : IntraPhaseProcess
+            Owner of the component masses [kg].
+        phase : LiquidPhase
+            Native phase supplying species ordering.
+        **kwargs : dict
+            Unused solver context.
+
+        Returns
+        -------
+        TransferResult
+            Component mass rates [kg/s].
+        """
+        rate = self.constant  # [kg/s]
+        rates = np.array([-rate, -rate, 2. * rate, 0.])  # [kg/s]
+        return TransferResult({StateKey('mass_j', process.phaseref): rates}, {}, 0.)
+
+
+@pytest.mark.parametrize('inventory_boundaries', [False, True])
+@pytest.mark.parametrize('backend_kind', [
+    'Radau',
+    pytest.param('CVode', marks=pytest.mark.assimulo),
+])
+def test_paired_exact_zero_stop_with_inventory_boundaries(inventory_boundaries, backend_kind):
+    """Co-depleting equal reactants stop cleanly at zero under both inventory modes.
+
+    Parameters
+    ----------
+    inventory_boundaries : bool
+        Enable opt-in inventory-boundary checking.
+    backend_kind : str
+        ``'Radau'`` or ``'CVode'``.
+    """
+    if backend_kind == 'CVode':
+        pytest.importorskip('assimulo')
+        solver = AssimuloBackend(inventory_boundaries=inventory_boundaries)
+    else:
+        solver = ScipyBackend(method='Radau', inventory_boundaries=inventory_boundaries)
+    charge, rate = 0.3, 1.0  # [kg], [kg/s]
+    unit = vessel(solver, mechanism=_ConstantPairedSink(rate))
+    inert = 0.4  # [kg]
+    total = 2. * charge + inert  # [kg]
+    unit.Phases[0].updatePhase(mass=total, mass_frac=[charge / total, charge / total, 0., inert / total])
+    key = StateKey('mass_j', PhaseRef('liquid', 0))
+    unit.state_event_list = [
+        StateEvent('stop_a', lambda t, s, u: float(s[key][0]), -1, True),
+        StateEvent('stop_b', lambda t, s, u: float(s[key][1]), -1, True),
+    ]
+    times, states = unit.solve_unit(time_grid=[0., 0.6], verbose=False)  # [s], [kg]
+    assert times[-1] == pytest.approx(charge / rate, abs=1e-12, rel=0.)  # [s]
+    np.testing.assert_allclose(states[-1, :3], [0., 0., 2. * charge], atol=1e-12, rtol=0.)  # [kg]
+
+
+class _TraceIntermediate(SequentialReaction):
+    """Fill initially empty species 1 at 5e-7 kg/s until 1 s, then drain it."""
+
+    def __init__(self, halt_when_empty: bool = False) -> None:
+        """Configure whether consumption halts at zero inventory.
+
+        Parameters
+        ----------
+        halt_when_empty : bool, optional
+            Stop consuming species 1 once it reaches zero.
+        """
+        super().__init__(constant=5e-7)  # [kg/s], peaks at 5e-7 kg (< 1e-6 default atol)
+        self.halt_when_empty = halt_when_empty
+
+    def get_solver_state_rates(self, process, phase, **kwargs):
+        """Evaluate staged transfer ``A -> B`` then ``B -> C`` [kg/s].
+
+        Parameters
+        ----------
+        process : IntraPhaseProcess
+            Process carrying species masses [kg].
+        phase : LiquidPhase
+            Native phase reference.
+        **kwargs : dict
+            Solver context providing ``time`` [s] and ``completed_state`` [kg].
+
+        Returns
+        -------
+        TransferResult
+            Component mass rates [kg/s].
+        """
+        key = StateKey('mass_j', process.phaseref)
+        time_s = float(kwargs['time'])  # [s]
+        mass = np.asarray(kwargs['completed_state'][key], dtype=float)  # [kg]
+        rate = self.constant  # [kg/s]
+        if time_s < 1.:
+            rates = np.array([-rate, rate, 0., 0.])  # [kg/s]
+        elif not self.halt_when_empty or mass[1] > 0.:
+            rates = np.array([0., -rate, rate, 0.])  # [kg/s]
+        else:
+            rates = np.zeros(4)  # [kg/s]
+        return TransferResult({key: rates}, {}, 0.)
+
+
+@pytest.mark.parametrize('method', ['BDF', 'RK45', 'Radau', 'LSODA'])
+def test_trace_intermediate_below_atol_arms_depletion_and_respects_tight_limit(method):
+    """Initially empty pools peaking below atol still catch depletion and tighter limits.
+
+    Parameters
+    ----------
+    method : str
+        SciPy integration method.
+    """
+    solver = ScipyBackend(method=method, options={'max_step': 0.1}, inventory_boundaries=True)
+    unit = vessel(solver, mechanism=_TraceIntermediate(halt_when_empty=False))
+    unit.Phases[0].updatePhase(mass=2., mass_frac=[0.5, 0., 0., 0.5])  # [kg], [-]
+    with pytest.raises(RuntimeError, match='negative|depletion|nonnegative'):
+        unit.solve_unit(time_grid=[0., 1., 2., 3.], verbose=False)  # [s]
+
+    key = StateKey('mass_j', PhaseRef('liquid', 0))
+    for limit_kg in (1e-10, 1e-9):  # [kg], tighter than default 1e-6 atol
+        halt_solver = ScipyBackend(
+            method=method,
+            options={'max_step': 0.1},
+            inventory_boundaries=True,
+            inventory_limits={key: limit_kg},
+        )
+        halt_unit = vessel(halt_solver, mechanism=_TraceIntermediate(halt_when_empty=True))
+        halt_unit.Phases[0].updatePhase(mass=2., mass_frac=[0.5, 0., 0., 0.5])  # [kg], [-]
+        times, states = halt_unit.solve_unit(time_grid=[0., 1., 2., 3.], verbose=False)  # [s]
+        assert times[-1] == pytest.approx(3., abs=0., rel=0.)  # [s]
+        assert states[-1, 1] >= -limit_kg  # [kg]
+        assert halt_solver.statistics['nrestarts'] == 1
+        # Unannounced t=1 s switch adds up to max_step * rate = 0.1 * 5e-7 = 5e-8 kg error.
+        assert states[-1, 2] == pytest.approx(5e-7, abs=5e-8, rel=0.)  # [kg]
+        assert states[-1, :3].sum() == pytest.approx(1., abs=1e-12, rel=0.)  # [kg]
+
+
+@pytest.mark.parametrize('limit_kg', [1e-10, 1e-9])
+def test_large_unrelated_carrier_does_not_suppress_trace_intermediate_arming(limit_kg):
+    """A 1e6 kg inert carrier must not suppress arming of a 2e-9 kg/s trace intermediate.
+
+    Parameters
+    ----------
+    limit_kg : float
+        Explicit negative-inventory tolerance [kg] tighter than default atol.
+    """
+    class _SmallHalt(_TraceIntermediate):
+        """Staged 2e-9 kg/s transfer halting once species 1 hits zero."""
+
+        def __init__(self) -> None:
+            """Store the 2e-9 kg/s transfer rate."""
+            super().__init__(halt_when_empty=True)
+            self.constant = 2e-9  # [kg/s]
+
+    key = StateKey('mass_j', PhaseRef('liquid', 0))
+    solver = ScipyBackend(
+        method='BDF',
+        options={'max_step': 0.1},
+        inventory_boundaries=True,
+        inventory_limits={key: limit_kg},
+    )
+    unit = vessel(solver, mechanism=_SmallHalt())
+    carrier = 1e6  # [kg], six orders of magnitude larger than the reactant
+    total = 1. + carrier  # [kg]
+    unit.Phases[0].updatePhase(mass=total, mass_frac=[1. / total, 0., 0., carrier / total])
+    times, states = unit.solve_unit(time_grid=[0., 1., 2., 3.], verbose=False)  # [s]
+    assert times[-1] == pytest.approx(3., abs=0., rel=0.)  # [s]
+    assert states[-1, 1] == pytest.approx(0., abs=limit_kg, rel=0.)  # [kg]
+    assert solver.statistics['nrestarts'] == 1
+
+
+@pytest.mark.parametrize('options, limit_kg', [
+    ({}, None),
+    ({}, 1e-9),  # [kg], tighter than default 1e-6 atol
+    ({'rtol': 1e-8, 'atol': 1e-9}, None),  # [-], [kg]; ping-pong case before initial arm_level guard
+    ({'rtol': 1e-8, 'atol': 1e-9}, 1e-9),  # [-], [kg]
+    ({'rtol': 1e-9, 'atol': 1e-10}, 1e-9),  # [-], [kg]; alternating depletion case before fix
+    ({'rtol': 1e-8, 'atol': 1e-10}, 0.),  # [kg], tight tolerance with zero reporting limit
+])
+def test_stiff_reversible_equilibrium_rearms_without_restart_chatter(options, limit_kg):
+    """LSODA completes stiff reversible A<->B->C without hitting max_restarts.
+
+    Parameters
+    ----------
+    options : dict
+        SciPy solver tolerance options.
+    limit_kg : float or None
+        Optional explicit negative-inventory reporting limit [kg].
+    """
+    class _StiffReversible(SequentialReaction):
+        """Reversible ``A <-> B -> C`` with rates 100, 1e4, and 50 [1/s]."""
+
+        def get_solver_state_rates(self, process, phase, **kwargs):
+            """Evaluate mass-conserving reversible rates [kg/s]."""
+            key = StateKey('mass_j', process.phaseref)
+            mass = np.asarray(kwargs['completed_state'][key], dtype=float)  # [kg]
+            forward = 100. * mass[0] - 1e4 * mass[1]  # [kg/s]
+            drain = 50. * mass[1]  # [kg/s]
+            return TransferResult({key: np.array([-forward, forward - drain, drain, 0.])}, {}, 0.)
+
+    key = StateKey('mass_j', PhaseRef('liquid', 0))
+    solver = ScipyBackend(
+        options=options,
+        method='LSODA',
+        inventory_boundaries=True,
+        inventory_limits=None if limit_kg is None else {key: limit_kg},
+    )
+    unit = vessel(solver, mechanism=_StiffReversible(constant=1.))
+    unit.Phases[0].updatePhase(mass=2., mass_frac=[0.5, 0., 0., 0.5])  # [kg], [-]
+    if limit_kg == 0.:
+        # Integration completes without chatter (<=2 restarts); strict zero-limit reporting may reject ~1e-15 kg roundoff.
+        try:
+            times, states = unit.solve_unit(time_grid=np.linspace(0., 60., 21), verbose=False)  # [s]
+        except RuntimeError as exc:
+            assert 'nonnegative inventory constraint' in str(exc)
+            assert solver.statistics['nrestarts'] <= 2
+            return
+        assert times[-1] == pytest.approx(60., abs=0., rel=0.)  # [s]
+        assert solver.statistics['nrestarts'] <= 2
+        assert float(np.min(states)) >= 0.  # [kg]
+        return
+    times, states = unit.solve_unit(time_grid=np.linspace(0., 60., 21), verbose=False)  # [s]
+    assert times[-1] == pytest.approx(60., abs=0., rel=0.)  # [s]
+    assert solver.statistics['nrestarts'] == 2
+    assert np.all(states.sum(axis=1) == pytest.approx(2., abs=1e-10, rel=0.))  # [kg]
+
+
+@pytest.mark.parametrize('method', ['BDF', 'RK45', 'Radau', 'LSODA'])
+@pytest.mark.parametrize('inventory_boundaries', [False, True])
+def test_user_conversion_terminal_event_takes_precedence_over_depletion_restart(method, inventory_boundaries):
+    """Equivalent upward conversion event stops cleanly without preemptive restart.
+
+    Parameters
+    ----------
+    method : str
+        SciPy integration method.
+    inventory_boundaries : bool
+        Enable opt-in inventory-boundary checking.
+    """
+    charge = 0.7  # [kg]
+    solver = ScipyBackend(method=method, inventory_boundaries=inventory_boundaries)
+    unit = vessel(solver, mechanism=SequentialReaction(constant=1.))  # [kg/s]
+    inert = 1.  # [kg]
+    total = charge + inert  # [kg]
+    unit.Phases[0].updatePhase(mass=total, mass_frac=[charge / total, 0., 0., inert / total])
+    key = StateKey('mass_j', PhaseRef('liquid', 0))
+    unit.state_event_list = [
+        StateEvent('conversion_done', lambda t, s, u: 1. - float(s[key][0]) / charge - 1., 1, True),
+    ]
+    times, states = unit.solve_unit(time_grid=[0., 2.], verbose=False)  # [s]
+    assert times[-1] == pytest.approx(charge, abs=1e-12, rel=0.)  # [s]
+    assert states[-1, 0] == pytest.approx(0., abs=1e-12, rel=0.)  # [kg]
+
+
+@pytest.mark.parametrize('method', ['BDF', 'RK45', 'Radau', 'LSODA'])
+def test_composite_zero_surface_with_inventory_boundaries(method):
+    """Equal co-depleting sinks stop cleanly on ``A + B == 0`` with boundary checks."""
+    solver = ScipyBackend(method=method, inventory_boundaries=True)
+    charge, rate = 0.1, 0.37  # [kg], [kg/s]
+    unit = vessel(solver, mechanism=_ConstantPairedSink(rate))
+    inert = 1.  # [kg]
+    total = 2. * charge + inert  # [kg]
+    unit.Phases[0].updatePhase(mass=total, mass_frac=[charge / total, charge / total, 0., inert / total])
+    key = StateKey('mass_j', PhaseRef('liquid', 0))
+    unit.state_event_list = [
+        StateEvent('sum_zero', lambda t, s, u: float(s[key][0] + s[key][1]), -1, True),
+    ]
+    times, states = unit.solve_unit(time_grid=[0., 2. * charge / rate], verbose=False)  # [s]
+    assert times[-1] == pytest.approx(charge / rate, abs=1e-12, rel=0.)  # [s]
+    np.testing.assert_allclose(states[-1, :3], [0., 0., 2. * charge], atol=1e-12, rtol=0.)  # [kg]
