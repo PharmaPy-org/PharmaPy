@@ -2181,8 +2181,12 @@ class LiquidPhase(BasePhase):
             verbose=verbose,
             **kwargs,
         )
-        self.cp_liq = np.atleast_2d(self.cp_liq)
-        self.p_vap = np.atleast_2d(self.p_vap)
+        # ParseDatabase leaves out a list property that no species supplies
+        # (#414), and the property methods report it as missing where a
+        # result needs it.
+        for name in ('cp_liq', 'p_vap'):
+            if hasattr(self, name):
+                setattr(self, name, np.atleast_2d(getattr(self, name)))
 
     
 
