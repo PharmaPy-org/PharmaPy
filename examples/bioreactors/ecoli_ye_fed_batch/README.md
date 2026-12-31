@@ -65,7 +65,7 @@ It preserves the existing biomass conversion and excludes upstream simulations.
 
 ```sh
 python examples/bioreactors/ecoli_ye_fed_batch/prepare_reference.py /path/to/checkout
-python -m pytest tests/Bioreactor/verify_bioreactor_source_records.py
+python -m pytest -s tests/Bioreactor/verify_bioreactor_source_records.py
 ```
 
 In the first notebook cell containing code, set
@@ -73,6 +73,25 @@ In the first notebook cell containing code, set
 `outputs/reference/`. Keep generated records and inputs local.
 `reference/observations.json` maps measured concentrations to
 `read_observations` and `predict_measurements` at pre-event times.
+
+### Direct replay against measurements
+
+Each cell gives **RMSE / signed bias** in g/L (prediction minus measurement).
+Each sample has equal weight. The audit excludes initial conditions and assigns
+the pre-feed sample at 16.5 h to batch. It prints each residual, sample count,
+mean absolute error and maximum absolute error.
+
+| Run | Phase | Biomass | Glucose | Acetate |
+| --- | --- | ---: | ---: | ---: |
+| F10 | Batch | 1.5997 / −1.1178 | 1.8228 / +1.5979 | 0.0592 / −0.0097 |
+| F10 | Fed-batch | 2.1225 / +1.3122 | 2.1005 / +1.8725 | 0.1772 / +0.1545 |
+| F11 | Batch | 1.5264 / −1.0592 | 0.7522 / +0.0682 | 0.0866 / −0.0583 |
+| F11 | Fed-batch | 1.9097 / +1.2276 | 2.6493 / +1.7263 | 0.1314 / +0.0512 |
+
+The audit freezes each RMSE at commit `4b97f77e`, rounded **up** to the next
+0.001 g/L from full precision. This limits regression to less than one reporting
+increment (1 mg/L). The source supplies no validated assay uncertainty for
+deriving experimental acceptance limits.
 
 Oxygen demand is diagnostic. The model omits dissolved-oxygen feedback and
 transfer limits and uses the published coefficients without refitting.
