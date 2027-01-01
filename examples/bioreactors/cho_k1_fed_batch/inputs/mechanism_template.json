@@ -1,0 +1,442 @@
+{
+  "schema_version": 3,
+  "$comment": "Unstructured CHO-K1 fed-batch kinetic template informed structurally by Xing et al. (Biotechnology Progress, 2010, 26(1), 208-219, DOI 10.1002/btpr.284, PubMed 19834967) and the hybridoma unstructured kinetic-structure precedent of Jang & Barford (Biochemical Engineering Journal, 2000, 4(2), 153-168, DOI 10.1016/S1369-703X(99)00041-8; not a CHO-K1 numerical parameter source). Fixed template parameters (K_S, K_iA, k_d0, K_dS, m_S, m_A, alpha_T) are explicitly documented modeling/design assumptions in cho_calibration.py and cho_design.py. Viable and dead cells use formal bookkeeping units where 1 formal g/L = 10^6 cells/mL (10^9 cells/L) with mw = 1.0 g/mol in thermo.json. Rule-graph concentrations arrive in mmol/L and are converted to native assay units via explicit molecular weights; volumetric species mass rates exit in g/(L h).",
+  "mechanism": "configured-kinetics",
+  "parameters": {
+    "rates": {
+      "mu_max": 0.045,
+      "k_d0": 0.0008,
+      "k_dS": 0.02
+    },
+    "affinities": {
+      "K_S": 0.18,
+      "K_iL": 10.0,
+      "K_iA": 15.0,
+      "K_dS": 0.2
+    },
+    "yields": {
+      "Y_XS": 1.35,
+      "Y_LS": 0.7,
+      "Y_AX": 0.72
+    },
+    "maintenance": {
+      "m_S": 0.015,
+      "m_A": 0.01
+    },
+    "responses": {
+      "alpha_T": 0.059
+    },
+    "coefficients": {},
+    "corrections": {}
+  },
+  "model": {
+    "pathways": {},
+    "kinetics": {
+      "rule_graph": [
+        {
+          "identifier": "Xv",
+          "expression": {
+            "op": "maximum",
+            "args": [
+              0.0,
+              {
+                "op": "multiply",
+                "args": [
+                  {
+                    "concentration": "viable_cells"
+                  },
+                  {
+                    "constant": "cell_formal_g_per_mmol"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "identifier": "S",
+          "expression": {
+            "op": "maximum",
+            "args": [
+              0.0,
+              {
+                "op": "multiply",
+                "args": [
+                  {
+                    "concentration": "glucose"
+                  },
+                  {
+                    "constant": "mw_glucose_g_per_mmol"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "identifier": "L",
+          "expression": {
+            "op": "maximum",
+            "args": [
+              0.0,
+              {
+                "op": "multiply",
+                "args": [
+                  {
+                    "concentration": "lactate"
+                  },
+                  {
+                    "constant": "mw_lactate_g_per_mmol"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "identifier": "A",
+          "expression": {
+            "op": "maximum",
+            "args": [
+              0.0,
+              {
+                "concentration": "ammonium"
+              }
+            ]
+          }
+        },
+        {
+          "identifier": "monod_S",
+          "expression": {
+            "op": "monod",
+            "args": [
+              {
+                "ref": "S"
+              },
+              {
+                "parameter": "affinities.K_S"
+              }
+            ]
+          }
+        },
+        {
+          "identifier": "mu",
+          "expression": {
+            "op": "multiply",
+            "args": [
+              {
+                "parameter": "rates.mu_max"
+              },
+              {
+                "op": "exp",
+                "args": [
+                  {
+                    "op": "multiply",
+                    "args": [
+                      {
+                        "parameter": "responses.alpha_T"
+                      },
+                      {
+                        "condition": "delta_T_K"
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "ref": "monod_S"
+              },
+              {
+                "op": "divide",
+                "args": [
+                  {
+                    "parameter": "affinities.K_iL"
+                  },
+                  {
+                    "op": "add",
+                    "args": [
+                      {
+                        "parameter": "affinities.K_iL"
+                      },
+                      {
+                        "ref": "L"
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "op": "divide",
+                "args": [
+                  {
+                    "parameter": "affinities.K_iA"
+                  },
+                  {
+                    "op": "add",
+                    "args": [
+                      {
+                        "parameter": "affinities.K_iA"
+                      },
+                      {
+                        "ref": "A"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "identifier": "k_d",
+          "expression": {
+            "op": "add",
+            "args": [
+              {
+                "parameter": "rates.k_d0"
+              },
+              {
+                "op": "multiply",
+                "args": [
+                  {
+                    "parameter": "rates.k_dS"
+                  },
+                  {
+                    "op": "divide",
+                    "args": [
+                      {
+                        "parameter": "affinities.K_dS"
+                      },
+                      {
+                        "op": "add",
+                        "args": [
+                          {
+                            "parameter": "affinities.K_dS"
+                          },
+                          {
+                            "ref": "S"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "identifier": "q_S_Xv",
+          "expression": {
+            "op": "multiply",
+            "args": [
+              {
+                "op": "add",
+                "args": [
+                  {
+                    "op": "divide",
+                    "args": [
+                      {
+                        "ref": "mu"
+                      },
+                      {
+                        "parameter": "yields.Y_XS"
+                      }
+                    ]
+                  },
+                  {
+                    "op": "multiply",
+                    "args": [
+                      {
+                        "parameter": "maintenance.m_S"
+                      },
+                      {
+                        "ref": "monod_S"
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "ref": "Xv"
+              }
+            ]
+          }
+        },
+        {
+          "identifier": "r_Xv",
+          "expression": {
+            "op": "multiply",
+            "args": [
+              {
+                "op": "subtract",
+                "args": [
+                  {
+                    "ref": "mu"
+                  },
+                  {
+                    "ref": "k_d"
+                  }
+                ]
+              },
+              {
+                "ref": "Xv"
+              }
+            ]
+          }
+        },
+        {
+          "identifier": "r_Xd",
+          "expression": {
+            "op": "multiply",
+            "args": [
+              {
+                "ref": "k_d"
+              },
+              {
+                "ref": "Xv"
+              }
+            ]
+          }
+        },
+        {
+          "identifier": "r_S",
+          "expression": {
+            "op": "negate",
+            "args": [
+              {
+                "ref": "q_S_Xv"
+              }
+            ]
+          }
+        },
+        {
+          "identifier": "r_L",
+          "expression": {
+            "op": "multiply",
+            "args": [
+              {
+                "parameter": "yields.Y_LS"
+              },
+              {
+                "ref": "q_S_Xv"
+              }
+            ]
+          }
+        },
+        {
+          "identifier": "r_A_g",
+          "expression": {
+            "op": "multiply",
+            "args": [
+              {
+                "op": "add",
+                "args": [
+                  {
+                    "op": "multiply",
+                    "args": [
+                      {
+                        "parameter": "yields.Y_AX"
+                      },
+                      {
+                        "ref": "mu"
+                      }
+                    ]
+                  },
+                  {
+                    "parameter": "maintenance.m_A"
+                  }
+                ]
+              },
+              {
+                "ref": "Xv"
+              },
+              {
+                "constant": "mw_ammonium_g_per_mmol"
+              }
+            ]
+          }
+        }
+      ],
+      "species_mass_rates": {
+        "viable_cells": "r_Xv",
+        "dead_cells": "r_Xd",
+        "glucose": "r_S",
+        "lactate": "r_L",
+        "ammonium": "r_A_g"
+      },
+      "rate_unit": "g/(L h)",
+      "constants": {
+        "cell_formal_g_per_mmol": 0.001,
+        "mw_glucose_g_per_mmol": 0.180156,
+        "mw_lactate_g_per_mmol": 0.090078,
+        "mw_ammonium_g_per_mmol": 0.018039
+      }
+    },
+    "reconciliation": {}
+  },
+  "network": null,
+  "rate_provider": null,
+  "transport": null,
+  "flux_time_unit": null,
+  "recipes": {
+    "template": []
+  },
+  "state": {
+    "species": {
+      "unit": "g",
+      "amounts": {
+        "viable_cells": 0.22127,
+        "dead_cells": 0.02943,
+        "glucose": 3.79647,
+        "lactate": 0.0,
+        "ammonium": 0.0
+      }
+    },
+    "biomass_kg": null,
+    "viable_cells_million": null,
+    "dead_cells_million": null,
+    "product_g": null,
+    "integral": null
+  },
+  "operation": {
+    "carrier_density_kg_l": 1.0,
+    "carrier_species": "water",
+    "initial_mass_kg": 0.545,
+    "initial_volume": {
+      "unit": "L",
+      "value": 0.545
+    },
+    "mode": "fed-batch",
+    "runtime": {
+      "unit": "h",
+      "value": 219.0
+    },
+    "temperature_k": 310.15,
+    "volume_policy": "working-volume",
+    "conditions": {
+      "delta_T_K": 0.0
+    },
+    "recipe": {
+      "name": "template",
+      "require_complete_inputs": true,
+      "time_unit": "h"
+    }
+  },
+  "numerical": {
+    "backend": "scipy",
+    "method": "LSODA",
+    "step": {
+      "unit": "h",
+      "value": 4.0
+    },
+    "relative_tolerance": 1e-08,
+    "absolute_tolerance": 1e-12,
+    "maximum_step": {
+      "unit": "h",
+      "value": 2.0
+    },
+    "jacobian_relative_step": 1e-05,
+    "jacobian_state_scale": 1e-06
+  }
+}
